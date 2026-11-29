@@ -542,6 +542,10 @@ standing still in the reference's first pose, centered on the box, with perfect 
 and no disturbances. The stress test (`stress.py`) makes one of these harder at a time,
 at growing levels, and measures the success rate (1024 attempts per level, evaluation
 rules). It shows which condition breaks the jump first and how much margin there is.
+The push comes only during the jump (crouch, take-off or flight): nobody pushes the robot
+in the task, and a push during the 1 s of standing still that success needs would only
+restart that second. `stress_report.py --breakdown` splits one run's attempts by start
+condition, to show which condition the failures come from.
 
 | Condition | Normal | Levels tested |
 | --- | --- | --- |
@@ -549,7 +553,7 @@ rules). It shows which condition breaks the jump first and how much margin there
 | Robot off-center sideways on the box face (as after an imperfect push) | 0 | ±0.05, ±0.10, ±0.15 m |
 | Start joint angles off the reference's first pose | 0 | ±0.05, ±0.10, ±0.20 rad |
 | Robot already moving at the start (x and y) | 0 | ±0.1, ±0.2, ±0.4 m/s |
-| Velocity kicks during the attempt (x and y), every 0.3–2 s | none | ±0.25, ±0.5, ±1.0 m/s |
+| One sudden push (velocity change in a random horizontal direction) at a random time during the jump, before the planned landing | none | 0.25, 0.5, 1.0 m/s |
 | Sensor noise on the observation: × (lin. vel. 0.1 m/s, ang. vel. 0.2 rad/s, gravity 0.05, joint angle 0.01 rad, joint vel. 1.5 rad/s, box and platform position 2 cm) | 0 | 0.5×, 1×, 2× |
 | Base mass range (1/level to level) | 1.1 | 1.15, 1.25, 1.4 |
 | Lowest friction (top stays 1.25) | 0.4 | 0.3, 0.2 |

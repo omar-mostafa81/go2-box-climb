@@ -13,13 +13,14 @@ import pytest
 import torch
 
 from go2_box_climb.common import constants as C
-from go2_box_climb.common.formats import JumpReference
+from go2_box_climb.common.formats import JumpReference, append_trial_log
 from go2_box_climb.common.robot_geometry import go2_geometry
 from go2_box_climb.common.skill import SkillStatus
 from go2_box_climb.common.state import TaskState
 from go2_box_climb.envs.jump_from_tracking.stress import (
     STRESS_FACTORS,
     add_obs_noise,
+    breakdown,
     collect,
     is_nominal,
     parse_stress,
@@ -358,6 +359,27 @@ def test_stress_summary(tmp_path):
     rows = collect(tmp_path)
     assert [(r["factor"], r["level"], r["success"]) for r in rows] == [("baseline", 0.0, 1.0), ("push", 0.5, 0.8)]
     assert plot_stress(rows, tmp_path / "stress.png").exists()
+
+
+def test_stress_breakdown(tmp_path):
+    """Success per start condition: here every attempt with the box 0.3 m from the platform fails."""
+    path = tmp_path / "trials.csv"
+    gaps = [0.0] * 10 + [0.15] * 10 + [0.3] * 10
+    for i, gap in enumerate(gaps):
+        face_x = C.PLATFORM_FRONT_X - gap - C.BOX_SIZE[0]  # square box: center half a box from the gap
+        append_trial_log(
+            str(path),
+            {
+                "skill": "jump_ground_box", "variant": "to_rl", "trial_id": i, "success": int(gap < 0.2),
+                "duration_s": 2.0, "box_gap": gap, "box_offset_y": 0.0, "box_yaw": 0.0,
+                "robot_x": face_x - 0.45, "robot_y": 0.0, "robot_yaw": 0.0, "failure_reason": "",
+            },
+        )  # fmt: skip
+    table = breakdown(path, bins=3)
+    gap_bins = table["box gap to platform [m]"]
+    assert [s for _, _, _, s in gap_bins] == [1.0, 1.0, 0.0] and [n for _, _, n, _ in gap_bins] == [10, 10, 10]
+    distance_bins = table["start distance to box face [m]"]  # 0.45 m in every row: all in the first bin
+    assert distance_bins[0][0] == pytest.approx(0.45) and distance_bins[0][2] == 30
 
 
 # --- skill wrapper -------------------------------------------------------------------------

@@ -11,20 +11,29 @@ which condition breaks the jump first and how much margin there is.
     robot_lateral      0.0      robot off the middle of the box face sideways, +-level [m] (jump 1 only)
     start_joint_noise  0.0      start joint angles off the reference's first pose, +-level [rad]
     start_speed        0.0      robot already moving at the start, +-level [m/s] in x and y
-    push               0.0      sudden velocity kicks of +-level [m/s] in x and y, every PUSH_INTERVAL_S
+    push               0.0      ONE sudden kick of level [m/s], random horizontal direction, at a
+                                random time between the start and the planned landing
     obs_noise          0.0      sensor noise: level x OBS_NOISE (uniform, on each step's observation)
     mass               1.1      base mass scaled by 1/level .. level (training: 1.1)
     friction_min       0.4      lowest friction of the robot's bodies (training: 0.4-1.25)
 
+The push hits only during the jump (crouch, take-off or flight): a kick during the 1 s of
+standing still that success needs would only restart that second, which tests standing,
+not jumping, and nobody pushes the robot in the task.
+
 ``eval.py --stress factor=level`` runs one setting (several ``--stress`` combine them);
-``stress_report.py`` lists the sweep and turns its summaries into a table and a plot.
+``stress_report.py`` lists the sweep, turns its summaries into a table and a plot, and
+breaks one run's trial log down by start condition (``breakdown``).
 """
 
+import csv
 import json
+import math
 from pathlib import Path
 
 import torch
 
+from go2_box_climb.common import constants as C
 from go2_box_climb.skills.jump.jump_from_tracking.observation import OBS_SLICES
 
 #: factor -> (nominal value = normal evaluation, levels tested by the sweep, unit, short description)
@@ -33,7 +42,7 @@ STRESS_FACTORS: dict[str, tuple[float, tuple[float, ...], str, str]] = {
     "robot_lateral": (0.0, (0.05, 0.10, 0.15), "m", "robot off-center on the box face"),
     "start_joint_noise": (0.0, (0.05, 0.10, 0.20), "rad", "start joint angles off the reference"),
     "start_speed": (0.0, (0.1, 0.2, 0.4), "m/s", "robot moving at the start"),
-    "push": (0.0, (0.25, 0.5, 1.0), "m/s", "velocity kicks during the attempt"),
+    "push": (0.0, (0.25, 0.5, 1.0), "m/s", "one kick during the jump"),
     "obs_noise": (0.0, (0.5, 1.0, 2.0), "x OBS_NOISE", "sensor noise"),
     "mass": (1.1, (1.15, 1.25, 1.4), "max scale", "base mass range 1/level .. level"),
     "friction_min": (0.4, (0.3, 0.2), "", "lowest friction"),
@@ -52,7 +61,6 @@ OBS_NOISE = {
     "platform_edge": 0.02,  # [m]
 }
 
-PUSH_INTERVAL_S = (0.3, 2.0)  # time between two kicks (redrawn after each one and at every reset) [s]
 FRICTION_MAX = 1.25  # top of the friction range (as in training)
 
 
@@ -129,6 +137,51 @@ def collect(stress_dir) -> list[dict]:
         )
     order = ["baseline", *STRESS_FACTORS]
     return sorted(rows, key=lambda r: (order.index(r["factor"]), r["level"]))
+
+
+def start_conditions(row: dict) -> dict[str, float]:
+    """The start conditions of one trial-log row, in readable form (sizes, degrees; jump 1 adds the start distance)."""
+    gap, offset, box_yaw = float(row["box_gap"]), float(row["box_offset_y"]), float(row["box_yaw"])
+    robot_yaw = float(row["robot_yaw"])
+    out = {
+        "box gap to platform [m]": gap,
+        "box sideways offset, abs [m]": abs(offset),
+        "box rotation, abs [deg]": abs(math.degrees(box_yaw)),
+        "robot heading, abs [deg]": abs(math.degrees(robot_yaw)),
+        "robot heading vs box, abs [deg]": abs(math.degrees(robot_yaw - box_yaw)),
+    }
+    if row["skill"] == "jump_ground_box":  # base behind the middle of the box's front face (start.py)
+        half = C.BOX_SIZE[0] / 2 * abs(math.cos(box_yaw)) + C.BOX_SIZE[1] / 2 * abs(math.sin(box_yaw))
+        face_x = C.PLATFORM_FRONT_X - gap - half - C.BOX_SIZE[0] / 2 * math.cos(box_yaw)
+        out["start distance to box face [m]"] = face_x - float(row["robot_x"])
+    return out
+
+
+def breakdown(trials_csv, bins: int = 4) -> dict[str, list[tuple[float, float, int, float]]]:
+    """Success rate per start condition, in ``bins`` equal-width bins: {condition: [(lo, hi, attempts, success)]}.
+
+    Shows which condition the failures come from (e.g. in the widest-range stress run).
+    """
+    with open(trials_csv) as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        return {}
+    conds = [start_conditions(r) for r in rows]
+    ok = [r["success"] == "1" for r in rows]
+    out = {}
+    for name in conds[0]:
+        values = [c[name] for c in conds]
+        lo, hi = min(values), max(values)
+        width = (hi - lo) / bins if hi - lo > 1e-9 else 1.0  # one value only (up to rounding): all in the first bin
+        n, wins = [0] * bins, [0] * bins
+        for v, good in zip(values, ok):
+            b = min(int((v - lo) / width), bins - 1)
+            n[b] += 1
+            wins[b] += good
+        out[name] = [
+            (lo + b * width, lo + (b + 1) * width, n[b], wins[b] / n[b] if n[b] else float("nan")) for b in range(bins)
+        ]
+    return out
 
 
 def plot_stress(rows: list[dict], out_path) -> Path:

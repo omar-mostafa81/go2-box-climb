@@ -81,6 +81,9 @@ class JumpReferenceCommand(CommandTerm):
         self.start_distance = torch.zeros(n, device=self.device)
         # reference time at which the current attempt started (> 0: started part-way, training only)
         self.t0 = torch.zeros(n, device=self.device)
+        # stress test: when this attempt's one push comes, and whether it came already
+        self.push_time = torch.zeros(n, device=self.device)
+        self.pushed = torch.ones(n, dtype=torch.bool, device=self.device)
         self.metrics["error_joint_pos"] = torch.zeros(n, device=self.device)
         self.metrics["error_base_pos"] = torch.zeros(n, device=self.device)
         self.metrics["randomization"] = torch.zeros(n, device=self.device)  # curriculum scale (0..1) in use
@@ -171,9 +174,25 @@ class JumpReferenceCommand(CommandTerm):
         self.target_yaw[ids] = s.anchor.target_yaw
         self.box_gap[ids], self.box_offset_y[ids], self.box_yaw[ids] = s.box_gap, s.box_offset_y, s.box_yaw
         self.start_distance[ids] = s.start_distance
+        if self.cfg.push_speed > 0:  # stress test: one push at a random time before the planned landing
+            self.push_time[ids] = t0 + torch.rand(n, device=self.device) * (self.track.landing_time - t0).clamp(min=0.0)
+            self.pushed[ids] = False
 
     def _update_command(self):
-        pass
+        """Stress test only: give each attempt its one push (a sudden horizontal velocity change) when it is due."""
+        if self.cfg.push_speed <= 0:
+            return
+        # not in the step of a reset itself: the robot's velocity data is only fresh after one physics step
+        due = ~self.pushed & (self.time() >= self.push_time) & (self._env.episode_length_buf > 0)
+        if not due.any():
+            return
+        ids = due.nonzero().squeeze(-1)
+        angle = torch.rand(len(ids), device=self.device) * 2.0 * torch.pi  # random horizontal direction
+        vel = _t(self.robot.data.root_vel_w)[ids].clone()  # (lin, ang), world frame
+        vel[:, 0] += self.cfg.push_speed * torch.cos(angle)
+        vel[:, 1] += self.cfg.push_speed * torch.sin(angle)
+        self.robot.write_root_velocity_to_sim_index(root_velocity=vel, env_ids=ids)
+        self.pushed[ids] = True
 
     def _update_metrics(self):
         """Add up the tracking errors of this step (turned into per-episode means in reset)."""
@@ -210,6 +229,7 @@ class JumpReferenceCommandCfg(CommandTermCfg):
     robot_lateral: float = 0.0  # robot off the middle of the box face, +- this [m] (jump 1)
     start_joint_noise: float = 0.0  # start joint angles +- this off the reference's first pose [rad]
     start_speed: float = 0.0  # start velocity +- this in x and y [m/s]
+    push_speed: float = 0.0  # one push of this size [m/s], random direction, before the planned landing
 
 
 def reference_term(env: ManagerBasedRLEnv, command_name: str) -> JumpReferenceCommand:
