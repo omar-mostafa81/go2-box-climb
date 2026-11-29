@@ -52,7 +52,7 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policy (basic scene) _(empty for now)_ |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
 | `go2_box_climb/skills/push_mppi/` | MPPI pusher _(empty for now)_ |
-| `go2_box_climb/skills/jump/` | Jump skills: `to/` (trajectory optimization + IK, run once offline → reference files) _(empty for now)_; `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, and `JumpTrackingSkill`); `jump_from_scratch/` _(empty for now)_ |
+| `go2_box_climb/skills/jump/` | Jump skills: `to/` (trajectory optimization + IK, run once offline → reference files) _(empty for now)_; `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` _(empty for now)_ |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
 | `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `stress_report.py` (TO-guided jump policy) |
@@ -616,6 +616,7 @@ python scripts/jump_from_tracking/play.py --jump ground_to_box --open_loop --mod
 python scripts/jump_from_tracking/eval.py --jump ground_to_box --open_loop --rounds 1 --reference $REF
 python scripts/jump_from_tracking/train.py --jump ground_to_box --reference $REF       # --max_iterations 20 for a quick check
 python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --checkpoint logs/rsl_rl/go2_jump_track_ground_to_box/<run>/model_1499.pt
+python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --motion --checkpoint <run>/model_1499.pt   # + motion measures
 python scripts/jump_from_tracking/play.py --jump ground_to_box --reference $REF --mode headless --video --duration 6 --checkpoint <run>/model_1499.pt
 # stress test: one eval per setting, then the table and plot
 for s in $(python scripts/jump_from_tracking/stress_report.py --plan); do
@@ -628,6 +629,10 @@ python scripts/jump_from_tracking/play.py --jump ground_to_box --reference $REF 
 The same commands with `--jump box_to_platform` train and check jump 2. `eval.py` writes
 one shared trial-log row per attempt (`common/formats.py`) to `<run>/eval/`, plus a
 summary JSON; stress runs go to `<run>/eval/stress/`, with the setting in the file names.
+With `--motion` it also writes `<...>_motion.csv` (`motion_check.py`), one row per attempt:
+how far the anchoring shifts the planned path, how long both rear feet are in the air
+and how far they move forward before the planned front lift-off, and each front leg's
+joint error to the final pose after landing (mean and maximum). It also prints a short summary.
 
 **Code.**
 - `go2_box_climb/envs/jump_from_tracking/`: `jump_env_cfg.py` (environment, reward
@@ -636,6 +641,7 @@ summary JSON; stress runs go to `<run>/eval/stress/`, with the setting in the fi
   `stress.py` (stress-test conditions and the sweep summary, Isaac-free).
 - `go2_box_climb/skills/jump/jump_from_tracking/` (Isaac-free): `reference.py`,
   `start.py`, `kinematics.py`, `checks.py`, `observation.py`, `jump_math.py`,
+  `landing.py` (calm front-leg landing), `motion_check.py` (motion measures for `eval.py --motion`),
   `jump_policy.py` and `jump_skill.py` (`JumpTrackingSkill`, the `Skill` for the sequencer).
 - `scripts/jump_from_tracking/`, `tests/test_jump_from_tracking.py`.
 

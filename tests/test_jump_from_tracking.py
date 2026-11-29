@@ -2,8 +2,8 @@
 
 Covers everything that does not need the simulator: rotation helpers, reference
 lookup and anchoring, the placeholder references, foot kinematics, start conditions,
-success checks, the observation layout, the calm front-leg landing, the skill wrapper and
-the stress-test settings.
+success checks, the observation layout, the calm front-leg landing, the motion measures
+(eval.py --motion), the skill wrapper and the stress-test settings.
 """
 
 import json
@@ -39,6 +39,15 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     front_liftoff_time,
     landing_joint_targets,
     update_front_landing,
+)
+from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (
+    FRONT_LEFT_JOINTS,
+    FRONT_RIGHT_JOINTS,
+    REAR_FEET,
+    MotionLog,
+    forward_of,
+    front_leg_errors,
+    motion_summary,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.observation import OBS_DIM, OBS_SLICES, jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import (
@@ -444,6 +453,72 @@ def test_landing_joint_targets():
     assert torch.equal(out[1, front], final[front])  # landed: front legs -> final pose
     assert torch.equal(out[1, rear], ref[1, rear])  # ... rear legs keep the reference
     assert torch.equal(ref, torch.zeros(2, 12))  # the input is not changed
+
+
+# --- motion measures (eval.py --motion) ------------------------------------------------------
+
+
+def test_anchor_shift():
+    track = ReferenceTrack(_simple_reference())  # planned: start (0, 0), landing at (0.2, 0), target point (0, 0)
+    # robot starts 0.1 m farther back than planned, target where planned: 0.1 m more to travel, forward
+    back = Anchor(torch.tensor([[-0.1, 0.0]]), torch.tensor([0.0]), torch.tensor([[0.0, 0.0]]), torch.tensor([0.0]))
+    assert torch.allclose(track.anchor_shift(back), torch.tensor([[0.1, 0.0]]), atol=1e-6)
+    # robot at (1, 2) facing +y, target at (5, 5): landing from the start (1, 2.2), from the target (5.2, 5);
+    # the difference (4.2, 2.8) in the robot's frame is 2.8 m forward (+y) and 4.2 m to its right (+x)
+    turned = Anchor(
+        torch.tensor([[1.0, 2.0]]), torch.tensor([math.pi / 2]), torch.tensor([[5.0, 5.0]]), torch.tensor([0.0])
+    )
+    assert torch.allclose(track.anchor_shift(turned), torch.tensor([[2.8, -4.2]]), atol=1e-5)
+    s2 = track.at_anchored(torch.tensor([0.2]), turned)  # unchanged by the refactor (test_reference_anchoring)
+    assert torch.allclose(s2.base_pos, torch.tensor([[5.2, 5.0, 0.3]]), atol=1e-6)
+
+
+def test_front_leg_errors():
+    assert [C.JOINT_NAMES[i] for i in FRONT_LEFT_JOINTS] == ["FL_hip_joint", "FL_thigh_joint", "FL_calf_joint"]
+    assert [C.JOINT_NAMES[i] for i in FRONT_RIGHT_JOINTS] == ["FR_hip_joint", "FR_thigh_joint", "FR_calf_joint"]
+    assert REAR_FEET == (2, 3)
+    final = torch.zeros(12)
+    final[FRONT_LEFT_JOINTS[1]], final[FRONT_LEFT_JOINTS[2]] = 3.0, 4.0  # left thigh and calf off
+    final[C.JOINT_NAMES.index("RL_thigh_joint")] = 9.0  # a rear joint does not count
+    err = front_leg_errors(torch.zeros(1, 12), final)
+    assert torch.allclose(err, torch.tensor([[5.0, 0.0]]))
+    assert forward_of(torch.tensor([[0.0, 1.0]]), torch.tensor([math.pi / 2])).item() == pytest.approx(1.0)
+
+
+def test_motion_log():
+    xy0 = torch.zeros(2, 2, 2)  # 2 robots, rear feet (RL, RR) at the origin, both facing +x
+    log = MotionLog(xy0, torch.zeros(2), window_end=0.12, dt=0.05)
+
+    def step(time, active, dx0, rear_down0, landed, err0):  # robot 1 stands still on its rear feet
+        xy = xy0.clone()
+        xy[0, :, 0] = dx0
+        down = torch.tensor([[rear_down0, rear_down0], [True, True]])
+        err = torch.tensor([err0, [0.0, 0.0]])
+        log.update(torch.tensor(active), torch.full((2,), time), xy, down, torch.tensor(landed), err)
+
+    step(0.05, [True, True], 0.03, False, [False, False], [9.0, 9.0])  # robot 0 hops: both rear feet up
+    step(0.10, [True, True], 0.05, True, [False, False], [9.0, 9.0])  # down again, 5 cm forward
+    step(0.15, [True, True], 0.50, True, [True, False], [0.4, 0.1])  # after the window: travel is kept
+    step(0.20, [True, False], 0.50, True, [True, True], [0.2, 0.1])  # robot 1 finished: not counted
+    r = {k: v.tolist() for k, v in log.results().items()}
+    assert r["rear_air_s"] == pytest.approx([0.05, 0.0])
+    assert r["rear_travel_m"] == pytest.approx([0.05, 0.0])
+    assert r["landed"] == [1.0, 0.0]
+    assert r["fl_err_mean"] == pytest.approx([0.3, 0.0]) and r["fr_err_mean"] == pytest.approx([0.1, 0.0])
+    assert r["fl_err_max"] == pytest.approx([0.4, 0.0]) and r["fr_err_max"] == pytest.approx([0.1, 0.0])
+
+
+def test_motion_summary():
+    rows = [
+        {"shift_forward_m": s, "rear_travel_m": 0.5 * s, "rear_air_s": 0.02, "landed": 1.0,
+         "fl_err_mean": 0.6, "fr_err_mean": 0.2, "fl_err_max": 1.0, "fr_err_max": 0.3}
+        for s in (-0.1, 0.0, 0.1)
+    ]  # fmt: skip
+    lines = motion_summary(rows)
+    assert len(lines) == 5  # front legs, three shift groups, correlation
+    assert "left mean 0.60, max 1.00 | right mean 0.20, max 0.30" in lines[0]
+    assert "moved forward 5.0 cm" in lines[3]
+    assert lines[4].endswith("1.00")
 
 
 # --- skill wrapper -------------------------------------------------------------------------

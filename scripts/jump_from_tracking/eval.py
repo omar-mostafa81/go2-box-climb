@@ -11,12 +11,15 @@ so the box-placement study and the sequencer can read it.
                                       (variant "reference_open_loop")
     --stress factor=level             stress test: one condition harder than normal
                                       (envs/jump_from_tracking/stress.py); repeat to combine
+    --motion                          also measure, per attempt, the front legs after landing
+                                      and the rear feet before take-off (motion_check.py)
 
 Output (never overwritten, a new time stamp per run):
     checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv and _summary.json
     open loop:   outputs/jump_from_tracking/eval/open_loop_<jump>_<date_time>_trials.csv and _summary.json
     stress:      the same folder + stress/, the setting in the file name and in the summary
                  (scripts/jump_from_tracking/stress_report.py turns a sweep into a table and plot)
+    --motion:    the same folder, <...>_motion.csv (one row per attempt, same trial_id) and a printed summary
 
 Examples (from the repository root):
     python scripts/jump_from_tracking/eval.py --jump ground_to_box \
@@ -44,6 +47,9 @@ parser.add_argument("--rounds", type=int, default=4, help="Rounds (attempts = nu
 parser.add_argument(
     "--stress", action="append", metavar="FACTOR=LEVEL", help="Stress test: a harder condition (stress.py); repeatable."
 )
+parser.add_argument(
+    "--motion", action="store_true", help="Also log the front legs after landing and the rear feet before take-off."
+)
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
@@ -52,6 +58,7 @@ stress = parse_stress(args.stress)
 simulation_app = launch(args)
 
 # --- Everything below needs the simulator to be running ---
+import csv  # noqa: E402
 import importlib.metadata  # noqa: E402
 import json  # noqa: E402
 from datetime import datetime  # noqa: E402
@@ -66,8 +73,14 @@ from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 from go2_box_climb.common.formats import append_trial_log  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.agents import JumpTrackPPORunnerCfg  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.jump_env_cfg import COMMAND, JumpTrackEnvCfg  # noqa: E402
-from go2_box_climb.envs.jump_from_tracking.mdp import open_loop_actions  # noqa: E402
+from go2_box_climb.envs.jump_from_tracking.mdp import FEET, _t, open_loop_actions  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.jump_policy import SKILL_NAMES  # noqa: E402
+from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (  # noqa: E402
+    REAR_FEET,
+    MotionLog,
+    front_leg_errors,
+    motion_summary,
+)
 from go2_box_climb.skills.jump.jump_from_tracking.reference import PLACEHOLDER_DIR  # noqa: E402
 
 OUTCOMES = ("success", "fall_contact", "fall_tilt", "time_out")  # priority if several happen at once
@@ -85,6 +98,17 @@ def main():
     u = env.unwrapped
     cmd = u.command_manager.get_term(COMMAND)
     tm = u.termination_manager
+    if args.motion:  # the rear feet among the robot's bodies and in the contact sensor (motion_check.py)
+        robot = u.scene["robot"]
+        sensor = u.scene.sensors[cmd.cfg.contact_sensor_name]
+        rear = [FEET[i] for i in REAR_FEET]
+        rear_bodies, _ = robot.find_bodies(rear, preserve_order=True)
+        rear_sensor, _ = sensor.find_bodies(rear, preserve_order=True)
+
+        def rear_feet():  # (N, 2, 2) horizontal positions [m] and (N, 2) touching a surface
+            xy = _t(robot.data.body_pos_w)[:, rear_bodies, :2]
+            f = _t(sensor.data.net_forces_w)[:, rear_sensor, :]
+            return xy, torch.linalg.norm(f, dim=-1) > cmd.cfg.foot_contact_force
 
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if args.checkpoint:
@@ -115,6 +139,7 @@ def main():
     trial_id = 0
     totals = dict.fromkeys(OUTCOMES, 0)
     success_durations = []
+    motion_rows = []
     for r in range(args.rounds):
         u.reset()
         obs = env.get_observations()
@@ -127,6 +152,14 @@ def main():
             "robot_y": cmd.start_xy[:, 1].clone(),
             "robot_yaw": cmd.start_yaw.clone(),
         }
+        if args.motion:  # how far the anchoring moves this attempt's path (reference.py)
+            shift = cmd.track.anchor_shift(cmd.anchor)
+            motion_start = {
+                "start_distance_m": cmd.start_distance.clone(),
+                "shift_forward_m": shift[:, 0],
+                "shift_left_m": shift[:, 1],
+            }
+            motion = None
         finished = torch.zeros(n, dtype=torch.bool, device=dev)
         outcome = torch.full((n,), -1, dtype=torch.long, device=dev)
         duration = torch.zeros(n, device=dev)
@@ -142,8 +175,17 @@ def main():
                     undecided &= ~hit
                 duration[new] = (k + 1) * u.step_dt
                 finished |= new
+            if args.motion:  # robots that just finished are already reset: only the others count
+                with torch.inference_mode():
+                    xy, down = rear_feet()
+                    if motion is None:  # after the first step: where the rear feet stand at the start
+                        motion = MotionLog(xy, cmd.start_yaw.clone(), cmd.track.front_liftoff_time, u.step_dt)
+                    err = front_leg_errors(_t(robot.data.joint_pos), cmd.final_joint_pos)
+                    motion.update(~finished, cmd.time(), xy, down, cmd.front_landed(), err)
             if finished.all():
                 break
+        if args.motion:
+            res = {**motion_start, **motion.results()}
         for e in range(n):
             o = int(outcome[e])
             name = OUTCOMES[o] if o >= 0 else "not_finished"
@@ -163,6 +205,9 @@ def main():
                     "failure_reason": "" if ok else name,
                 },
             )
+            if args.motion:
+                row = {"trial_id": trial_id, **{key: round(float(v[e]), 4) for key, v in res.items()}}
+                motion_rows.append({**row, "outcome": name})
             trial_id += 1
         print(f"[INFO] Round {r + 1}/{args.rounds}: success {(outcome == 0).float().mean().item():.1%}")
 
@@ -179,10 +224,22 @@ def main():
         "mean_success_duration_s": round(sum(success_durations) / len(success_durations), 3) if success_durations else None,
         "trials_csv": str(csv_path),
     }
+    if args.motion:
+        motion_path = out_dir / f"{prefix}_motion.csv"
+        with open(motion_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(motion_rows[0]))
+            writer.writeheader()
+            writer.writerows(motion_rows)
+        summary["motion_csv"] = str(motion_path)
+        summary["motion"] = motion_summary(motion_rows)
     with open(out_dir / f"{prefix}_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     print(f"\n[INFO] {attempts} attempts: " + ", ".join(f"{k} {v:.1%}" for k, v in summary["outcomes"].items()))
+    for line in summary.get("motion", []):
+        print(f"[INFO] {line}")
     print(f"[INFO] Saved: {csv_path}\n[INFO] Saved: {out_dir / f'{prefix}_summary.json'}")
+    if args.motion:
+        print(f"[INFO] Saved: {motion_path}")
     env.close()
 
 

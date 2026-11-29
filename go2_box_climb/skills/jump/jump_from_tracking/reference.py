@@ -203,14 +203,31 @@ class ReferenceTrack:
             anchor: the robot's start and the landing target's actual pose (env frame).
         """
         s = self.at(time)
-        p = s.base_pos[:, :2]
-        dyaw = anchor.start_yaw - self.start_yaw
-        from_start = anchor.start_xy + _rotate_xy(dyaw, p - self.start_pos[:2])
-        from_target = anchor.target_xy + _rotate_xy(anchor.target_yaw, p - self.target_xy_nominal)
+        from_start, from_target = self._placed_xy(s.base_pos[:, :2], anchor)
         w = self.blend(time).unsqueeze(-1)
         pos = torch.cat(((1 - w) * from_start + w * from_target, s.base_pos[:, 2:3]), dim=-1)
-        quat = quat_mul(quat_from_yaw(dyaw), s.base_quat)
+        quat = quat_mul(quat_from_yaw(anchor.start_yaw - self.start_yaw), s.base_quat)
         return ReferenceSample(pos, quat, s.joint_pos, s.foot_contact)
+
+    def _placed_xy(self, p: torch.Tensor, anchor: Anchor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Planned horizontal points p (N, 2) placed from the robot's start and from the landing target."""
+        from_start = anchor.start_xy + _rotate_xy(anchor.start_yaw - self.start_yaw, p - self.start_pos[:2])
+        from_target = anchor.target_xy + _rotate_xy(anchor.target_yaw, p - self.target_xy_nominal)
+        return from_start, from_target
+
+    def anchor_shift(self, anchor: Anchor) -> torch.Tensor:
+        """(N, 2) how far the anchoring moves the planned landing spot [m], in the robot's start frame.
+
+        The difference between the landing spot placed from the target and placed from the
+        robot's start alone, as (forward, left) along the robot's start heading. Forward > 0:
+        the body has to travel farther than planned (e.g. the robot starts farther from the
+        box). The blend asks for this extra travel from t = 0 on, partly while the plan still
+        has all feet on the start surface (motion_check.py measures what the policy does then).
+        """
+        n = anchor.start_xy.shape[0]
+        t_land = torch.full((n,), self.landing_time, device=anchor.start_xy.device)
+        from_start, from_target = self._placed_xy(self.at(t_land).base_pos[:, :2], anchor)
+        return _rotate_xy(-anchor.start_yaw, from_target - from_start)
 
 
 def load_reference(jump: str, path: str | Path | None = None, device: str | torch.device = "cpu") -> ReferenceTrack:
