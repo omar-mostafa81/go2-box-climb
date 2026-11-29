@@ -10,13 +10,19 @@ The open-loop replay (no policy, no reward) shows the same motion, so it comes f
 reference.
 
 Fix (training rewards only; the reference and the observation do not change). Once a
-front foot touches a surface again after the front feet were really in the air:
-    * the front legs (FL, FR: hip, thigh, calf) are asked for the reference's FINAL pose
-      (standing on the target) instead of the rest of its sweep,
-    * their joint speed is penalized, so they go back under the body calmly.
-The rear legs keep following the reference. "Really in the air": both front feet off any
-surface after the reference's front lift-off time. Without this, a robot whose front
-feet are still on the start surface (just before take-off) would count as landed.
+front foot touches a surface again after the front feet were really in the air, the
+front legs (FL, FR: hip, thigh, calf) are asked for the reference's FINAL pose (standing
+on the target) instead of the rest of its sweep. The rear legs keep following the
+reference. "Really in the air": both front feet off any surface after the reference's
+front lift-off time. Without this, a robot whose front feet are still on the start
+surface (just before take-off) would count as landed.
+
+No extra penalty is tied to the landing. A cost that only starts once the robot has
+landed teaches it not to land: with a front-leg speed penalty of this kind, the policy
+kept its front feet on the ground so the landing never counted, and never jumped. Here
+landing only swaps the sweep for a still pose, which is easier to follow, so there is
+nothing to avoid. The always-on smoothness penalties (action rate, joint acceleration)
+still slow the legs down.
 """
 
 import numpy as np
@@ -70,8 +76,3 @@ def landing_joint_targets(
     final = final_joint_pos[idx].to(out).expand(out.shape[0], -1)
     out[:, idx] = torch.where(landed.unsqueeze(-1), final, out[:, idx])
     return out
-
-
-def front_leg_speed_sq(joint_vel: torch.Tensor, landed: torch.Tensor) -> torch.Tensor:
-    """(N,) sum of the squared front-leg joint speeds [rad^2/s^2] where ``landed``, else 0."""
-    return torch.sum(torch.square(joint_vel[:, list(FRONT_LEG_JOINTS)]), dim=-1) * landed.float()

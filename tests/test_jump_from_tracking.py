@@ -36,7 +36,6 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import feet_on_target, 
 from go2_box_climb.skills.jump.jump_from_tracking.kinematics import foot_positions, foot_positions_base, stance_height
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     FRONT_LEG_JOINTS,
-    front_leg_speed_sq,
     front_liftoff_time,
     landing_joint_targets,
     update_front_landing,
@@ -445,7 +444,6 @@ def test_landing_joint_targets():
     assert torch.equal(out[1, front], final[front])  # landed: front legs -> final pose
     assert torch.equal(out[1, rear], ref[1, rear])  # ... rear legs keep the reference
     assert torch.equal(ref, torch.zeros(2, 12))  # the input is not changed
-    assert front_leg_speed_sq(torch.ones(2, 12), landed).tolist() == [0.0, 6.0]
 
 
 # --- skill wrapper -------------------------------------------------------------------------

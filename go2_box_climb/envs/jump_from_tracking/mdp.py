@@ -6,7 +6,6 @@
                            and whether its front feet have landed (calm landing, landing.py)
     jump_obs               the policy observation (built by the Isaac-free observation.py)
     track_* rewards        closeness to the reference at the current time
-    front_leg_speed_...    calm landing: front-leg joint speed once the front feet are down
     JumpSuccess            success termination (conditions held for JUMP_SUCCESS_SETTLE_S)
     open_loop_actions      actions that just replay the reference's joint angles (checks)
 
@@ -33,12 +32,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (
     success_now,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle
-from go2_box_climb.skills.jump.jump_from_tracking.landing import (
-    FRONT_FEET,
-    front_leg_speed_sq,
-    landing_joint_targets,
-    update_front_landing,
-)
+from go2_box_climb.skills.jump.jump_from_tracking.landing import FRONT_FEET, landing_joint_targets, update_front_landing
 from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import Anchor, ReferenceSample, load_reference
 from go2_box_climb.skills.jump.jump_from_tracking.start import reference_state, sample_start
@@ -271,7 +265,7 @@ class JumpReferenceCommandCfg(CommandTermCfg):
     start_joint_noise: float = 0.0  # start joint angles +- this off the reference's first pose [rad]
     start_speed: float = 0.0  # start velocity +- this in x and y [m/s]
     push_speed: float = 0.0  # one push of this size [m/s], random direction, before the planned landing
-    # calm landing (landing.py): once the front feet are down again, front legs -> final pose, speed penalized
+    # calm landing (landing.py): once the front feet are down again, front legs -> final pose
     calm_front_landing: bool = True
     contact_sensor_name: str = "contact_forces"
     foot_contact_force: float = 1.0  # [N] a foot counts as touching above this force
@@ -366,15 +360,6 @@ def feet_on_target_after_landing(env: ManagerBasedRLEnv, command_name: str, asse
     on = feet_on_target(cmd.cfg.jump, feet, box_pos, _t(cmd.box.data.root_quat_w), FOOT_RADIUS)
     landed = (cmd.time() >= cmd.track.landing_time).float()
     return on.float().mean(dim=-1) * landed
-
-
-def front_leg_speed_after_landing(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
-    """Calm landing: sum of squared front-leg joint speeds [rad^2/s^2] once the front feet are down
-    again (landing.py), 0 before. Used with a negative weight."""
-    cmd = reference_term(env, command_name)
-    if not cmd.cfg.calm_front_landing:
-        return torch.zeros(env.num_envs, device=env.device)
-    return front_leg_speed_sq(_t(cmd.robot.data.joint_vel), cmd.front_landed())
 
 
 # =============================================================================
