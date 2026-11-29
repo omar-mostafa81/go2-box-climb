@@ -35,6 +35,8 @@ from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observ
 from go2_box_climb.skills.jump.jump_from_tracking.reference import Anchor, ReferenceSample, load_reference
 from go2_box_climb.skills.jump.jump_from_tracking.start import reference_state, sample_start
 
+from .stress import add_obs_noise
+
 FOOT_RADIUS = go2_geometry().foot_radius  # [m], from the Go2 USD (rule 13)
 
 FEET = ("FL_foot", "FR_foot", "RL_foot", "RR_foot")  # same order as common/formats.py FEET
@@ -129,8 +131,8 @@ class JumpReferenceCommand(CommandTerm):
         n = len(ids)
         if n == 0:
             return
-        scale = self.randomization_scale()
-        s = sample_start(self.cfg.jump, self.track, n, self.device, scale=scale)
+        scale = self.randomization_scale() * self.cfg.range_scale
+        s = sample_start(self.cfg.jump, self.track, n, self.device, scale=scale, robot_lateral=self.cfg.robot_lateral)
         t0 = torch.zeros(n, device=self.device)
         if self.cfg.rsi_prob > 0:
             use = torch.rand(n, device=self.device) < self.cfg.rsi_prob
@@ -138,6 +140,16 @@ class JumpReferenceCommand(CommandTerm):
         st = reference_state(self.track, s.anchor, t0)
         pos = st.base_pos.clone()
         pos[:, 2] += (t0 > 0).float() * self.cfg.rsi_lift
+        # stress test (stress.py): imperfect starts, as after a real push
+        if self.cfg.start_joint_noise > 0:
+            a = self.cfg.start_joint_noise
+            limits = _t(self.robot.data.soft_joint_pos_limits)[ids]
+            noisy = st.joint_pos + (2.0 * torch.rand_like(st.joint_pos) - 1.0) * a
+            st.joint_pos = torch.clamp(noisy, limits[..., 0], limits[..., 1])
+        if self.cfg.start_speed > 0:
+            v = self.cfg.start_speed
+            st.lin_vel = st.lin_vel.clone()
+            st.lin_vel[:, :2] += (2.0 * torch.rand(n, 2, device=self.device) - 1.0) * v
 
         origins = self._env.scene.env_origins[ids]
         zeros6 = torch.zeros(n, 6, device=self.device)
@@ -193,6 +205,11 @@ class JumpReferenceCommandCfg(CommandTermCfg):
     rsi_prob: float = 0.0  # share of attempts that start part-way through the jump (training only)
     rsi_lift: float = 0.02  # those are placed this much higher [m], so they never start inside the box
     randomization_ramp_steps: tuple[int, int] | None = None  # curriculum (env steps); None = full ranges always
+    # stress test only (stress.py; set by JumpTrackEnvCfg.stress_mode), the defaults change nothing
+    range_scale: float = 1.0  # start/box ranges x this (> 1 = wider than the shared ranges)
+    robot_lateral: float = 0.0  # robot off the middle of the box face, +- this [m] (jump 1)
+    start_joint_noise: float = 0.0  # start joint angles +- this off the reference's first pose [rad]
+    start_speed: float = 0.0  # start velocity +- this in x and y [m/s]
 
 
 def reference_term(env: ManagerBasedRLEnv, command_name: str) -> JumpReferenceCommand:
@@ -204,12 +221,15 @@ def reference_term(env: ManagerBasedRLEnv, command_name: str) -> JumpReferenceCo
 # =============================================================================
 
 
-def jump_obs(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
-    """The full policy observation (layout in skills/jump/jump_from_tracking/observation.py)."""
+def jump_obs(env: ManagerBasedRLEnv, command_name: str, noise: dict[str, float] | None = None) -> torch.Tensor:
+    """The full policy observation (layout in skills/jump/jump_from_tracking/observation.py).
+
+    ``noise`` (stress test only): uniform sensor noise per observation part (stress.add_obs_noise).
+    """
     cmd = reference_term(env, command_name)
     robot, box = cmd.robot, cmd.box
     origins = env.scene.env_origins
-    return jump_observation(
+    obs = jump_observation(
         track=cmd.track,
         time=cmd.time(),
         anchor=cmd.anchor,
@@ -223,6 +243,7 @@ def jump_obs(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
         box_pos=_t(box.data.root_pos_w) - origins,
         box_quat=_t(box.data.root_quat_w),
     )
+    return add_obs_noise(obs, noise) if noise else obs
 
 
 # =============================================================================

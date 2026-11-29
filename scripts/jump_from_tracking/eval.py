@@ -9,20 +9,27 @@ so the box-placement study and the sequencer can read it.
     --checkpoint <run>/model_<N>.pt   evaluate the trained policy (variant "to_rl")
     --open_loop                       no policy, the motors follow the reference
                                       (variant "reference_open_loop")
+    --stress factor=level             stress test: one condition harder than normal
+                                      (envs/jump_from_tracking/stress.py); repeat to combine
 
 Output (never overwritten, a new time stamp per run):
     checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv and _summary.json
     open loop:   outputs/jump_from_tracking/eval/open_loop_<jump>_<date_time>_trials.csv and _summary.json
+    stress:      the same folder + stress/, the setting in the file name and in the summary
+                 (scripts/jump_from_tracking/stress_report.py turns a sweep into a table and plot)
 
 Examples (from the repository root):
     python scripts/jump_from_tracking/eval.py --jump ground_to_box \
         --checkpoint logs/rsl_rl/go2_jump_track_ground_to_box/<run>/model_1499.pt
     python scripts/jump_from_tracking/eval.py --jump ground_to_box --open_loop --rounds 1 \
         --reference outputs/jump_from_tracking/placeholder_jump_ground_to_box.npz
+    python scripts/jump_from_tracking/eval.py --jump ground_to_box --stress push=0.5 \
+        --checkpoint logs/rsl_rl/go2_jump_track_ground_to_box/<run>/model_1499.pt
 """
 
 import argparse
 
+from go2_box_climb.envs.jump_from_tracking.stress import parse_stress, stress_tag
 from go2_box_climb.skills.jump.jump_from_tracking.reference import JUMPS, reference_file
 from go2_box_climb.utils.launch import add_launch_args, close_app, launch
 
@@ -34,9 +41,13 @@ who.add_argument("--checkpoint", type=str, help="Checkpoint (.pt) to evaluate.")
 who.add_argument("--open_loop", action="store_true", help="No policy: follow the reference's joint angles.")
 parser.add_argument("--num_envs", type=int, default=256, help="Robots per round (one attempt each).")
 parser.add_argument("--rounds", type=int, default=4, help="Rounds (attempts = num_envs * rounds).")
+parser.add_argument(
+    "--stress", action="append", metavar="FACTOR=LEVEL", help="Stress test: a harder condition (stress.py); repeatable."
+)
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
+stress = parse_stress(args.stress)
 
 simulation_app = launch(args)
 
@@ -64,7 +75,10 @@ OUTCOMES = ("success", "fall_contact", "fall_tilt", "time_out")  # priority if s
 
 def main():
     # shared jump rules only: no training aids (early stop, part-way starts), full start/box ranges
-    env_cfg = resolve_presets(JumpTrackEnvCfg().configure(args.jump, str(reference)).eval_mode())
+    env_cfg = JumpTrackEnvCfg().configure(args.jump, str(reference)).eval_mode()
+    if args.stress:
+        env_cfg.stress_mode(stress)
+    env_cfg = resolve_presets(env_cfg)
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.sim.device = args.device
     env = RslRlVecEnvWrapper(ManagerBasedRLEnv(cfg=env_cfg))
@@ -91,6 +105,9 @@ def main():
         variant = "reference_open_loop"
         out_dir = PLACEHOLDER_DIR / "eval"
         prefix = f"open_loop_{args.jump}_{stamp}"
+    if args.stress:  # kept apart from the normal evaluations (the trial logs other parts read)
+        out_dir = out_dir / "stress"
+        prefix = prefix.replace(f"_{stamp}", f"_{stress_tag(stress)}_{stamp}")
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / f"{prefix}_trials.csv"
 
@@ -155,6 +172,7 @@ def main():
         "variant": variant,
         "checkpoint": args.checkpoint,
         "reference": str(reference),
+        "stress": stress,  # {} = normal evaluation
         "attempts": attempts,
         "success_rate": round(totals["success"] / attempts, 4),
         "outcomes": {k: round(v / attempts, 4) for k, v in totals.items()},

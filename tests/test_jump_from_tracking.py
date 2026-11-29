@@ -2,9 +2,10 @@
 
 Covers everything that does not need the simulator: rotation helpers, reference
 lookup and anchoring, the placeholder references, foot kinematics, start conditions,
-success checks, the observation layout and the skill wrapper.
+success checks, the observation layout, the skill wrapper and the stress-test settings.
 """
 
+import json
 import math
 
 import numpy as np
@@ -16,6 +17,16 @@ from go2_box_climb.common.formats import JumpReference
 from go2_box_climb.common.robot_geometry import go2_geometry
 from go2_box_climb.common.skill import SkillStatus
 from go2_box_climb.common.state import TaskState
+from go2_box_climb.envs.jump_from_tracking.stress import (
+    STRESS_FACTORS,
+    add_obs_noise,
+    collect,
+    is_nominal,
+    parse_stress,
+    plot_stress,
+    stress_tag,
+    sweep_plan,
+)
 from go2_box_climb.envs.locomotion.standing_pose import standing_joint_pos
 from go2_box_climb.skills.jump.jump_from_tracking import JumpTrackingSkill
 from go2_box_climb.skills.jump.jump_from_tracking import jump_math as M
@@ -219,6 +230,23 @@ def test_start_conditions_curriculum():
     assert (half.box_gap <= C.BOX_GAP_RANGE[1] / 2 + 1e-6).all()
 
 
+def test_start_conditions_stress():
+    """Stress test: ranges wider than the shared ones stay physical; the robot can start off-center."""
+    torch.manual_seed(0)
+    track = ReferenceTrack(placeholder_reference("ground_to_box"), jump="ground_to_box")
+    wide = sample_start("ground_to_box", track, 2048, scale=2.0)
+    assert (wide.box_gap >= 0).all() and wide.box_gap.max() > C.BOX_GAP_RANGE[1]  # wider, never overlapping
+    assert wide.box_yaw.abs().max() > C.BOX_YAW_RANGE[1]
+    assert (wide.start_distance >= C.JUMP1_START_DISTANCE[0]).all()  # the head never starts inside the box
+    off = sample_start("ground_to_box", track, 512, robot_lateral=0.1)
+    face_y = off.box_pos[:, 1] - C.BOX_SIZE[0] / 2 * torch.sin(off.box_yaw)  # middle of the box's front face
+    side = off.robot_pos[:, 1] - face_y
+    assert side.abs().max() <= 0.1 + 1e-6 and side.abs().max() > 0.05
+    assert torch.allclose(off.anchor.start_xy, off.robot_pos[:, :2])  # the reference starts where the robot is
+    with pytest.raises(ValueError):
+        sample_start("box_to_platform", track, 4, robot_lateral=0.1)
+
+
 def test_reference_state():
     track = ReferenceTrack(_simple_reference())
     zeros2, zero = torch.zeros(1, 2), torch.zeros(1)
@@ -294,6 +322,42 @@ def test_observation_layout():
     o90 = obs(math.pi / 2)
     assert o90[g["box_pos"]][1].item() == pytest.approx(-(box[0, 0] - ref0.base_pos[0, 0]).item(), abs=1e-5)
     assert torch.allclose(o90[g["box_heading"]], torch.tensor([0.0, -1.0]), atol=1e-5)
+
+
+# --- stress test (envs/jump_from_tracking/stress.py) ----------------------------------------
+
+
+def test_stress_settings():
+    assert parse_stress(["push=0.5", "mass=1.25"]) == {"push": 0.5, "mass": 1.25}
+    with pytest.raises(ValueError):
+        parse_stress(["wind=3"])
+    assert stress_tag({"push": 0.5, "mass": 1.25}) == "mass-1.25_push-0.5"
+    plan = sweep_plan()
+    assert len(plan) == 1 + sum(len(levels) for _, levels, _, _ in STRESS_FACTORS.values())
+    assert is_nominal(parse_stress([plan[0]])) and not is_nominal({"push": 0.25})  # first: the baseline
+    obs = torch.zeros(8, OBS_DIM)
+    noisy = add_obs_noise(obs, {"joint_vel": 1.5, "box_pos": 0.02})
+    expected = torch.zeros(OBS_DIM, dtype=torch.bool)
+    expected[OBS_SLICES["joint_vel"]] = True
+    expected[OBS_SLICES["box_pos"]] = True
+    assert torch.equal((noisy != 0).any(dim=0), expected)  # only the named parts get noise
+    assert noisy[:, OBS_SLICES["box_pos"]].abs().max() <= 0.02
+    assert obs.abs().max() == 0  # the input is left unchanged
+
+
+def test_stress_summary(tmp_path):
+    def write(name, stress, success):
+        outcomes = {"success": success, "fall_contact": 1 - success, "fall_tilt": 0.0, "time_out": 0.0}
+        summary = {"stress": stress, "outcomes": outcomes, "attempts": 100}
+        (tmp_path / f"{name}_summary.json").write_text(json.dumps(summary))
+
+    write("m_ground_to_box_range_scale-1_2026-01-01_00-00-00", {"range_scale": 1.0}, 1.0)
+    write("m_ground_to_box_push-0.5_2026-01-01_00-00-01", {"push": 0.5}, 0.6)
+    write("m_ground_to_box_push-0.5_2026-01-01_00-00-02", {"push": 0.5}, 0.8)  # a newer run of the same setting
+    write("m_ground_to_box_mass-1.25_push-0.5_2026-01-01_00-00-03", {"push": 0.5, "mass": 1.25}, 0.5)  # combined
+    rows = collect(tmp_path)
+    assert [(r["factor"], r["level"], r["success"]) for r in rows] == [("baseline", 0.0, 1.0), ("push", 0.5, 0.8)]
+    assert plot_stress(rows, tmp_path / "stress.png").exists()
 
 
 # --- skill wrapper -------------------------------------------------------------------------

@@ -21,7 +21,13 @@ box-placement study), in env frame:
 ``scale`` (0..1) narrows every range around its nominal value (box flush, centered,
 square; robot at the reference's own start distance, heading straight): 0 = always
 nominal, 1 = the full shared ranges. Training widens it gradually (a curriculum);
-evaluation always uses 1.
+evaluation always uses 1. The stress test (envs/jump_from_tracking/stress.py) also uses
+``scale`` > 1, ranges WIDER than the shared ones. The gap never goes below 0 (the box
+would overlap the platform) and the start distance never below JUMP1_START_DISTANCE[0]
+(the head would be inside the box).
+
+``robot_lateral`` (stress test, jump 1 only) moves the robot sideways off the middle of
+the box face by up to +-``robot_lateral`` [m], as after an imperfect push.
 
 ``reference_state`` gives the robot's state at any time of the (anchored) reference,
 with velocities, for starting an attempt part-way through the jump ("reference state
@@ -77,10 +83,21 @@ def reference_start_distance(track: ReferenceTrack) -> float:
 
 
 def sample_start(
-    jump: str, track: ReferenceTrack, n: int, device: str | torch.device = "cpu", scale: float = 1.0
+    jump: str,
+    track: ReferenceTrack,
+    n: int,
+    device: str | torch.device = "cpu",
+    scale: float = 1.0,
+    robot_lateral: float = 0.0,
 ) -> StartConditions:
-    """Draw ``n`` random start conditions for ``jump`` (env frame); ``scale`` narrows the ranges (see above)."""
+    """Draw ``n`` random start conditions for ``jump`` (env frame).
+
+    ``scale`` narrows (< 1) or widens (> 1) the ranges, ``robot_lateral`` moves the robot
+    sideways off the box face (jump 1 only); see the module docstring.
+    """
     check_jump(jump)
+    if robot_lateral and jump != "ground_to_box":
+        raise ValueError("robot_lateral is for ground_to_box only (on the box, jump 1's landing sets the start)")
     gap = _u(n, _scaled(C.BOX_GAP_RANGE, 0.0, scale), device)
     offset_y = _u(n, _scaled(C.BOX_LATERAL_RANGE, 0.0, scale), device)
     box_yaw = _u(n, _scaled(C.BOX_YAW_RANGE, 0.0, scale), device)
@@ -97,9 +114,12 @@ def sample_start(
     if jump == "ground_to_box":
         back = torch.tensor([-C.BOX_SIZE[0] / 2, 0.0, 0.0], device=device).expand(n, 3)
         face = box_pos + quat_rotate(box_quat, back)  # middle of the box's front face
-        distance = _u(n, _scaled(C.JUMP1_START_DISTANCE, reference_start_distance(track), scale), device)
+        lo, hi = _scaled(C.JUMP1_START_DISTANCE, reference_start_distance(track), scale)
+        distance = _u(n, (max(lo, float(C.JUMP1_START_DISTANCE[0])), hi), device)  # head never inside the box
         robot_pos[:, 0] = face[:, 0] - distance
         robot_pos[:, 1] = face[:, 1]
+        if robot_lateral:  # (drawn only when used, so normal runs keep the same random numbers)
+            robot_pos[:, 1] += _u(n, (-robot_lateral, robot_lateral), device)
     else:
         rel = ref0.base_pos - torch.tensor(C.BOX_TARGET_POS, device=device)
         rel[:, 2] = 0.0

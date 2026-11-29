@@ -20,6 +20,10 @@ policy is judged with the shared jump rules only):
     * RSI_PROB of the attempts start part-way through the jump (reference state initialization)
     * curriculum: the start/box ranges grow from nominal to the full shared ranges between
       RANDOMIZATION_RAMP_ITERATIONS
+
+``stress_mode({factor: level})`` (after eval_mode) makes conditions harder than in
+evaluation, for the stress test (stress.py): wider ranges, imperfect starts, pushes,
+sensor noise, mass and friction.
 """
 
 import isaaclab.envs.mdp as base_mdp
@@ -40,6 +44,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.reference import check_jump
 
 from . import mdp
 from .agents import STEPS_PER_ITERATION
+from .stress import FRICTION_MAX, OBS_NOISE, PUSH_INTERVAL_S, STRESS_FACTORS
 
 COMMAND = "jump_reference"  # name of the command term that holds the reference
 
@@ -247,6 +252,39 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
         self.terminations.far_from_reference = None
         self.commands.jump_reference.rsi_prob = 0.0
         self.commands.jump_reference.randomization_ramp_steps = None
+        return self
+
+    def stress_mode(self, stress: dict[str, float]) -> "JumpTrackEnvCfg":
+        """Make conditions harder than in evaluation (stress test, stress.py): {factor: level}.
+
+        Call after eval_mode(). Factors that are not given stay at their nominal value.
+        """
+        for name in stress:
+            if name not in STRESS_FACTORS:
+                raise ValueError(f"Unknown stress factor {name!r}; known: {sorted(STRESS_FACTORS)}")
+        cmd = self.commands.jump_reference
+        cmd.range_scale = stress.get("range_scale", 1.0)
+        cmd.robot_lateral = stress.get("robot_lateral", 0.0)
+        cmd.start_joint_noise = stress.get("start_joint_noise", 0.0)
+        cmd.start_speed = stress.get("start_speed", 0.0)
+        if stress.get("obs_noise", 0.0) > 0:
+            level = stress["obs_noise"]
+            self.observations.policy.jump.params["noise"] = {k: level * v for k, v in OBS_NOISE.items()}
+        if stress.get("push", 0.0) > 0:
+            v = stress["push"]
+            self.events.push_robot = EventTerm(
+                func=base_mdp.push_by_setting_velocity,
+                mode="interval",
+                interval_range_s=PUSH_INTERVAL_S,
+                params={"velocity_range": {"x": (-v, v), "y": (-v, v)}},
+            )
+        if "mass" in stress:
+            m = stress["mass"]
+            self.events.add_base_mass.params["mass_distribution_params"] = (1.0 / m, m)
+        if "friction_min" in stress:
+            f = (stress["friction_min"], FRICTION_MAX)
+            self.events.physics_material.params["static_friction_range"] = f
+            self.events.physics_material.params["dynamic_friction_range"] = f
         return self
 
     def play_mode(self):

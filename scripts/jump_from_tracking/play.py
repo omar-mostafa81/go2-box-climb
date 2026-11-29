@@ -21,10 +21,14 @@ Examples (from the repository root):
     # No window (e.g. on the cluster): record 6 s to videos/play_jump_<jump>_<date_time>.mp4
     python scripts/jump_from_tracking/play.py --jump ground_to_box --mode headless --video --duration 6 \
         --checkpoint logs/rsl_rl/go2_jump_track_ground_to_box/<run>/model_1499.pt
+
+    # Watch one robot under a stress-test condition (envs/jump_from_tracking/stress.py)
+    python scripts/jump_from_tracking/play.py --jump ground_to_box --num_envs 1 --stress push=0.5 ...
 """
 
 import argparse
 
+from go2_box_climb.envs.jump_from_tracking.stress import parse_stress, stress_tag
 from go2_box_climb.skills.jump.jump_from_tracking.reference import JUMPS, reference_file
 from go2_box_climb.utils.launch import add_launch_args, close_app, launch
 
@@ -36,11 +40,15 @@ who.add_argument("--checkpoint", type=str, help="Checkpoint (.pt) to load.")
 who.add_argument("--open_loop", action="store_true", help="No policy: follow the reference's joint angles.")
 parser.add_argument("--num_envs", type=int, default=16)
 parser.add_argument("--duration", type=float, default=None, help="Stop after this many seconds (default: until closed).")
+parser.add_argument(
+    "--stress", action="append", metavar="FACTOR=LEVEL", help="Stress test: a harder condition (stress.py); repeatable."
+)
 add_launch_args(parser, default_mode="gui")
 args = parser.parse_args()
 if args.video and args.mode == "headless" and args.duration is None:
     parser.error("--video in headless mode needs --duration (how many seconds to record)")
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
+stress = parse_stress(args.stress)
 
 simulation_app = launch(args)
 
@@ -71,6 +79,8 @@ def _t(x):
 def main():
     env_cfg = JumpTrackEnvCfg().configure(args.jump, str(reference))
     env_cfg.play_mode()
+    if stress:
+        env_cfg.stress_mode(stress)
     env_cfg = resolve_presets(env_cfg)
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.sim.device = args.device
@@ -103,6 +113,7 @@ def main():
     obs = env.get_observations()
     sim_time = 0.0
     name = f"play_jump_{args.jump}" + ("_open_loop" if args.open_loop else "")
+    name += f"_{stress_tag(stress)}" if stress else ""
     video = VideoRecorder(name, fps=1 / C.POLICY_DT, enabled=args.video)  # 1 frame per step
     print("[INFO] Playing. Close the window (or press Ctrl+C) to stop.")
     while simulation_app.is_running():

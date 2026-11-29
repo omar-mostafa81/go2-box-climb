@@ -48,14 +48,14 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/assets/` | Robot, box and platform configurations; `warehouse.py` holds the warehouse look (delivery box, staging platform, decorations, building) and `spawners.py` the "cuboid physics, detailed look" spawner |
 | `go2_box_climb/envs/scene/` | The shared scenes, picked with `--scene`: `basic` (plain floor; jump training) and `warehouse` (final test world) |
 | `go2_box_climb/envs/locomotion/` | Walking training task: environment (stage A walking, stage B + steady push), PPO settings, push force and its ramp |
-| `go2_box_climb/envs/jump_from_tracking/` | Training env of the TO-guided jump policy (basic scene): one config for both jumps, start conditions and reference anchor, rewards, success termination, PPO settings, jump training plot |
+| `go2_box_climb/envs/jump_from_tracking/` | Training env of the TO-guided jump policy (basic scene): one config for both jumps, start conditions and reference anchor, rewards, success termination, PPO settings, jump training plot, stress test |
 | `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policy (basic scene) _(empty for now)_ |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
 | `go2_box_climb/skills/push_mppi/` | MPPI pusher _(empty for now)_ |
 | `go2_box_climb/skills/jump/` | Jump skills: `to/` (trajectory optimization + IK, run once offline → reference files) _(empty for now)_; `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, and `JumpTrackingSkill`); `jump_from_scratch/` _(empty for now)_ |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
-| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py` (TO-guided jump policy) |
+| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `stress_report.py` (TO-guided jump policy) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
 | `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy |
 | `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies _(empty for now)_ |
@@ -525,9 +525,36 @@ exploration noise on.
 ![Jump 1: reward, losses, entropy, action noise, learning rate](figures/jump_tracking_ground_to_box_training.png)
 ![Jump 1: reward terms](figures/jump_tracking_ground_to_box_rewards.png)
 
+*Video check* (`play.py --video`, rendered on an L40S GPU, because the A100s cannot
+render): one robot for 60 s made 29 attempts in a row (each from new random start
+conditions, the robot reset after each one) and succeeded in all 29. With 16 robots for
+6 s, 32 of 33 attempts succeeded and 1 ended in a body-contact fall. The robot jumps the
+way the reference plans it. Right at touch-down the front legs are stretched far forward
+and then swing back under the body within 0.2 s, which looks like a short kick. This
+comes from the reference itself (front thigh angle about 0 rad at landing, back to
+0.84 rad at 0.84 s), not from the policy.
+
 *Limits.* Simulation only, with the same start/box ranges and friction/mass
-randomization as in training. The policy has not been checked on video yet (the A100
-GPUs used for training cannot render).
+randomization as in training. The stress test below measures harder conditions.
+
+**Stress test.** The normal evaluation uses the shared ranges and a robot that starts
+standing still in the reference's first pose, centered on the box, with perfect sensing
+and no disturbances. The stress test (`stress.py`) makes one of these harder at a time,
+at growing levels, and measures the success rate (1024 attempts per level, evaluation
+rules). It shows which condition breaks the jump first and how much margin there is.
+
+| Condition | Normal | Levels tested |
+| --- | --- | --- |
+| Start/box ranges widened around their nominal values (gap never below 0, start never closer than 0.35 m) | 1× | 1.25×, 1.5×, 2× |
+| Robot off-center sideways on the box face (as after an imperfect push) | 0 | ±0.05, ±0.10, ±0.15 m |
+| Start joint angles off the reference's first pose | 0 | ±0.05, ±0.10, ±0.20 rad |
+| Robot already moving at the start (x and y) | 0 | ±0.1, ±0.2, ±0.4 m/s |
+| Velocity kicks during the attempt (x and y), every 0.3–2 s | none | ±0.25, ±0.5, ±1.0 m/s |
+| Sensor noise on the observation: × (lin. vel. 0.1 m/s, ang. vel. 0.2 rad/s, gravity 0.05, joint angle 0.01 rad, joint vel. 1.5 rad/s, box and platform position 2 cm) | 0 | 0.5×, 1×, 2× |
+| Base mass range (1/level to level) | 1.1 | 1.15, 1.25, 1.4 |
+| Lowest friction (top stays 1.25) | 0.4 | 0.3, 0.2 |
+
+Results: not run yet.
 
 **How to run.**
 ```bash
@@ -539,15 +566,22 @@ python scripts/jump_from_tracking/eval.py --jump ground_to_box --open_loop --rou
 python scripts/jump_from_tracking/train.py --jump ground_to_box --reference $REF       # --max_iterations 20 for a quick check
 python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --checkpoint logs/rsl_rl/go2_jump_track_ground_to_box/<run>/model_1499.pt
 python scripts/jump_from_tracking/play.py --jump ground_to_box --reference $REF --mode headless --video --duration 6 --checkpoint <run>/model_1499.pt
+# stress test: one eval per setting, then the table and plot
+for s in $(python scripts/jump_from_tracking/stress_report.py --plan); do
+  python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --num_envs 512 --rounds 2 --stress $s --checkpoint <run>/model_1499.pt
+done
+python scripts/jump_from_tracking/stress_report.py --dir <run>/eval/stress
+python scripts/jump_from_tracking/play.py --jump ground_to_box --reference $REF --num_envs 1 --stress push=0.5 --mode headless --video --duration 20 --checkpoint <run>/model_1499.pt
 ```
 The same commands with `--jump box_to_platform` train and check jump 2. `eval.py` writes
 one shared trial-log row per attempt (`common/formats.py`) to `<run>/eval/`, plus a
-summary JSON.
+summary JSON; stress runs go to `<run>/eval/stress/`, with the setting in the file names.
 
 **Code.**
 - `go2_box_climb/envs/jump_from_tracking/`: `jump_env_cfg.py` (environment, reward
   weights), `mdp.py` (reference and start-condition command, observation, rewards,
-  success termination, open-loop actions), `agents.py` (PPO), `plots.py` (jump plot).
+  success termination, open-loop actions), `agents.py` (PPO), `plots.py` (jump plot),
+  `stress.py` (stress-test conditions and the sweep summary, Isaac-free).
 - `go2_box_climb/skills/jump/jump_from_tracking/` (Isaac-free): `reference.py`,
   `start.py`, `kinematics.py`, `checks.py`, `observation.py`, `jump_math.py`,
   `jump_policy.py` and `jump_skill.py` (`JumpTrackingSkill`, the `Skill` for the sequencer).
