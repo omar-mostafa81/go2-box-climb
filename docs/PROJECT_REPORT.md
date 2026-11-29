@@ -558,7 +558,52 @@ condition, to show which condition the failures come from.
 | Base mass range (1/level to level) | 1.1 | 1.15, 1.25, 1.4 |
 | Lowest friction (top stays 1.25) | 0.4 | 0.3, 0.2 |
 
-Results: not run yet.
+*Stress-test results* (jump 1, `model_1499.pt`, 1024 attempts per setting; the normal
+evaluation, with every condition at "Normal", succeeds 100%):
+
+| Condition | Success at each level |
+| --- | --- |
+| Start/box ranges widened | 1.25×: 99.7%, 1.5×: 95.8%, 2×: 73.9% |
+| Robot off-center sideways | 0.05 m: 100%, 0.10 m: 100%, 0.15 m: 99.2% |
+| Start joint angles off the first pose | 0.05 rad: 100%, 0.10 rad: 100%, 0.20 rad: 99.8% |
+| Robot already moving at the start | 0.1 m/s: 99.8%, 0.2 m/s: 100%, 0.4 m/s: 99.5% |
+| One push during the jump | 0.25 m/s: 99.7%, 0.5 m/s: 98.3%, 1.0 m/s: 52.4% |
+| Sensor noise | 0.5×: 99.9%, 1×: 99.9%, 2×: 96.7% |
+| Base mass range | 1.15: 100%, 1.25: 100%, 1.4: 100% |
+| Lowest friction | 0.3: 99.7%, 0.2: 99.8% |
+
+![Jump 1 stress test: success rate when one condition gets harder](figures/jump_tracking_ground_to_box_stress.png)
+
+What this means:
+- The jump does not care about a robot that starts off-center, in a slightly different
+  pose or already moving, about a lighter or heavier body, or about slippery feet: every
+  level stays at 99% or more.
+- Sensor noise at the level used by Isaac Lab's walking tasks (1×) does not matter. At
+  2× the success drops to 96.7%, mostly by the time limit: the noisy actions make the
+  robot shake, so it rarely stands still for the full second.
+- Pushes up to 0.5 m/s during the jump hardly matter (98.3%). A 1.0 m/s push fails about
+  half the attempts: 28% falls and 19% time limits.
+- Widening the start/box ranges to 1.5× still gives 95.8%, and 2× gives 73.9%.
+
+*Which conditions the 2× failures come from* (`--breakdown` of the 2× run; each row is
+a quarter of that condition's values, with all other conditions also at 2×):
+
+| Condition (shared range) | Success, from the smallest to the largest quarter |
+| --- | --- |
+| Box gap to the platform (0–0.15 m) | 0–0.075 m: 98.0%, 0.075–0.15 m: 96.5%, 0.15–0.22 m: 75.2%, 0.22–0.30 m: 27.3% |
+| Box rotation (±15°) | 0–7.5°: 90.6%, 7.5–15°: 81.1%, 15–22.5°: 71.5%, 22.5–30°: 53.9% |
+| Box sideways offset, robot heading, start distance | 70–78% in every quarter |
+
+The failures come from two conditions outside the shared ranges: a box more than
+0.15 m from the platform, and a box turned by more than 15°. While the gap stays inside
+its shared range, the jump succeeds 96.5–98% even with every other condition at 2×.
+Sideways offset, robot heading and start distance make no difference.
+
+*Limits of the stress test.* Each condition is made harder alone, never several at once
+(except in the widened-range rows, where all start/box ranges grow together). The jump
+is only robust inside the gap and rotation ranges it was trained on, so a push skill
+that leaves the box farther than 0.15 m from the platform or turned by more than 15°
+needs a jump trained on wider ranges.
 
 **How to run.**
 ```bash
@@ -575,6 +620,7 @@ for s in $(python scripts/jump_from_tracking/stress_report.py --plan); do
   python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --num_envs 512 --rounds 2 --stress $s --checkpoint <run>/model_1499.pt
 done
 python scripts/jump_from_tracking/stress_report.py --dir <run>/eval/stress
+python scripts/jump_from_tracking/stress_report.py --breakdown <run>/eval/stress/<...>_range_scale-2_<...>_trials.csv
 python scripts/jump_from_tracking/play.py --jump ground_to_box --reference $REF --num_envs 1 --stress push=0.5 --mode headless --video --duration 20 --checkpoint <run>/model_1499.pt
 ```
 The same commands with `--jump box_to_platform` train and check jump 2. `eval.py` writes
