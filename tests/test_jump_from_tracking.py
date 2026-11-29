@@ -2,7 +2,8 @@
 
 Covers everything that does not need the simulator: rotation helpers, reference
 lookup and anchoring, the placeholder references, foot kinematics, start conditions,
-success checks, the observation layout, the skill wrapper and the stress-test settings.
+success checks, the observation layout, the calm front-leg landing, the skill wrapper and
+the stress-test settings.
 """
 
 import json
@@ -33,6 +34,13 @@ from go2_box_climb.skills.jump.jump_from_tracking import JumpTrackingSkill
 from go2_box_climb.skills.jump.jump_from_tracking import jump_math as M
 from go2_box_climb.skills.jump.jump_from_tracking.checks import feet_on_target, settle_steps, success_now, tilted_over
 from go2_box_climb.skills.jump.jump_from_tracking.kinematics import foot_positions, foot_positions_base, stance_height
+from go2_box_climb.skills.jump.jump_from_tracking.landing import (
+    FRONT_LEG_JOINTS,
+    front_leg_speed_sq,
+    front_liftoff_time,
+    landing_joint_targets,
+    update_front_landing,
+)
 from go2_box_climb.skills.jump.jump_from_tracking.observation import OBS_DIM, OBS_SLICES, jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import (
     JUMPS,
@@ -380,6 +388,64 @@ def test_stress_breakdown(tmp_path):
     assert [s for _, _, _, s in gap_bins] == [1.0, 1.0, 0.0] and [n for _, _, n, _ in gap_bins] == [10, 10, 10]
     distance_bins = table["start distance to box face [m]"]  # 0.45 m in every row: all in the first bin
     assert distance_bins[0][0] == pytest.approx(0.45) and distance_bins[0][2] == 30
+
+
+# --- calm front-leg landing (skills/jump/jump_from_tracking/landing.py) --------------------
+
+
+def test_front_leg_joints():
+    names = [C.JOINT_NAMES[i] for i in FRONT_LEG_JOINTS]
+    assert names == [f"{leg}_{j}_joint" for j in ("hip", "thigh", "calf") for leg in ("FL", "FR")]
+
+
+def test_front_liftoff_time():
+    t = np.arange(6) * 0.1
+    contact = np.ones((6, 4), dtype=bool)
+    assert front_liftoff_time(t, contact) == pytest.approx(0.5)  # front feet never lift: the end time
+    contact[2:4, :2] = False  # front feet up from 0.2 s
+    assert front_liftoff_time(t, contact) == pytest.approx(0.2)
+    contact[2, 0] = True  # FL still down at 0.2 s: lift-off is when BOTH front feet are up
+    assert front_liftoff_time(t, contact) == pytest.approx(0.3)
+
+
+@pytest.mark.parametrize("jump", JUMPS)
+def test_front_liftoff_before_landing(jump):
+    track = ReferenceTrack(placeholder_reference(jump))
+    assert 0.0 < track.front_liftoff_time < track.landing_time
+
+
+def test_front_landing_flags():
+    airborne, landed = torch.zeros(1, dtype=torch.bool), torch.zeros(1, dtype=torch.bool)
+
+    def step(time, fl, fr, fresh=True):  # one policy step of one robot; planned front lift-off at 0.3 s
+        out = update_front_landing(
+            airborne, landed, torch.tensor([time]), 0.3, torch.tensor([[fl, fr]]), torch.tensor([fresh])
+        )
+        return bool(out[0])
+
+    assert not step(0.1, False, False)  # off the ground before the planned lift-off (e.g. a start placed high)
+    assert not step(0.2, True, True)  # ... so touching down then is no landing
+    assert not step(0.35, True, True)  # after the lift-off time, but the feet are still on the start surface
+    assert not step(0.4, False, False, fresh=False)  # contact data from the previous attempt (reset step)
+    assert not airborne.item()
+    assert not step(0.45, False, False)  # really in the air now
+    assert airborne.item()
+    assert step(0.6, True, False)  # one front foot down again: landed
+    assert step(0.62, False, False)  # stays landed when the foot bounces
+
+
+def test_landing_joint_targets():
+    ref = torch.zeros(2, 12)
+    final = torch.arange(12, dtype=torch.float32)
+    landed = torch.tensor([False, True])
+    out = landing_joint_targets(ref, final, landed)
+    front = list(FRONT_LEG_JOINTS)
+    rear = [i for i in range(12) if i not in front]
+    assert torch.equal(out[0], ref[0])  # not landed: the reference
+    assert torch.equal(out[1, front], final[front])  # landed: front legs -> final pose
+    assert torch.equal(out[1, rear], ref[1, rear])  # ... rear legs keep the reference
+    assert torch.equal(ref, torch.zeros(2, 12))  # the input is not changed
+    assert front_leg_speed_sq(torch.ones(2, 12), landed).tolist() == [0.0, 6.0]
 
 
 # --- skill wrapper -------------------------------------------------------------------------

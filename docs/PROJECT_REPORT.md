@@ -532,7 +532,9 @@ conditions, the robot reset after each one) and succeeded in all 29. With 16 rob
 way the reference plans it. Right at touch-down the front legs are stretched far forward
 and then swing back under the body within 0.2 s, which looks like a short kick. This
 comes from the reference itself (front thigh angle about 0 rad at landing, back to
-0.84 rad at 0.84 s), not from the policy.
+about 0.87 rad by 0.80 s), not from the policy or its rewards: the open-loop replay
+(`play.py --open_loop`, the motors follow the reference with no policy and no reward)
+shows the same sweep.
 
 *Limits.* Simulation only, with the same start/box ranges and friction/mass
 randomization as in training. The stress test below measures harder conditions.

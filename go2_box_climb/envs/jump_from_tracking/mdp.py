@@ -3,8 +3,10 @@
     JumpReferenceCommand   holds the reference, places robot and box at every reset
                            (random start conditions from common/constants.py), and
                            remembers each robot's start pose (the reference's anchor)
+                           and whether its front feet have landed (calm landing, landing.py)
     jump_obs               the policy observation (built by the Isaac-free observation.py)
     track_* rewards        closeness to the reference at the current time
+    front_leg_speed_...    calm landing: front-leg joint speed once the front feet are down
     JumpSuccess            success termination (conditions held for JUMP_SUCCESS_SETTLE_S)
     open_loop_actions      actions that just replay the reference's joint angles (checks)
 
@@ -31,6 +33,12 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (
     success_now,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle
+from go2_box_climb.skills.jump.jump_from_tracking.landing import (
+    FRONT_FEET,
+    front_leg_speed_sq,
+    landing_joint_targets,
+    update_front_landing,
+)
 from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import Anchor, ReferenceSample, load_reference
 from go2_box_climb.skills.jump.jump_from_tracking.start import reference_state, sample_start
@@ -84,6 +92,13 @@ class JumpReferenceCommand(CommandTerm):
         # stress test: when this attempt's one push comes, and whether it came already
         self.push_time = torch.zeros(n, device=self.device)
         self.pushed = torch.ones(n, dtype=torch.bool, device=self.device)
+        # calm landing (landing.py): front feet really in the air / down again, per env (False at every reset)
+        self.front_airborne = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self.front_down = torch.zeros(n, dtype=torch.bool, device=self.device)
+        front_feet = [FEET[i] for i in FRONT_FEET]
+        self.front_feet = SceneEntityCfg(cfg.contact_sensor_name, body_names=front_feet, preserve_order=True)
+        self.front_feet.resolve(env.scene)
+        self.final_joint_pos = self.track.joint_pos[-1]  # (12,) the reference's final (standing) pose
         self.metrics["error_joint_pos"] = torch.zeros(n, device=self.device)
         self.metrics["error_base_pos"] = torch.zeros(n, device=self.device)
         self.metrics["randomization"] = torch.zeros(n, device=self.device)  # curriculum scale (0..1) in use
@@ -115,6 +130,27 @@ class JumpReferenceCommand(CommandTerm):
     def targets(self, lookahead: float = 0.0) -> ReferenceSample:
         """Anchored reference values at time() + lookahead (env frame)."""
         return self.track.at_anchored(self.time() + lookahead, self.anchor)
+
+    def front_landed(self) -> torch.Tensor:
+        """(N,) True once a front foot is down again after the front feet were really in the air (landing.py).
+
+        Updates the flags from the contact sensor; calling it again in the same step changes nothing.
+        """
+        sensor = self._env.scene.sensors[self.front_feet.name]
+        f = _t(sensor.data.net_forces_w)[:, self.front_feet.body_ids, :]
+        contact = torch.linalg.norm(f, dim=-1) > self.cfg.foot_contact_force
+        fresh = self._env.episode_length_buf > 0  # right after a reset the sensor still shows the previous attempt
+        return update_front_landing(
+            self.front_airborne, self.front_down, self.time(), self.track.front_liftoff_time, contact, fresh
+        )
+
+    def joint_targets(self) -> torch.Tensor:
+        """(N, 12) joint angles the policy is rewarded for: the reference's, except that with
+        ``calm_front_landing`` the front legs are asked for the final pose once they are down."""
+        q = self.targets().joint_pos
+        if not self.cfg.calm_front_landing:
+            return q
+        return landing_joint_targets(q, self.final_joint_pos, self.front_landed())
 
     @property
     def command(self) -> torch.Tensor:
@@ -174,6 +210,8 @@ class JumpReferenceCommand(CommandTerm):
         self.target_yaw[ids] = s.anchor.target_yaw
         self.box_gap[ids], self.box_offset_y[ids], self.box_yaw[ids] = s.box_gap, s.box_offset_y, s.box_yaw
         self.start_distance[ids] = s.start_distance
+        self.front_airborne[ids] = False
+        self.front_down[ids] = False
         if self.cfg.push_speed > 0:  # stress test: one push at a random time before the planned landing
             self.push_time[ids] = t0 + torch.rand(n, device=self.device) * (self.track.landing_time - t0).clamp(min=0.0)
             self.pushed[ids] = False
@@ -195,11 +233,14 @@ class JumpReferenceCommand(CommandTerm):
         self.pushed[ids] = True
 
     def _update_metrics(self):
-        """Add up the tracking errors of this step (turned into per-episode means in reset)."""
+        """Add up the tracking errors of this step (turned into per-episode means in reset).
+
+        The joint error is measured against what the policy is rewarded for (joint_targets).
+        """
         ref = self.targets()
         q = _t(self.robot.data.joint_pos)
         p = _t(self.robot.data.root_pos_w) - self._env.scene.env_origins
-        self.metrics["error_joint_pos"] += torch.linalg.norm(q - ref.joint_pos, dim=-1)
+        self.metrics["error_joint_pos"] += torch.linalg.norm(q - self.joint_targets(), dim=-1)
         self.metrics["error_base_pos"] += torch.linalg.norm(p - ref.base_pos, dim=-1)
 
     def reset(self, env_ids: Sequence[int] | None = None) -> dict[str, float]:
@@ -230,6 +271,10 @@ class JumpReferenceCommandCfg(CommandTermCfg):
     start_joint_noise: float = 0.0  # start joint angles +- this off the reference's first pose [rad]
     start_speed: float = 0.0  # start velocity +- this in x and y [m/s]
     push_speed: float = 0.0  # one push of this size [m/s], random direction, before the planned landing
+    # calm landing (landing.py): once the front feet are down again, front legs -> final pose, speed penalized
+    calm_front_landing: bool = True
+    contact_sensor_name: str = "contact_forces"
+    foot_contact_force: float = 1.0  # [N] a foot counts as touching above this force
 
 
 def reference_term(env: ManagerBasedRLEnv, command_name: str) -> JumpReferenceCommand:
@@ -272,9 +317,12 @@ def jump_obs(env: ManagerBasedRLEnv, command_name: str, noise: dict[str, float] 
 
 
 def track_joint_pos_exp(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:
-    """Joint angles close to the reference (sum of squared errors over the 12 joints)."""
-    ref = reference_term(env, command_name).targets()
-    err = torch.sum(torch.square(_t(env.scene["robot"].data.joint_pos) - ref.joint_pos), dim=-1)
+    """Joint angles close to the reference (sum of squared errors over the 12 joints).
+
+    With the calm landing, the front legs' targets become the final pose once the front feet are down.
+    """
+    target = reference_term(env, command_name).joint_targets()
+    err = torch.sum(torch.square(_t(env.scene["robot"].data.joint_pos) - target), dim=-1)
     return torch.exp(-err / std**2)
 
 
@@ -318,6 +366,15 @@ def feet_on_target_after_landing(env: ManagerBasedRLEnv, command_name: str, asse
     on = feet_on_target(cmd.cfg.jump, feet, box_pos, _t(cmd.box.data.root_quat_w), FOOT_RADIUS)
     landed = (cmd.time() >= cmd.track.landing_time).float()
     return on.float().mean(dim=-1) * landed
+
+
+def front_leg_speed_after_landing(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
+    """Calm landing: sum of squared front-leg joint speeds [rad^2/s^2] once the front feet are down
+    again (landing.py), 0 before. Used with a negative weight."""
+    cmd = reference_term(env, command_name)
+    if not cmd.cfg.calm_front_landing:
+        return torch.zeros(env.num_envs, device=env.device)
+    return front_leg_speed_sq(_t(cmd.robot.data.joint_vel), cmd.front_landed())
 
 
 # =============================================================================

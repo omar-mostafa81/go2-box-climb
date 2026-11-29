@@ -10,7 +10,9 @@ conditions (see mdp.JumpReferenceCommand).
     action        12 joint targets: DEFAULT_JOINT_POS + ACTION_SCALE * action (PD, shared contract)
     rewards       follow the reference (base height / position / orientation, joints, foot
                   contacts) + feet on the target after the planned landing + success bonus
-                  - fall penalty - effort and smoothness penalties
+                  - fall penalty - effort and smoothness penalties; calm landing: once the
+                  front feet are down again, the front legs are asked for the final pose and
+                  their speed is penalized (skills/jump/jump_from_tracking/landing.py)
     episode end   success (held JUMP_SUCCESS_SETTLE_S), fall (trunk/head contact or tilt
                   > JUMP_MAX_TILT), or JUMP_TIME_LIMIT_S
 
@@ -61,6 +63,11 @@ WEIGHTS = {
     "track_joint_pos": 1.0,
     "track_foot_contact": 0.5,
     "feet_on_target": 1.0,  # per step, from the planned landing on
+    # calm landing (landing.py): squared front-leg joint speed [rad^2/s^2] once the front feet are down
+    # again. Starting value from a rough estimate: at 0.05 the best trade-off between this cost and
+    # the joint reward is a return of the front legs (0.8 rad) in about 0.3 s, about twice as slow
+    # as the reference's own swing back (0.16 s). Check it in the video.
+    "front_leg_speed_after_landing": -0.05,
     "success": 250.0,
     "fall": -250.0,
     "action_rate": -0.01,
@@ -89,7 +96,7 @@ BASE_MASS_RANGE = (1 / 1.1, 1.1)  # base mass scale (TO's MuJoCo check: the plan
 
 @configclass
 class CommandsCfg:
-    jump_reference = mdp.JumpReferenceCommandCfg(jump="ground_to_box")
+    jump_reference = mdp.JumpReferenceCommandCfg(jump="ground_to_box", foot_contact_force=FOOT_CONTACT_FORCE)
 
 
 @configclass
@@ -175,6 +182,11 @@ class RewardsCfg:
         func=mdp.feet_on_target_after_landing,
         weight=WEIGHTS["feet_on_target"],
         params={"command_name": COMMAND, "asset_cfg": FEET_BODIES},
+    )
+    front_leg_speed_after_landing = RewTerm(
+        func=mdp.front_leg_speed_after_landing,
+        weight=WEIGHTS["front_leg_speed_after_landing"],
+        params={"command_name": COMMAND},
     )
     success = RewTerm(func=base_mdp.is_terminated_term, weight=WEIGHTS["success"], params={"term_keys": "success"})
     fall = RewTerm(
