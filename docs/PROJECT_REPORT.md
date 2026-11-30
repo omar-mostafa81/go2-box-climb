@@ -574,11 +574,20 @@ What this means:
   to the box. It is quick and does not cost any success.
 - *A brief rear-calf touch.* In 3 of 4 attempts a rear calf brushes the box's near edge
   for about 57 ms right after touch-down; the robot then stands with all four feet on
-  the box. The cause is geometry. The box leaves little room (rear feet planned 7 cm
-  inside the near edge, head 1 cm from the platform face), and the Go2's rear knees point
-  backwards. When the rear legs fold to soften the landing, the calves reach back over
-  the edge. Avoiding the touch needs more room for the rear feet in the plan (for example,
-  rear feet landing further under the body), which is a change to the reference (4.3).
+  the box. The cause is the plan's tight landing, which the policy's small landing error
+  then uses up. The Go2's rear knees point backwards. In the reference the rear feet land
+  7.2 cm inside the near edge, while the rear knees hang 14 cm behind it and only 3.5–4.5 cm
+  above the box top, so each rear calf lies almost flat across the edge.
+  - *Plan* (`reference_clearance.py`): the calf's center line passes only 2.6–3.2 cm from
+    the edge during the first 0.12 s after the landing.
+  - *Policy* (`eval.py --motion`): it lands the rear feet about 2 cm closer to the edge
+    (5.4 cm inside), and the calf's center line comes within 0.4 cm of the edge on average.
+    It is 0.1 cm in the attempts with a touch and 1.0 cm in those without, so a calf touches
+    once its center line is within about 1 cm (about the calf's radius).
+
+  The plan therefore leaves only about 1.5 cm of free space, less than the policy's landing
+  error. Removing the touch needs more room in the reference (4.3): rear feet further inside
+  the box, or rear legs folded less so the knees stay higher.
 
 *Video check* (`play.py --video`, rendered on an L40S GPU, because the A100s cannot
 render): the robot lands on the box, a rear calf briefly touches the box's near edge,
@@ -685,8 +694,11 @@ joint error to the final pose after landing (mean and maximum), how long a front
 thigh or calf touches anything (only the feet should), and where each rear foot first
 touches after the front landing (how far inside the target's near edge, and whether it is
 on the target top), and how close each rear calf comes to that edge after the front
-landing. That last one is the shortest side-view distance from the edge to the calf's
-center line (knee to foot), without the calf's thickness. It also prints a short summary.
+landing. That one is the shortest side-view distance from the edge to the calf's
+center line (knee to foot), without the calf's thickness. It also measures each foot's slip
+after the landing: from its first touch to the end of the attempt, how far it slid while
+it stayed down, and how far it moved in all (more than it slid means it stepped). It also
+prints a short summary.
 `reference_clearance.py` computes the same distances for the reference itself (from its
 joint angles, in the nominal scene), so the plan and the policy can be compared.
 

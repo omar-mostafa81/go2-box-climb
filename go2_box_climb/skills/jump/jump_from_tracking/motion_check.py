@@ -33,6 +33,12 @@
    go2_geometry), so a calf touches the edge somewhat above 0; comparing attempts with and
    without a rear thigh/calf touch shows where. scripts/jump_from_tracking/reference_clearance.py
    computes the same distance for the reference itself.
+
+6. Feet after the landing (slip). For each foot, from its first step touching something after
+   the front feet landed to the end of the attempt: how far it slid while it stayed down (the
+   horizontal path between consecutive steps with the foot down) [m], and how far it ended up
+   from where it first touched (straight line) [m]. Moving more in all than it slid means the
+   foot was lifted and set down again (a step), not that it slipped.
 """
 
 import numpy as np
@@ -130,6 +136,12 @@ class MotionLog:
         self.rear_edge = torch.full((n, 2), float("nan"), device=dev)
         self.rear_on_top = torch.zeros(n, 2, dtype=torch.bool, device=dev)
         self.calf_clear = torch.full((n, 2), float("inf"), device=dev)
+        self.feet_down = torch.zeros(n, 4, dtype=torch.bool, device=dev)  # touched after the front landing
+        self.touch_xy = torch.zeros(n, 4, 2, device=dev)
+        self.last_xy = torch.zeros(n, 4, 2, device=dev)
+        self.prev_xy = torch.zeros(n, 4, 2, device=dev)
+        self.prev_contact = torch.zeros(n, 4, dtype=torch.bool, device=dev)
+        self.slide = torch.zeros(n, 4, device=dev)
 
     def update(
         self,
@@ -143,6 +155,8 @@ class MotionLog:
         rear_edge: torch.Tensor,
         rear_on_top: torch.Tensor,
         rear_calf_clear: torch.Tensor,
+        feet_xy: torch.Tensor,
+        feet_contact: torch.Tensor,
     ) -> None:
         """One control step.
 
@@ -151,7 +165,8 @@ class MotionLog:
         front_err: (N, 2) from ``landing.front_leg_errors``; leg_touch: (N, 2) bool, a thigh or calf
         of the (front, rear) pair touches something; rear_edge: (N, 2) [m] from ``inside_near_edge``;
         rear_on_top: (N, 2) bool, the rear foot stands on the target top (checks.feet_on_target);
-        rear_calf_clear: (N, 2) [m] from ``calf_edge_clearance`` (RL, RR).
+        rear_calf_clear: (N, 2) [m] from ``calf_edge_clearance`` (RL, RR); feet_xy: (N, 4, 2) all
+        feet's horizontal positions [m] and feet_contact: (N, 4) bool, FEET order.
         """
         early = active & (time <= self.window_end)
         both_up = ~rear_contact.any(dim=-1)
@@ -171,11 +186,27 @@ class MotionLog:
         self.rear_down = self.rear_down | first
         clear = torch.where(after.unsqueeze(-1), rear_calf_clear, torch.full_like(rear_calf_clear, float("inf")))
         self.calf_clear = torch.minimum(self.calf_clear, clear)
+        # feet after the landing: where each first touched, how far it slid while down, where it is now
+        first4 = after.unsqueeze(-1) & feet_contact & ~self.feet_down
+        self.touch_xy = torch.where(first4.unsqueeze(-1), feet_xy, self.touch_xy)
+        self.feet_down = self.feet_down | first4
+        down = after.unsqueeze(-1) & self.feet_down & feet_contact & self.prev_contact & ~first4
+        step = torch.linalg.norm(feet_xy - self.prev_xy, dim=-1)
+        self.slide = self.slide + torch.where(down, step, torch.zeros_like(step))
+        self.last_xy = torch.where(active.view(-1, 1, 1), feet_xy, self.last_xy)
+        self.prev_xy = feet_xy
+        self.prev_contact = feet_contact
 
     def results(self) -> dict[str, torch.Tensor]:
         """(N,) per-robot values, named like the columns of the motion log."""
         mean = self.err_sum / self.err_steps.clamp(min=1.0).unsqueeze(-1)
         clear = torch.where(torch.isinf(self.calf_clear), torch.full_like(self.calf_clear, float("nan")), self.calf_clear)
+        nan4 = torch.full_like(self.slide, float("nan"))  # nan: the foot touched nothing after the front landing
+        slide = torch.where(self.feet_down, self.slide, nan4)
+        net = torch.where(self.feet_down, torch.linalg.norm(self.last_xy - self.touch_xy, dim=-1), nan4)
+        feet = {
+            f"{name.lower()}_{kind}_m": v[:, i] for i, name in enumerate(FEET) for kind, v in (("slide", slide), ("net", net))
+        }
         return {
             "rear_air_s": self.rear_air_s,
             "rear_travel_m": self.rear_travel,
@@ -192,6 +223,7 @@ class MotionLog:
             "rr_on_top": self.rear_on_top[:, 1].float(),
             "rl_calf_clear_m": clear[:, 0],  # nan: no front landing
             "rr_calf_clear_m": clear[:, 1],
+            **feet,
         }
 
 
@@ -249,6 +281,20 @@ def motion_summary(rows: list[dict]) -> list[str]:
             f"subtracted): mean {sum(c) / len(c) * 100:.1f} cm, lowest {min(c) * 100:.1f} cm; "
             f"{group('attempts with a rear thigh/calf touch', touch)}, {group('without', free)}"
         )
+    parts = []
+    for pair, keys in (("front", ("fl", "fr")), ("rear", ("rl", "rr"))):
+
+        def touched(kind: str) -> list[float]:  # the pair's feet that touched after the front landing
+            return [r[f"{f}_{kind}_m"] for r in rows for f in keys if not np.isnan(r[f"{f}_{kind}_m"])]
+
+        slid, moved = touched("slide"), touched("net")
+        if slid:
+            parts.append(
+                f"{pair} feet slid {sum(slid) / len(slid) * 100:.1f} cm (largest {max(slid) * 100:.1f}), "
+                f"moved {sum(moved) / len(moved) * 100:.1f} cm in all (largest {max(moved) * 100:.1f})"
+            )
+    if parts:
+        lines.append("Feet from their first touch after the front landing to the end of the attempt: " + "; ".join(parts))
     lo, hi = SHIFT_GROUPS
     groups = (
         (f"< {lo * 100:.0f} cm", lambda s: s < lo),

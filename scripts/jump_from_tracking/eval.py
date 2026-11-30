@@ -13,8 +13,9 @@ so the box-placement study and the sequencer can read it.
                                       (envs/jump_from_tracking/stress.py); repeat to combine
     --motion                          also measure, per attempt, the front legs after landing,
                                       the rear feet before take-off, thigh/calf contacts,
-                                      where the rear feet land and how close the rear calves
-                                      come to the box edge (motion_check.py)
+                                      where the rear feet land, how close the rear calves
+                                      come to the box edge, and how far the feet slide after
+                                      landing (motion_check.py)
 
 Output (never overwritten, a new time stamp per run):
     checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv and _summary.json
@@ -124,6 +125,8 @@ def main():
             box_pos, box_quat = _t(cmd.box.data.root_pos_w) - origins, _t(cmd.box.data.root_quat_w)
             return {
                 "rear_calf_clear": calf_edge_clearance(args.jump, knees, feet[:, rear], box_pos, box_quat),
+                "feet_xy": feet[..., :2],
+                "feet_contact": touching(feet_sensor),
                 "rear_feet_xy": feet[:, rear, :2],
                 "rear_contact": touching(feet_sensor)[:, rear],
                 "leg_touch": torch.stack([touching(ids).any(dim=-1) for ids in leg_sensor], dim=-1),

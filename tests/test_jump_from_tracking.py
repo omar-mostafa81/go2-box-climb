@@ -504,15 +504,19 @@ def test_motion_log():
     xy0 = torch.zeros(2, 2, 2)  # 2 robots, rear feet (RL, RR) at the origin, both facing +x
     log = MotionLog(xy0, torch.zeros(2), window_end=0.12, dt=0.05)
 
-    def step(time, active, dx0, rear_down0, landed, err0, legs, edge0, top0, calf0):  # robot 1 stands still
-        xy = xy0.clone()
+    def step(time, active, dx0, rear_down0, landed, err0, legs, edge0, top0, calf0, feet0=None, contact0=None):
+        xy = xy0.clone()  # robot 1 stands still
         xy[0, :, 0] = dx0
         down = torch.tensor([[rear_down0, rear_down0], [True, True]])
+        feet = torch.zeros(2, 4, 2)
+        if feet0 is not None:
+            feet[0] = torch.tensor(feet0)
+        contact = torch.tensor([contact0 or [True] * 4, [True] * 4])
         log.update(
             torch.tensor(active), torch.full((2,), time), xy, down, torch.tensor(landed),
             torch.tensor([err0, [0.0, 0.0]]), leg_touch=torch.tensor(legs),
             rear_edge=torch.tensor([edge0, [0.0, 0.0]]), rear_on_top=torch.tensor([top0, [True, True]]),
-            rear_calf_clear=torch.tensor([calf0, [0.0, 0.0]]),
+            rear_calf_clear=torch.tensor([calf0, [0.0, 0.0]]), feet_xy=feet, feet_contact=contact,
         )  # fmt: skip
 
     no, near = [[False, False], [False, False]], [0.001, 0.001]  # calves near the edge before landing: not counted
@@ -520,11 +524,17 @@ def test_motion_log():
     step(0.10, [True, True], 0.05, True, [False, False], [9.0, 9.0], no, [9.0, 9.0], [True, True], near)  # 5 cm on
     # after the window (travel is kept); robot 0's front feet land, its rear feet are down (recorded now:
     # RL short of the edge, RR on the top) and a rear calf touches
+    # feet (FL, FR, RL, RR): FL, RL, RR touch now; FR is still in the air
     rear_calf = [[False, True], [False, False]]
-    step(0.15, [True, True], 0.50, True, [True, False], [0.4, 0.1], rear_calf, [-0.02, 0.04], [False, True], [0.06, 0.04])
-    # robot 1 finished: not counted; robot 0's rear feet keep their first touch, calf clearances their minimum
+    feet, contact = [[0.10, 0.0], [0.30, 0.0], [0.0, 0.0], [0.0, 0.0]], [True, False, True, True]
+    step(0.15, [True, True], 0.50, True, [True, False], [0.4, 0.1], rear_calf, [-0.02, 0.04], [False, True],
+         [0.06, 0.04], feet, contact)  # fmt: skip
+    # robot 1 finished: not counted; robot 0's rear feet keep their first touch, calf clearances their minimum;
+    # FL slides 3 cm while down, FR touches (first touch here), RL is lifted and moved 4 cm (a step, no slide)
     legs = [[False, True], [True, True]]
-    step(0.20, [True, False], 0.50, True, [True, True], [0.2, 0.1], legs, [0.05, 0.06], [True, True], [0.03, 0.05])
+    feet, contact = [[0.13, 0.0], [0.30, 0.05], [0.04, 0.0], [0.0, 0.0]], [True, True, False, True]
+    step(0.20, [True, False], 0.50, True, [True, True], [0.2, 0.1], legs, [0.05, 0.06], [True, True],
+         [0.03, 0.05], feet, contact)  # fmt: skip
     r = {k: v.tolist() for k, v in log.results().items()}
     assert r["rear_air_s"] == pytest.approx([0.05, 0.0])
     assert r["rear_travel_m"] == pytest.approx([0.05, 0.0])
@@ -538,6 +548,11 @@ def test_motion_log():
     assert r["rl_on_top"] == [0.0, 0.0] and r["rr_on_top"] == [1.0, 0.0]
     assert r["rl_calf_clear_m"] == pytest.approx([0.03, math.nan], nan_ok=True)
     assert r["rr_calf_clear_m"] == pytest.approx([0.04, math.nan], nan_ok=True)
+    slid = [r[f"{f}_slide_m"][0] for f in ("fl", "fr", "rl", "rr")]
+    moved = [r[f"{f}_net_m"][0] for f in ("fl", "fr", "rl", "rr")]
+    assert slid == pytest.approx([0.03, 0.0, 0.0, 0.0], abs=1e-6)
+    assert moved == pytest.approx([0.03, 0.0, 0.04, 0.0], abs=1e-6)
+    assert all(math.isnan(r[f"{f}_slide_m"][1]) for f in ("fl", "fr", "rl", "rr"))  # robot 1 never landed
 
 
 def test_knee_positions():
@@ -588,11 +603,14 @@ def test_motion_summary():
          "fl_err_mean": 0.6, "fr_err_mean": 0.2, "fl_err_max": 1.0, "fr_err_max": 0.3,
          "front_leg_touch_s": 0.0, "rear_leg_touch_s": 0.1 if s > 0 else 0.0,
          "rl_edge_m": s, "rr_edge_m": nan if s < 0 else 0.05, "rl_on_top": float(s > 0), "rr_on_top": 1.0,
-         "rl_calf_clear_m": {-0.1: 0.06, 0.0: 0.05, 0.1: 0.02}[s], "rr_calf_clear_m": 0.08}
+         "rl_calf_clear_m": {-0.1: 0.06, 0.0: 0.05, 0.1: 0.02}[s], "rr_calf_clear_m": 0.08,
+         "fl_slide_m": 0.01, "fr_slide_m": 0.01, "fl_net_m": 0.02, "fr_net_m": 0.02,
+         "rl_slide_m": 0.03 if s > 0 else 0.01, "rr_slide_m": 0.03 if s > 0 else 0.01,
+         "rl_net_m": 0.05 if s > 0 else 0.01, "rr_net_m": 0.05 if s > 0 else 0.01}
         for s in (-0.1, 0.0, 0.1)
     ]  # fmt: skip
     lines = motion_summary(rows)
-    assert len(lines) == 9  # front legs, kicks, thigh/calf, rear feet, rear calves, three shift groups, correlation
+    assert len(lines) == 10  # front legs, kicks, thigh/calf, rear feet, rear calves, feet, 3 shift groups, correlation
     assert "left mean 0.60, max 1.00 | right mean 0.20, max 0.30" in lines[0]
     assert lines[1].endswith("left 3/3, right 0/3, both 0/3")  # left peaks 1.0 > 0.8 rad, right 0.3
     assert lines[2].endswith("front 0/3, rear 1/3 (100 ms on average when it happens)")
@@ -604,8 +622,12 @@ def test_motion_summary():
     assert lines[4].endswith(
         "mean 4.3 cm, lowest 2.0 cm; attempts with a rear thigh/calf touch 2.0 cm (1/3), without 5.5 cm (2/3)"
     )
-    assert "moved forward 5.0 cm" in lines[7]
-    assert lines[8].endswith("1.00")
+    assert lines[5].endswith(
+        "front feet slid 1.0 cm (largest 1.0), moved 2.0 cm in all (largest 2.0); "
+        "rear feet slid 1.7 cm (largest 3.0), moved 2.3 cm in all (largest 5.0)"
+    )
+    assert "moved forward 5.0 cm" in lines[8]
+    assert lines[9].endswith("1.00")
 
 
 # --- mirror image (training with mirrored samples) ----------------------------------------
