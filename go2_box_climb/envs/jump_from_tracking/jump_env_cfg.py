@@ -10,8 +10,7 @@ conditions (see mdp.JumpReferenceCommand).
     action        12 joint targets: DEFAULT_JOINT_POS + ACTION_SCALE * action (PD, shared contract)
     rewards       follow the reference (base height / position / orientation, joints, foot
                   contacts) + feet on the target after the planned landing + success bonus
-                  - fall penalty - effort and smoothness penalties - a penalty per thigh
-                  or calf touching anything (only the feet should); calm landing: once the
+                  - fall penalty - effort and smoothness penalties; calm landing: once the
                   front feet are down again, the front legs are asked for the final pose,
                   in the joint reward and in a per-leg reward (front_legs_hold;
                   skills/jump/jump_from_tracking/landing.py)
@@ -46,7 +45,6 @@ from isaaclab_physx.physics import PhysxCfg
 
 from go2_box_climb.common import constants as C
 from go2_box_climb.envs.scene.box_climb_scene import BoxClimbSceneCfg
-from go2_box_climb.skills.jump.jump_from_tracking.motion_check import LEG_BODIES
 from go2_box_climb.skills.jump.jump_from_tracking.reference import check_jump
 
 from . import mdp
@@ -75,9 +73,6 @@ WEIGHTS = {
     "joint_torques": -2.0e-4,
     "joint_acc": -2.5e-7,
     "joint_pos_limits": -5.0,
-    # per thigh or calf touching anything, at any time (only the feet should touch): a brief
-    # 57 ms touch of one rear calf on the box edge costs about 0.3 s of perfect joint tracking
-    "leg_contact": -5.0,
 }
 # Widths of the exp(-error^2 / std^2) tracking rewards: wide enough that being closer to the
 # planned path is still rewarded when the robot is far from it
@@ -93,8 +88,6 @@ TRACK_STD = {
 FOOT_CONTACT_FORCE = 1.0  # [N] a foot counts as touching above this force
 FEET_SENSOR = SceneEntityCfg("contact_forces", body_names=list(mdp.FEET), preserve_order=True)
 FEET_BODIES = SceneEntityCfg("robot", body_names=list(mdp.FEET), preserve_order=True)
-# thighs and calves of all four legs (the same bodies eval.py --motion checks)
-LEGS_SENSOR = SceneEntityCfg("contact_forces", body_names=[b for pair in LEG_BODIES for b in pair], preserve_order=True)
 
 # ---- Training aids (see the module docstring) ------------------------------------------
 FAR_FROM_REFERENCE_M = 0.3  # early stop when the base is farther than this from the reference [m]
@@ -205,11 +198,6 @@ class RewardsCfg:
     joint_torques = RewTerm(func=base_mdp.joint_torques_l2, weight=WEIGHTS["joint_torques"])
     joint_acc = RewTerm(func=base_mdp.joint_acc_l2, weight=WEIGHTS["joint_acc"])
     joint_pos_limits = RewTerm(func=base_mdp.joint_pos_limits, weight=WEIGHTS["joint_pos_limits"])
-    leg_contact = RewTerm(
-        func=mdp.legs_touching,
-        weight=WEIGHTS["leg_contact"],
-        params={"sensor_cfg": LEGS_SENSOR, "threshold": FOOT_CONTACT_FORCE},
-    )
 
 
 @configclass

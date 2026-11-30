@@ -365,16 +365,6 @@ def track_foot_contact(
     return 1.0 - torch.mean(torch.abs(contact - ref.foot_contact), dim=-1)
 
 
-def legs_touching(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, threshold: float = 1.0) -> torch.Tensor:
-    """(N,) how many of the sensor_cfg bodies (the thighs and calves) touch something (force > threshold).
-
-    Only the feet should touch the ground or the box. Counted the same way as the thigh/calf
-    measure of ``eval.py --motion`` (motion_check.py).
-    """
-    f = _t(env.scene.sensors[sensor_cfg.name].data.net_forces_w)[:, sensor_cfg.body_ids, :]
-    return (torch.linalg.norm(f, dim=-1) > threshold).float().sum(dim=-1)
-
-
 def feet_on_target_after_landing(env: ManagerBasedRLEnv, command_name: str, asset_cfg: SceneEntityCfg) -> torch.Tensor:
     """Fraction of feet on the target surface (checks.py), counted only from the planned landing time on."""
     cmd = reference_term(env, command_name)
