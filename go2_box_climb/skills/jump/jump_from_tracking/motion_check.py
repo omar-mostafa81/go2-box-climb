@@ -26,6 +26,13 @@
    first step touching something after the front feet landed: how far its center is inside
    that edge along the target's forward axis [m] (negative: short of the edge), and whether
    it stands on the target top (checks.py ``feet_on_target``).
+
+5. Rear calves at the edge. In the side view, the shortest distance from the near top edge
+   of the target to each rear calf's center line (knee to foot center), smallest value after
+   the front feet landed [m]. The calf's own thickness is not subtracted (it is not in
+   go2_geometry), so a calf touches the edge somewhat above 0; comparing attempts with and
+   without a rear thigh/calf touch shows where. scripts/jump_from_tracking/reference_clearance.py
+   computes the same distance for the reference itself.
 """
 
 import numpy as np
@@ -67,6 +74,30 @@ def inside_near_edge(jump: str, feet_pos: torch.Tensor, box_pos: torch.Tensor, b
     return rel[..., 0] + C.BOX_SIZE[0] / 2
 
 
+def target_top(jump: str, box_pos: torch.Tensor) -> torch.Tensor:
+    """(N, 1) height of the jump's target surface [m]: box top (box_pos (N, 3), env frame) or platform top."""
+    if check_jump(jump) == "box_to_platform":
+        return torch.full_like(box_pos[:, 2:3], C.PLATFORM_SIZE[2])
+    return box_pos[:, 2:3] + C.BOX_SIZE[2] / 2
+
+
+def calf_edge_clearance(
+    jump: str, knee: torch.Tensor, foot: torch.Tensor, box_pos: torch.Tensor, box_quat: torch.Tensor
+) -> torch.Tensor:
+    """(N, K) shortest distance [m], in the side view (forward along the target, up), from the
+    target's near top edge to each calf's center line, the segment from knee to foot center.
+
+    knee, foot: (N, K, 3) in env frame; box_pos, box_quat as in ``inside_near_edge``. The calf's
+    thickness is not subtracted. Works for points on either side of the edge.
+    """
+    top = target_top(jump, box_pos)
+    uk, uf = inside_near_edge(jump, knee, box_pos, box_quat), inside_near_edge(jump, foot, box_pos, box_quat)
+    vk, vf = knee[..., 2] - top, foot[..., 2] - top
+    du, dv = uf - uk, vf - vk
+    s = (-(uk * du + vk * dv) / (du**2 + dv**2).clamp(min=1e-12)).clamp(0.0, 1.0)  # closest point on the segment
+    return torch.hypot(uk + s * du, vk + s * dv)
+
+
 def forward_of(xy: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
     """(N,) component of the horizontal vectors xy (N, 2) along the headings yaw (N,) [rad]."""
     return xy[:, 0] * torch.cos(yaw) + xy[:, 1] * torch.sin(yaw)
@@ -98,6 +129,7 @@ class MotionLog:
         self.rear_down = torch.zeros(n, 2, dtype=torch.bool, device=dev)
         self.rear_edge = torch.full((n, 2), float("nan"), device=dev)
         self.rear_on_top = torch.zeros(n, 2, dtype=torch.bool, device=dev)
+        self.calf_clear = torch.full((n, 2), float("inf"), device=dev)
 
     def update(
         self,
@@ -110,6 +142,7 @@ class MotionLog:
         leg_touch: torch.Tensor,
         rear_edge: torch.Tensor,
         rear_on_top: torch.Tensor,
+        rear_calf_clear: torch.Tensor,
     ) -> None:
         """One control step.
 
@@ -117,7 +150,8 @@ class MotionLog:
         rear_feet_xy: (N, 2, 2) [m]; rear_contact: (N, 2) bool; landed: (N,) bool (landing.py);
         front_err: (N, 2) from ``landing.front_leg_errors``; leg_touch: (N, 2) bool, a thigh or calf
         of the (front, rear) pair touches something; rear_edge: (N, 2) [m] from ``inside_near_edge``;
-        rear_on_top: (N, 2) bool, the rear foot stands on the target top (checks.feet_on_target).
+        rear_on_top: (N, 2) bool, the rear foot stands on the target top (checks.feet_on_target);
+        rear_calf_clear: (N, 2) [m] from ``calf_edge_clearance`` (RL, RR).
         """
         early = active & (time <= self.window_end)
         both_up = ~rear_contact.any(dim=-1)
@@ -135,10 +169,13 @@ class MotionLog:
         self.rear_edge = torch.where(first, rear_edge, self.rear_edge)
         self.rear_on_top = torch.where(first, rear_on_top, self.rear_on_top)
         self.rear_down = self.rear_down | first
+        clear = torch.where(after.unsqueeze(-1), rear_calf_clear, torch.full_like(rear_calf_clear, float("inf")))
+        self.calf_clear = torch.minimum(self.calf_clear, clear)
 
     def results(self) -> dict[str, torch.Tensor]:
         """(N,) per-robot values, named like the columns of the motion log."""
         mean = self.err_sum / self.err_steps.clamp(min=1.0).unsqueeze(-1)
+        clear = torch.where(torch.isinf(self.calf_clear), torch.full_like(self.calf_clear, float("nan")), self.calf_clear)
         return {
             "rear_air_s": self.rear_air_s,
             "rear_travel_m": self.rear_travel,
@@ -153,6 +190,8 @@ class MotionLog:
             "rr_edge_m": self.rear_edge[:, 1],
             "rl_on_top": self.rear_on_top[:, 0].float(),
             "rr_on_top": self.rear_on_top[:, 1].float(),
+            "rl_calf_clear_m": clear[:, 0],  # nan: no front landing
+            "rr_calf_clear_m": clear[:, 1],
         }
 
 
@@ -194,6 +233,21 @@ def motion_summary(rows: list[dict]) -> list[str]:
             f"mean {sum(edge) / len(edge) * 100:.1f} cm, lowest {min(edge) * 100:.1f} cm, "
             f"short of the edge {sum(e < 0 for e in edge)}/{len(feet)}, "
             f"on the target top {sum(o > 0 for _, o in feet)}/{len(feet)}"
+        )
+    calves = [(min(r["rl_calf_clear_m"], r["rr_calf_clear_m"]), r["rear_leg_touch_s"] > 0) for r in rows]
+    calves = [(c, t) for c, t in calves if not np.isnan(c)]  # per attempt: the closer of the two rear calves
+    if calves:
+        c = [v for v, _ in calves]
+        touch = [v for v, t in calves if t]
+        free = [v for v, t in calves if not t]
+
+        def group(name: str, g: list[float]) -> str:
+            return f"{name} {sum(g) / len(g) * 100:.1f} cm ({len(g)}/{len(calves)})" if g else f"{name} none"
+
+        lines.append(
+            "Rear calves after the front landing, closest to the near edge (calf center line, thickness not "
+            f"subtracted): mean {sum(c) / len(c) * 100:.1f} cm, lowest {min(c) * 100:.1f} cm; "
+            f"{group('attempts with a rear thigh/calf touch', touch)}, {group('without', free)}"
         )
     lo, hi = SHIFT_GROUPS
     groups = (

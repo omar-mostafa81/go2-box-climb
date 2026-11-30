@@ -12,8 +12,9 @@ so the box-placement study and the sequencer can read it.
     --stress factor=level             stress test: one condition harder than normal
                                       (envs/jump_from_tracking/stress.py); repeat to combine
     --motion                          also measure, per attempt, the front legs after landing,
-                                      the rear feet before take-off, thigh/calf contacts and
-                                      where the rear feet land (motion_check.py)
+                                      the rear feet before take-off, thigh/calf contacts,
+                                      where the rear feet land and how close the rear calves
+                                      come to the box edge (motion_check.py)
 
 Output (never overwritten, a new time stamp per run):
     checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv and _summary.json
@@ -82,6 +83,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (  # noqa:
     LEG_BODIES,
     REAR_FEET,
     MotionLog,
+    calf_edge_clearance,
     inside_near_edge,
     motion_summary,
 )
@@ -110,14 +112,18 @@ def main():
         feet_bodies, _ = robot.find_bodies(list(FEET), preserve_order=True)
         feet_sensor, _ = sensor.find_bodies(list(FEET), preserve_order=True)
         leg_sensor = [sensor.find_bodies(list(names), preserve_order=True)[0] for names in LEG_BODIES]
+        # a calf body's frame sits at its knee (calf joint), like go2_geometry's calf_length (knee -> foot center)
+        rear_knees, _ = robot.find_bodies([f"{FEET[i][:2]}_calf" for i in REAR_FEET], preserve_order=True)
 
         def touching(ids):  # (N, len(ids)) bool: these bodies touch something (contact force)
             return torch.linalg.norm(_t(sensor.data.net_forces_w)[:, ids, :], dim=-1) > cmd.cfg.foot_contact_force
 
         def motion_inputs():  # this step's measurements for MotionLog.update (env frame)
             feet = _t(robot.data.body_pos_w)[:, feet_bodies, :] - origins.unsqueeze(1)
+            knees = _t(robot.data.body_pos_w)[:, rear_knees, :] - origins.unsqueeze(1)
             box_pos, box_quat = _t(cmd.box.data.root_pos_w) - origins, _t(cmd.box.data.root_quat_w)
             return {
+                "rear_calf_clear": calf_edge_clearance(args.jump, knees, feet[:, rear], box_pos, box_quat),
                 "rear_feet_xy": feet[:, rear, :2],
                 "rear_contact": touching(feet_sensor)[:, rear],
                 "leg_touch": torch.stack([touching(ids).any(dim=-1) for ids in leg_sensor], dim=-1),

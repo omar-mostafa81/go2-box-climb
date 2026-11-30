@@ -1,8 +1,9 @@
-"""Foot positions from joint angles (forward kinematics; Isaac-free, torch).
+"""Foot and knee positions from joint angles (forward kinematics; Isaac-free, torch).
 
-Used where the simulator's own foot positions are not available: building the
-placeholder reference (feet exactly on the ground / box / platform) and the
-skill's success check from a TaskState (which has no foot positions).
+Used where the simulator's own positions are not available: building the
+placeholder reference (feet exactly on the ground / box / platform), the
+skill's success check from a TaskState (which has no foot positions), and the
+reference's calf clearance at the box edge (scripts/jump_from_tracking/reference_clearance.py).
 In the training environment the simulator's foot positions are used instead.
 
 Leg geometry comes from the Go2 USD through ``go2_geometry()`` (rule 13). Same
@@ -24,36 +25,49 @@ from go2_box_climb.common.robot_geometry import LEGS, go2_geometry
 from .jump_math import quat_rotate
 
 
-def foot_positions_base(joint_pos: torch.Tensor) -> torch.Tensor:
-    """Foot CENTER positions in the base frame.
+def leg_points_base(joint_pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Knee (calf joint) and foot CENTER positions in the base frame.
 
     Args:
         joint_pos: (N, 12) joint angles in JOINT_NAMES order (4 hips, 4 thighs, 4 calves).
     Returns:
-        (N, 4, 3) foot centers, legs in FL, FR, RL, RR order [m].
+        knees, feet: (N, 4, 3) each, legs in FL, FR, RL, RR order [m].
     """
     g = go2_geometry()
     L1, L2 = g.thigh_length, g.calf_length
-    feet = []
+    knees, feet = [], []
     for i, leg in enumerate(LEGS):
         hip, thigh, calf = joint_pos[:, i], joint_pos[:, 4 + i], joint_pos[:, 8 + i]
         off = torch.tensor(g.thigh_joint_offset[leg], dtype=joint_pos.dtype, device=joint_pos.device)
-        # foot relative to the hip joint, in the hip frame (before the hip rotation)
-        x = off[0] - L1 * torch.sin(thigh) - L2 * torch.sin(thigh + calf)
-        y = off[1].expand_as(x)
-        z = off[2] - L1 * torch.cos(thigh) - L2 * torch.cos(thigh + calf)
-        # hip rotation about x
+        hip_pos = torch.tensor(g.hip_joint_pos[leg], dtype=joint_pos.dtype, device=joint_pos.device)
         ch, sh = torch.cos(hip), torch.sin(hip)
-        p = torch.stack((x, ch * y - sh * z, sh * y + ch * z), dim=-1)
-        feet.append(p + torch.tensor(g.hip_joint_pos[leg], dtype=joint_pos.dtype, device=joint_pos.device))
-    return torch.stack(feet, dim=1)
+        # knee and foot relative to the hip joint, in the hip frame (before the hip rotation)
+        kx, kz = off[0] - L1 * torch.sin(thigh), off[2] - L1 * torch.cos(thigh)
+        fx, fz = kx - L2 * torch.sin(thigh + calf), kz - L2 * torch.cos(thigh + calf)
+        y = off[1].expand_as(kx)
+        for x, z, out in ((kx, kz, knees), (fx, fz, feet)):  # hip rotation about x
+            out.append(torch.stack((x, ch * y - sh * z, sh * y + ch * z), dim=-1) + hip_pos)
+    return torch.stack(knees, dim=1), torch.stack(feet, dim=1)
+
+
+def foot_positions_base(joint_pos: torch.Tensor) -> torch.Tensor:
+    """Foot CENTER positions in the base frame: (N, 12) joint angles -> (N, 4, 3), FL FR RL RR [m]."""
+    return leg_points_base(joint_pos)[1]
+
+
+def _to_frame(base_pos: torch.Tensor, base_quat: torch.Tensor, p_b: torch.Tensor) -> torch.Tensor:
+    q = base_quat.unsqueeze(1).expand(-1, p_b.shape[1], -1)
+    return base_pos.unsqueeze(1) + quat_rotate(q, p_b)
 
 
 def foot_positions(base_pos: torch.Tensor, base_quat: torch.Tensor, joint_pos: torch.Tensor) -> torch.Tensor:
     """Foot centers in the same frame as ``base_pos`` (e.g. env frame). Shapes (N,3), (N,4), (N,12) -> (N,4,3)."""
-    p_b = foot_positions_base(joint_pos)
-    q = base_quat.unsqueeze(1).expand(-1, p_b.shape[1], -1)
-    return base_pos.unsqueeze(1) + quat_rotate(q, p_b)
+    return _to_frame(base_pos, base_quat, foot_positions_base(joint_pos))
+
+
+def knee_positions(base_pos: torch.Tensor, base_quat: torch.Tensor, joint_pos: torch.Tensor) -> torch.Tensor:
+    """Knees (calf joints) in the same frame as ``base_pos``. Shapes (N,3), (N,4), (N,12) -> (N,4,3)."""
+    return _to_frame(base_pos, base_quat, leg_points_base(joint_pos)[0])
 
 
 def stance_height(joint_pos: torch.Tensor) -> torch.Tensor:

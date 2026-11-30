@@ -55,7 +55,7 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/skills/jump/` | Jump skills: `to/` (trajectory optimization + IK, run once offline → reference files) _(empty for now)_; `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, left-right mirroring for training, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` _(empty for now)_ |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
-| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `stress_report.py` (TO-guided jump policy) |
+| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `stress_report.py`, `reference_clearance.py` (TO-guided jump policy) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
 | `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy |
 | `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies _(empty for now)_ |
@@ -665,6 +665,7 @@ python scripts/jump_from_tracking/eval.py --jump ground_to_box --open_loop --rou
 python scripts/jump_from_tracking/train.py --jump ground_to_box --reference $REF       # --max_iterations 20 for a quick check
 python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --checkpoint logs/rsl_rl/go2_jump_track_ground_to_box/<run>/model_1499.pt
 python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --motion --checkpoint <run>/model_1499.pt   # + motion measures
+python scripts/jump_from_tracking/reference_clearance.py --jump ground_to_box --reference $REF   # the plan's rear knees and calves at the box edge (no simulator)
 python scripts/jump_from_tracking/play.py --jump ground_to_box --reference $REF --mode headless --video --duration 6 --checkpoint <run>/model_1499.pt
 # stress test: one eval per setting, then the table and plot
 for s in $(python scripts/jump_from_tracking/stress_report.py --plan); do
@@ -683,7 +684,11 @@ and how far they move forward before the planned front lift-off, each front leg'
 joint error to the final pose after landing (mean and maximum), how long a front or rear
 thigh or calf touches anything (only the feet should), and where each rear foot first
 touches after the front landing (how far inside the target's near edge, and whether it is
-on the target top). It also prints a short summary.
+on the target top), and how close each rear calf comes to that edge after the front
+landing. That last one is the shortest side-view distance from the edge to the calf's
+center line (knee to foot), without the calf's thickness. It also prints a short summary.
+`reference_clearance.py` computes the same distances for the reference itself (from its
+joint angles, in the nominal scene), so the plan and the policy can be compared.
 
 **Code.**
 - `go2_box_climb/envs/jump_from_tracking/`: `jump_env_cfg.py` (environment, reward
