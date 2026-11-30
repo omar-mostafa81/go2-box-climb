@@ -2,8 +2,8 @@
 
 Covers everything that does not need the simulator: rotation helpers, reference
 lookup and anchoring, the placeholder references, foot kinematics, start conditions,
-success checks, the observation layout, the calm front-leg landing, the motion measures
-(eval.py --motion), the skill wrapper and the stress-test settings.
+success checks, the observation layout and its mirror image, the calm front-leg landing,
+the motion measures (eval.py --motion), the skill wrapper and the stress-test settings.
 """
 
 import json
@@ -35,18 +35,24 @@ from go2_box_climb.skills.jump.jump_from_tracking import jump_math as M
 from go2_box_climb.skills.jump.jump_from_tracking.checks import feet_on_target, settle_steps, success_now, tilted_over
 from go2_box_climb.skills.jump.jump_from_tracking.kinematics import foot_positions, foot_positions_base, stance_height
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (
+    FRONT_LEFT_JOINTS,
     FRONT_LEG_JOINTS,
+    FRONT_RIGHT_JOINTS,
+    front_leg_errors,
     front_liftoff_time,
     landing_joint_targets,
     update_front_landing,
 )
+from go2_box_climb.skills.jump.jump_from_tracking.mirror import (
+    augment_with_mirror,
+    mirror_joints,
+    mirror_obs,
+    reference_is_mirror_symmetric,
+)
 from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (
-    FRONT_LEFT_JOINTS,
-    FRONT_RIGHT_JOINTS,
     REAR_FEET,
     MotionLog,
     forward_of,
-    front_leg_errors,
     motion_summary,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.observation import OBS_DIM, OBS_SLICES, jump_observation
@@ -515,10 +521,96 @@ def test_motion_summary():
         for s in (-0.1, 0.0, 0.1)
     ]  # fmt: skip
     lines = motion_summary(rows)
-    assert len(lines) == 5  # front legs, three shift groups, correlation
+    assert len(lines) == 6  # front legs, kicks, three shift groups, correlation
     assert "left mean 0.60, max 1.00 | right mean 0.20, max 0.30" in lines[0]
-    assert "moved forward 5.0 cm" in lines[3]
-    assert lines[4].endswith("1.00")
+    assert lines[1].endswith("left 3/3, right 0/3, both 0/3")  # left peaks 1.0 > 0.8 rad, right 0.3
+    assert "moved forward 5.0 cm" in lines[4]
+    assert lines[5].endswith("1.00")
+
+
+# --- mirror image (training with mirrored samples) ----------------------------------------
+
+
+def _mirror_quat(q: torch.Tensor) -> torch.Tensor:  # reflection y -> -y of an orientation
+    return q * torch.tensor([-1.0, 1.0, -1.0, 1.0])
+
+
+def test_mirror_joints():
+    q0 = torch.as_tensor(C.DEFAULT_JOINT_POS, dtype=torch.float32)
+    assert torch.allclose(mirror_joints(q0), q0)  # the default pose is its own mirror image
+    x = torch.randn(5, 12)
+    assert torch.allclose(mirror_joints(mirror_joints(x)), x)  # mirroring twice changes nothing
+    m = mirror_joints(torch.arange(12, dtype=torch.float32).unsqueeze(0))[0]
+    i = C.JOINT_NAMES.index
+    assert m[i("FL_hip_joint")] == -i("FR_hip_joint")  # hips: other side, sign flipped
+    assert m[i("RR_thigh_joint")] == i("RL_thigh_joint")  # thighs and calves: other side
+    assert m[i("FR_calf_joint")] == i("FL_calf_joint")
+
+
+def test_mirror_obs_matches_mirrored_scene():
+    """The observation of the mirrored scene (everything reflected y -> -y) = mirror_obs of the original."""
+    track = ReferenceTrack(placeholder_reference("ground_to_box"), jump="ground_to_box")
+    g = torch.Generator().manual_seed(0)
+
+    def rnd(*shape):
+        return torch.randn(*shape, generator=g)
+
+    def turn(yaw, pitch, roll):
+        rq = torch.tensor([[math.sin(roll / 2), 0.0, 0.0, math.cos(roll / 2)]])
+        return M.quat_mul(M.quat_mul(_yaw_quat(yaw), _pitch_quat(pitch)), rq)
+
+    flip = torch.tensor([1.0, -1.0, 1.0])
+    scene = dict(
+        time=torch.tensor([0.45]),
+        base_pos=torch.tensor([[0.9, 0.12, 0.35]]), base_quat=turn(0.3, -0.2, 0.15),
+        base_lin_vel=rnd(1, 3), base_ang_vel=rnd(1, 3),
+        joint_pos=torch.as_tensor(C.DEFAULT_JOINT_POS, dtype=torch.float32) + 0.3 * rnd(1, 12),
+        joint_vel=rnd(1, 12), last_action=rnd(1, 12),
+        box_pos=torch.tensor([[1.6, -0.08, 0.125]]), box_quat=_yaw_quat(0.2),
+    )  # fmt: skip
+    anchor = Anchor(torch.tensor([[0.95, 0.1]]), torch.tensor([0.25]), torch.tensor([[1.65, -0.07]]), torch.tensor([0.2]))
+    mirrored = dict(
+        time=scene["time"],
+        base_pos=scene["base_pos"] * flip, base_quat=_mirror_quat(scene["base_quat"]),
+        base_lin_vel=scene["base_lin_vel"] * flip, base_ang_vel=-scene["base_ang_vel"] * flip,  # an axis
+        joint_pos=mirror_joints(scene["joint_pos"]), joint_vel=mirror_joints(scene["joint_vel"]),
+        last_action=mirror_joints(scene["last_action"]),
+        box_pos=scene["box_pos"] * flip, box_quat=_mirror_quat(scene["box_quat"]),
+    )  # fmt: skip
+    anchor_m = Anchor(anchor.start_xy * flip[:2], -anchor.start_yaw, anchor.target_xy * flip[:2], -anchor.target_yaw)
+    o = jump_observation(track=track, anchor=anchor, **scene)
+    o_m = jump_observation(track=track, anchor=anchor_m, **mirrored)
+    assert not torch.allclose(o, o_m, atol=1e-3)  # the scene is not symmetric itself
+    assert torch.allclose(mirror_obs(o), o_m, atol=1e-5)
+    assert torch.allclose(mirror_obs(mirror_obs(o)), o)
+
+
+def test_augment_with_mirror():
+    tensordict = pytest.importorskip("tensordict")  # installed with rsl_rl
+    obs, act = torch.randn(3, OBS_DIM), torch.randn(3, 12)
+    td = tensordict.TensorDict({"policy": obs}, batch_size=[3])
+    out_obs, out_act = augment_with_mirror(env=None, obs=td, actions=act)
+    assert out_obs.batch_size[0] == 6 and out_act.shape == (6, 12)
+    assert torch.equal(out_obs["policy"][:3], obs) and torch.allclose(out_obs["policy"][3:], mirror_obs(obs))
+    assert torch.equal(out_act[:3], act) and torch.allclose(out_act[3:], mirror_joints(act))
+    assert augment_with_mirror(obs=None, actions=act)[0] is None  # rsl_rl's mirror loss passes one at a time
+    assert augment_with_mirror(obs=td, actions=None)[1] is None
+    assert torch.equal(td["policy"], obs)  # the input is not changed
+
+
+@pytest.mark.parametrize("jump", JUMPS)
+def test_reference_mirror_symmetric(jump):
+    ref = placeholder_reference(jump)
+    assert reference_is_mirror_symmetric(ref)
+    sideways = placeholder_reference(jump)
+    sideways.base_pos[:, 1] += 0.05  # body path off the middle
+    assert not reference_is_mirror_symmetric(sideways)
+    one_hip = placeholder_reference(jump)
+    one_hip.joint_pos[:, C.JOINT_NAMES.index("FL_hip_joint")] += 0.2  # one leg spread out
+    assert not reference_is_mirror_symmetric(one_hip)
+    one_foot = placeholder_reference(jump)
+    one_foot.foot_contact[5, 0] = not one_foot.foot_contact[5, 0]  # FL alone up or down
+    assert not reference_is_mirror_symmetric(one_foot)
 
 
 # --- skill wrapper -------------------------------------------------------------------------

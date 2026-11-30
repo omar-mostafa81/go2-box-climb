@@ -11,8 +11,11 @@ conditions (see mdp.JumpReferenceCommand).
     rewards       follow the reference (base height / position / orientation, joints, foot
                   contacts) + feet on the target after the planned landing + success bonus
                   - fall penalty - effort and smoothness penalties; calm landing: once the
-                  front feet are down again, the front legs are asked for the final pose
-                  (skills/jump/jump_from_tracking/landing.py)
+                  front feet are down again, the front legs are asked for the final pose,
+                  in the joint reward and in a per-leg reward (front_legs_hold;
+                  skills/jump/jump_from_tracking/landing.py)
+    training      PPO with left-right mirrored copies of every sample (agents.py,
+                  skills/jump/jump_from_tracking/mirror.py)
     episode end   success (held JUMP_SUCCESS_SETTLE_S), fall (trunk/head contact or tilt
                   > JUMP_MAX_TILT), or JUMP_TIME_LIMIT_S
 
@@ -63,6 +66,7 @@ WEIGHTS = {
     "track_joint_pos": 1.0,
     "track_foot_contact": 0.5,
     "feet_on_target": 1.0,  # per step, from the planned landing on
+    "front_legs_hold": 1.0,  # per step, once the front feet are down (calm landing, per leg)
     "success": 250.0,
     "fall": -250.0,
     "action_rate": -0.01,
@@ -77,6 +81,9 @@ TRACK_STD = {
     "base_xy": 0.3,  # [m]
     "base_orientation": 0.4,  # [rad]
     "joint_pos": 0.6,  # [rad], over the sum of the 12 squared joint errors
+    # [rad], per front leg (hip, thigh, calf): a calm leg (~0.2 rad) scores ~0.85, a kicking
+    # one (~1.2 rad) ~0
+    "front_legs_hold": 0.5,
 }
 FOOT_CONTACT_FORCE = 1.0  # [N] a foot counts as touching above this force
 FEET_SENSOR = SceneEntityCfg("contact_forces", body_names=list(mdp.FEET), preserve_order=True)
@@ -152,6 +159,11 @@ class RewardsCfg:
         func=mdp.track_joint_pos_exp,
         weight=WEIGHTS["track_joint_pos"],
         params={"command_name": COMMAND, "std": TRACK_STD["joint_pos"]},
+    )
+    front_legs_hold = RewTerm(
+        func=mdp.front_legs_hold_after_landing,
+        weight=WEIGHTS["front_legs_hold"],
+        params={"command_name": COMMAND, "std": TRACK_STD["front_legs_hold"]},
     )
     track_base_height = RewTerm(
         func=mdp.track_base_height_exp,

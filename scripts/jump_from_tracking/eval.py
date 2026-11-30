@@ -75,12 +75,8 @@ from go2_box_climb.envs.jump_from_tracking.agents import JumpTrackPPORunnerCfg  
 from go2_box_climb.envs.jump_from_tracking.jump_env_cfg import COMMAND, JumpTrackEnvCfg  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.mdp import FEET, _t, open_loop_actions  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.jump_policy import SKILL_NAMES  # noqa: E402
-from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (  # noqa: E402
-    REAR_FEET,
-    MotionLog,
-    front_leg_errors,
-    motion_summary,
-)
+from go2_box_climb.skills.jump.jump_from_tracking.landing import front_leg_errors  # noqa: E402
+from go2_box_climb.skills.jump.jump_from_tracking.motion_check import REAR_FEET, MotionLog, motion_summary  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.reference import PLACEHOLDER_DIR  # noqa: E402
 
 OUTCOMES = ("success", "fall_contact", "fall_tilt", "time_out")  # priority if several happen at once

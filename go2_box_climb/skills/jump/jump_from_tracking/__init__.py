@@ -14,6 +14,7 @@ Isaac-free (numpy + torch); the training environment imports the same modules:
     observation.py   the policy's observation (one function for training and deployment)
     landing.py       calm front-leg landing: the front legs' targets once they are down (training)
     motion_check.py  per-attempt motion measures for eval.py --motion (front legs, rear feet)
+    mirror.py        left-right mirror image of observation and action (training with mirroring)
     jump_policy.py   JumpTrackingPolicy: observation + exported network -> actions
     jump_skill.py    JumpTrackingSkill: the Skill the sequencer uses
 """

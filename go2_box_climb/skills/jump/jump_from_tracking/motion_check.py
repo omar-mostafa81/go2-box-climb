@@ -5,6 +5,7 @@
    so it always gives the left and right legs the same angles: any difference between them
    comes from the policy. Measured: each front leg's joint-angle error to the final pose
    (norm over hip, thigh and calf [rad]), mean and maximum over the time after landing.
+   An attempt counts as a kick of a leg when that leg's maximum is above KICK_THRESHOLD.
 
 2. Rear feet before take-off. The reference keeps the rear feet on the start surface until
    the flight. But the anchoring (reference.py) moves the body's path from the robot's
@@ -18,12 +19,7 @@
 import numpy as np
 import torch
 
-from go2_box_climb.common import constants as C
 from go2_box_climb.common.formats import FEET
-
-#: Joint indices (hip, thigh, calf) of the front-left and front-right legs, in JOINT_NAMES order.
-FRONT_LEFT_JOINTS = tuple(i for i, name in enumerate(C.JOINT_NAMES) if name.startswith("FL_"))
-FRONT_RIGHT_JOINTS = tuple(i for i, name in enumerate(C.JOINT_NAMES) if name.startswith("FR_"))
 
 #: Indices of the rear feet (RL, RR) in FEET order.
 REAR_FEET = (FEET.index("RL"), FEET.index("RR"))
@@ -31,12 +27,10 @@ REAR_FEET = (FEET.index("RL"), FEET.index("RR"))
 #: Groups of the forward path shift in the printed summary [m]: below, between, above.
 SHIFT_GROUPS = (-0.05, 0.05)
 
-
-def front_leg_errors(joint_pos: torch.Tensor, final_joint_pos: torch.Tensor) -> torch.Tensor:
-    """(N, 2) joint-angle error of the FL and FR legs to the final pose (norm over hip, thigh, calf) [rad]."""
-    d = joint_pos - final_joint_pos.to(joint_pos)
-    legs = (list(FRONT_LEFT_JOINTS), list(FRONT_RIGHT_JOINTS))
-    return torch.stack([torch.linalg.norm(d[:, idx], dim=-1) for idx in legs], dim=-1)
+#: A front leg's maximum error to the final pose after landing above this counts as a kick [rad].
+#: Between the calm leg (about 0.4 rad, mostly the touch-down itself) and the kicking leg (about
+#: 1.2 rad) of the policy that showed the one-sided kick.
+KICK_THRESHOLD = 0.8
 
 
 def forward_of(xy: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
@@ -80,7 +74,7 @@ class MotionLog:
 
         active: (N,) bool, the robot is still in its counted attempt; time: (N,) reference time [s];
         rear_feet_xy: (N, 2, 2) [m]; rear_contact: (N, 2) bool; landed: (N,) bool (landing.py);
-        front_err: (N, 2) from ``front_leg_errors``.
+        front_err: (N, 2) from ``landing.front_leg_errors``.
         """
         early = active & (time <= self.window_end)
         both_up = ~rear_contact.any(dim=-1)
@@ -121,6 +115,14 @@ def motion_summary(rows: list[dict]) -> list[str]:
             f"Front legs after landing ({len(landed)} attempts), error to the final pose [rad]: "
             f"left mean {avg('fl_err_mean'):.2f}, max {avg('fl_err_max'):.2f} | "
             f"right mean {avg('fr_err_mean'):.2f}, max {avg('fr_err_max'):.2f}"
+        )
+        left = [r["fl_err_max"] > KICK_THRESHOLD for r in landed]
+        right = [r["fr_err_max"] > KICK_THRESHOLD for r in landed]
+        both = sum(a and b for a, b in zip(left, right))
+        k = len(landed)
+        lines.append(
+            f"Kicks (a front leg > {KICK_THRESHOLD} rad from the final pose after landing): "
+            f"left {sum(left)}/{k}, right {sum(right)}/{k}, both {both}/{k}"
         )
     lo, hi = SHIFT_GROUPS
     groups = (

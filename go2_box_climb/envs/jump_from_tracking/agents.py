@@ -1,8 +1,16 @@
-"""PPO settings (rsl_rl) for the jump-tracking policy: the walking policy's settings as a start."""
+"""PPO settings (rsl_rl) for the jump-tracking policy: the walking policy's settings as a start.
+
+Mirroring (symmetry_cfg): every PPO update also learns from the left-right mirror image of
+each sample (skills/jump/jump_from_tracking/mirror.py), so the policy treats both sides
+alike. Only the data are mirrored ("data augmentation"); the extra mirror loss stays off.
+rsl_rl still logs how far the policy is from symmetric (Loss/symmetry).
+"""
 
 from isaaclab.utils.configclass import configclass
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+from isaaclab_rl.rsl_rl.symmetry_cfg import RslRlSymmetryCfg
 
+from go2_box_climb.skills.jump.jump_from_tracking.mirror import augment_with_mirror
 from go2_box_climb.skills.jump.jump_from_tracking.reference import check_jump
 
 STEPS_PER_ITERATION = 24  # policy steps each robot collects per PPO update (a jump attempt is at most 150)
@@ -35,6 +43,7 @@ class JumpTrackPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         lam=0.95,
         desired_kl=0.01,
         max_grad_norm=1.0,
+        symmetry_cfg=RslRlSymmetryCfg(use_data_augmentation=True, data_augmentation_func=augment_with_mirror),
     )
 
     def for_jump(self, jump: str) -> "JumpTrackPPORunnerCfg":

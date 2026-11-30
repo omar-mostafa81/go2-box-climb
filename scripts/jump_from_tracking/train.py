@@ -53,9 +53,11 @@ from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg 
 from isaaclab_tasks.utils.hydra import resolve_presets  # noqa: E402
 from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
+from go2_box_climb.common.formats import JumpReference  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.agents import JumpTrackPPORunnerCfg  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.jump_env_cfg import JumpTrackEnvCfg  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.plots import JumpLivePlotter  # noqa: E402
+from go2_box_climb.skills.jump.jump_from_tracking.mirror import reference_is_mirror_symmetric  # noqa: E402
 from go2_box_climb.utils.runs import RSL_RL_LOGS  # noqa: E402
 
 
@@ -72,6 +74,10 @@ def main():
     if args.max_iterations is not None:
         agent_cfg.max_iterations = args.max_iterations
     agent_cfg = handle_deprecated_rsl_rl_cfg(agent_cfg, importlib.metadata.version("rsl-rl-lib"))
+    if agent_cfg.algorithm.symmetry_cfg is not None and not reference_is_mirror_symmetric(
+        JumpReference.load(str(reference))
+    ):  # mirrored samples of a one-sided jump would teach the wrong motion (mirror.py)
+        raise ValueError(f"Training uses mirroring, but the reference is not left-right symmetric: {reference}")
 
     log_dir = RSL_RL_LOGS / agent_cfg.experiment_name / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if args.run_name:

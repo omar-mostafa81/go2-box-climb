@@ -32,7 +32,12 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (
     success_now,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle
-from go2_box_climb.skills.jump.jump_from_tracking.landing import FRONT_FEET, landing_joint_targets, update_front_landing
+from go2_box_climb.skills.jump.jump_from_tracking.landing import (
+    FRONT_FEET,
+    front_leg_errors,
+    landing_joint_targets,
+    update_front_landing,
+)
 from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import Anchor, ReferenceSample, load_reference
 from go2_box_climb.skills.jump.jump_from_tracking.start import reference_state, sample_start
@@ -318,6 +323,15 @@ def track_joint_pos_exp(env: ManagerBasedRLEnv, command_name: str, std: float) -
     target = reference_term(env, command_name).joint_targets()
     err = torch.sum(torch.square(_t(env.scene["robot"].data.joint_pos) - target), dim=-1)
     return torch.exp(-err / std**2)
+
+
+def front_legs_hold_after_landing(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:
+    """Calm landing, scored per front leg (landing.py): 0 until the front feet are down, then the
+    mean over FL and FR of exp(-e^2 / std^2), e = that leg's joint error to the final pose [rad]."""
+    cmd = reference_term(env, command_name)
+    err = front_leg_errors(_t(env.scene["robot"].data.joint_pos), cmd.final_joint_pos)
+    score = torch.exp(-torch.square(err) / std**2).mean(dim=-1)
+    return torch.where(cmd.front_landed(), score, torch.zeros_like(score))
 
 
 def track_base_height_exp(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:

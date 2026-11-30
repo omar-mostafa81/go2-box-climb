@@ -52,7 +52,7 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policy (basic scene) _(empty for now)_ |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
 | `go2_box_climb/skills/push_mppi/` | MPPI pusher _(empty for now)_ |
-| `go2_box_climb/skills/jump/` | Jump skills: `to/` (trajectory optimization + IK, run once offline → reference files) _(empty for now)_; `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` _(empty for now)_ |
+| `go2_box_climb/skills/jump/` | Jump skills: `to/` (trajectory optimization + IK, run once offline → reference files) _(empty for now)_; `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, left-right mirroring for training, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` _(empty for now)_ |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
 | `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `stress_report.py` (TO-guided jump policy) |
@@ -641,7 +641,8 @@ joint error to the final pose after landing (mean and maximum). It also prints a
   `stress.py` (stress-test conditions and the sweep summary, Isaac-free).
 - `go2_box_climb/skills/jump/jump_from_tracking/` (Isaac-free): `reference.py`,
   `start.py`, `kinematics.py`, `checks.py`, `observation.py`, `jump_math.py`,
-  `landing.py` (calm front-leg landing), `motion_check.py` (motion measures for `eval.py --motion`),
+  `landing.py` (calm front-leg landing), `mirror.py` (left-right mirror image for training),
+  `motion_check.py` (motion measures for `eval.py --motion`),
   `jump_policy.py` and `jump_skill.py` (`JumpTrackingSkill`, the `Skill` for the sequencer).
 - `scripts/jump_from_tracking/`, `tests/test_jump_from_tracking.py`.
 
