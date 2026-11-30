@@ -631,8 +631,11 @@ one shared trial-log row per attempt (`common/formats.py`) to `<run>/eval/`, plu
 summary JSON; stress runs go to `<run>/eval/stress/`, with the setting in the file names.
 With `--motion` it also writes `<...>_motion.csv` (`motion_check.py`), one row per attempt:
 how far the anchoring shifts the planned path, how long both rear feet are in the air
-and how far they move forward before the planned front lift-off, and each front leg's
-joint error to the final pose after landing (mean and maximum). It also prints a short summary.
+and how far they move forward before the planned front lift-off, each front leg's
+joint error to the final pose after landing (mean and maximum), how long a front or rear
+thigh or calf touches anything (only the feet should), and where each rear foot first
+touches after the front landing (how far inside the target's near edge, and whether it is
+on the target top). It also prints a short summary.
 
 **Code.**
 - `go2_box_climb/envs/jump_from_tracking/`: `jump_env_cfg.py` (environment, reward

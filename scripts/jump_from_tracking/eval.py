@@ -11,8 +11,9 @@ so the box-placement study and the sequencer can read it.
                                       (variant "reference_open_loop")
     --stress factor=level             stress test: one condition harder than normal
                                       (envs/jump_from_tracking/stress.py); repeat to combine
-    --motion                          also measure, per attempt, the front legs after landing
-                                      and the rear feet before take-off (motion_check.py)
+    --motion                          also measure, per attempt, the front legs after landing,
+                                      the rear feet before take-off, thigh/calf contacts and
+                                      where the rear feet land (motion_check.py)
 
 Output (never overwritten, a new time stamp per run):
     checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv and _summary.json
@@ -48,7 +49,7 @@ parser.add_argument(
     "--stress", action="append", metavar="FACTOR=LEVEL", help="Stress test: a harder condition (stress.py); repeatable."
 )
 parser.add_argument(
-    "--motion", action="store_true", help="Also log the front legs after landing and the rear feet before take-off."
+    "--motion", action="store_true", help="Also log per-attempt motion measures (motion_check.py)."
 )
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
@@ -73,10 +74,17 @@ from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 from go2_box_climb.common.formats import append_trial_log  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.agents import JumpTrackPPORunnerCfg  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.jump_env_cfg import COMMAND, JumpTrackEnvCfg  # noqa: E402
-from go2_box_climb.envs.jump_from_tracking.mdp import FEET, _t, open_loop_actions  # noqa: E402
+from go2_box_climb.envs.jump_from_tracking.mdp import FEET, FOOT_RADIUS, _t, open_loop_actions  # noqa: E402
+from go2_box_climb.skills.jump.jump_from_tracking.checks import feet_on_target  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.jump_policy import SKILL_NAMES  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.landing import front_leg_errors  # noqa: E402
-from go2_box_climb.skills.jump.jump_from_tracking.motion_check import REAR_FEET, MotionLog, motion_summary  # noqa: E402
+from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (  # noqa: E402
+    LEG_BODIES,
+    REAR_FEET,
+    MotionLog,
+    inside_near_edge,
+    motion_summary,
+)
 from go2_box_climb.skills.jump.jump_from_tracking.reference import PLACEHOLDER_DIR  # noqa: E402
 
 OUTCOMES = ("success", "fall_contact", "fall_tilt", "time_out")  # priority if several happen at once
@@ -94,17 +102,28 @@ def main():
     u = env.unwrapped
     cmd = u.command_manager.get_term(COMMAND)
     tm = u.termination_manager
-    if args.motion:  # the rear feet among the robot's bodies and in the contact sensor (motion_check.py)
+    if args.motion:  # feet and legs among the robot's bodies and in the contact sensor (motion_check.py)
         robot = u.scene["robot"]
         sensor = u.scene.sensors[cmd.cfg.contact_sensor_name]
-        rear = [FEET[i] for i in REAR_FEET]
-        rear_bodies, _ = robot.find_bodies(rear, preserve_order=True)
-        rear_sensor, _ = sensor.find_bodies(rear, preserve_order=True)
+        origins = u.scene.env_origins
+        rear = list(REAR_FEET)
+        feet_bodies, _ = robot.find_bodies(list(FEET), preserve_order=True)
+        feet_sensor, _ = sensor.find_bodies(list(FEET), preserve_order=True)
+        leg_sensor = [sensor.find_bodies(list(names), preserve_order=True)[0] for names in LEG_BODIES]
 
-        def rear_feet():  # (N, 2, 2) horizontal positions [m] and (N, 2) touching a surface
-            xy = _t(robot.data.body_pos_w)[:, rear_bodies, :2]
-            f = _t(sensor.data.net_forces_w)[:, rear_sensor, :]
-            return xy, torch.linalg.norm(f, dim=-1) > cmd.cfg.foot_contact_force
+        def touching(ids):  # (N, len(ids)) bool: these bodies touch something (contact force)
+            return torch.linalg.norm(_t(sensor.data.net_forces_w)[:, ids, :], dim=-1) > cmd.cfg.foot_contact_force
+
+        def motion_inputs():  # this step's measurements for MotionLog.update (env frame)
+            feet = _t(robot.data.body_pos_w)[:, feet_bodies, :] - origins.unsqueeze(1)
+            box_pos, box_quat = _t(cmd.box.data.root_pos_w) - origins, _t(cmd.box.data.root_quat_w)
+            return {
+                "rear_feet_xy": feet[:, rear, :2],
+                "rear_contact": touching(feet_sensor)[:, rear],
+                "leg_touch": torch.stack([touching(ids).any(dim=-1) for ids in leg_sensor], dim=-1),
+                "rear_edge": inside_near_edge(args.jump, feet, box_pos, box_quat)[:, rear],
+                "rear_on_top": feet_on_target(args.jump, feet, box_pos, box_quat, FOOT_RADIUS)[:, rear],
+            }
 
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if args.checkpoint:
@@ -173,11 +192,12 @@ def main():
                 finished |= new
             if args.motion:  # robots that just finished are already reset: only the others count
                 with torch.inference_mode():
-                    xy, down = rear_feet()
+                    m = motion_inputs()
                     if motion is None:  # after the first step: where the rear feet stand at the start
-                        motion = MotionLog(xy, cmd.start_yaw.clone(), cmd.track.front_liftoff_time, u.step_dt)
+                        xy0 = m["rear_feet_xy"]
+                        motion = MotionLog(xy0, cmd.start_yaw.clone(), cmd.track.front_liftoff_time, u.step_dt)
                     err = front_leg_errors(_t(robot.data.joint_pos), cmd.final_joint_pos)
-                    motion.update(~finished, cmd.time(), xy, down, cmd.front_landed(), err)
+                    motion.update(~finished, cmd.time(), landed=cmd.front_landed(), front_err=err, **m)
             if finished.all():
                 break
         if args.motion:

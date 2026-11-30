@@ -1,4 +1,4 @@
-"""Per-attempt measures of two motions seen in the videos (Isaac-free; ``eval.py --motion``).
+"""Per-attempt measures of motions seen in the videos (Isaac-free; ``eval.py --motion``).
 
 1. Front legs after landing. Once a front foot is down, the calm landing (landing.py) asks
    both front legs for the reference's final pose. The reference is planned in a side view,
@@ -14,12 +14,28 @@
    air [s] and how far they moved forward along the robot's start heading [m]. eval.py
    writes them next to the path's shift (``ReferenceTrack.anchor_shift``) so the two can be
    compared.
+
+3. Legs touching with the thigh or calf. Only the feet are meant to touch the ground or the
+   box. A thigh or calf touching (contact force above the foot-contact threshold) is not a
+   fall in the shared rules (only the trunk and head are), so training neither forbids nor
+   counts it. Measured over the whole attempt, for the front and the rear legs: how long a
+   thigh or calf of that pair touches anything [s].
+
+4. Rear feet at the landing. The plan puts the rear feet only a few cm inside the near edge
+   of the target surface (the edge the robot jumps over). Measured for each rear foot, at its
+   first step touching something after the front feet landed: how far its center is inside
+   that edge along the target's forward axis [m] (negative: short of the edge), and whether
+   it stands on the target top (checks.py ``feet_on_target``).
 """
 
 import numpy as np
 import torch
 
+from go2_box_climb.common import constants as C
 from go2_box_climb.common.formats import FEET
+
+from .jump_math import quat_rotate_inverse
+from .reference import check_jump
 
 #: Indices of the rear feet (RL, RR) in FEET order.
 REAR_FEET = (FEET.index("RL"), FEET.index("RR"))
@@ -31,6 +47,24 @@ SHIFT_GROUPS = (-0.05, 0.05)
 #: Between the calm leg (about 0.4 rad, mostly the touch-down itself) and the kicking leg (about
 #: 1.2 rad) of the policy that showed the one-sided kick.
 KICK_THRESHOLD = 0.8
+
+#: The legs above the feet (Go2 body names): (front pair, rear pair), thigh and calf of each leg.
+LEG_BODIES = (("FL_thigh", "FL_calf", "FR_thigh", "FR_calf"), ("RL_thigh", "RL_calf", "RR_thigh", "RR_calf"))
+
+
+def inside_near_edge(jump: str, feet_pos: torch.Tensor, box_pos: torch.Tensor, box_quat: torch.Tensor) -> torch.Tensor:
+    """(N, K) how far the feet centers feet_pos (N, K, 3) [m] are inside the near edge of the jump's
+    target surface, along its forward axis [m]; negative = short of the edge.
+
+    ground_to_box: the box's edge facing the start (box frame x = -BOX_SIZE[0] / 2); box_pos (N, 3)
+    and box_quat (N, 4; x, y, z, w) in env frame. box_to_platform: the platform face (x = PLATFORM_FRONT_X).
+    """
+    check_jump(jump)
+    if jump == "box_to_platform":
+        return feet_pos[..., 0] - C.PLATFORM_FRONT_X
+    q = box_quat.unsqueeze(1).expand(-1, feet_pos.shape[1], -1)
+    rel = quat_rotate_inverse(q, feet_pos - box_pos.unsqueeze(1))
+    return rel[..., 0] + C.BOX_SIZE[0] / 2
 
 
 def forward_of(xy: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
@@ -60,6 +94,10 @@ class MotionLog:
         self.err_sum = torch.zeros(n, 2, device=dev)
         self.err_max = torch.zeros(n, 2, device=dev)
         self.err_steps = torch.zeros(n, device=dev)
+        self.leg_touch_s = torch.zeros(n, 2, device=dev)
+        self.rear_down = torch.zeros(n, 2, dtype=torch.bool, device=dev)
+        self.rear_edge = torch.full((n, 2), float("nan"), device=dev)
+        self.rear_on_top = torch.zeros(n, 2, dtype=torch.bool, device=dev)
 
     def update(
         self,
@@ -69,12 +107,17 @@ class MotionLog:
         rear_contact: torch.Tensor,
         landed: torch.Tensor,
         front_err: torch.Tensor,
+        leg_touch: torch.Tensor,
+        rear_edge: torch.Tensor,
+        rear_on_top: torch.Tensor,
     ) -> None:
         """One control step.
 
         active: (N,) bool, the robot is still in its counted attempt; time: (N,) reference time [s];
         rear_feet_xy: (N, 2, 2) [m]; rear_contact: (N, 2) bool; landed: (N,) bool (landing.py);
-        front_err: (N, 2) from ``landing.front_leg_errors``.
+        front_err: (N, 2) from ``landing.front_leg_errors``; leg_touch: (N, 2) bool, a thigh or calf
+        of the (front, rear) pair touches something; rear_edge: (N, 2) [m] from ``inside_near_edge``;
+        rear_on_top: (N, 2) bool, the rear foot stands on the target top (checks.feet_on_target).
         """
         early = active & (time <= self.window_end)
         both_up = ~rear_contact.any(dim=-1)
@@ -87,6 +130,11 @@ class MotionLog:
         self.err_sum = self.err_sum + err
         self.err_max = torch.maximum(self.err_max, err)
         self.err_steps = self.err_steps + after.float()
+        self.leg_touch_s = self.leg_touch_s + (active.unsqueeze(-1) & leg_touch).float() * self.dt
+        first = after.unsqueeze(-1) & rear_contact & ~self.rear_down  # first touch after the front landing
+        self.rear_edge = torch.where(first, rear_edge, self.rear_edge)
+        self.rear_on_top = torch.where(first, rear_on_top, self.rear_on_top)
+        self.rear_down = self.rear_down | first
 
     def results(self) -> dict[str, torch.Tensor]:
         """(N,) per-robot values, named like the columns of the motion log."""
@@ -99,6 +147,12 @@ class MotionLog:
             "fr_err_mean": mean[:, 1],
             "fl_err_max": self.err_max[:, 0],
             "fr_err_max": self.err_max[:, 1],
+            "front_leg_touch_s": self.leg_touch_s[:, 0],
+            "rear_leg_touch_s": self.leg_touch_s[:, 1],
+            "rl_edge_m": self.rear_edge[:, 0],  # nan: the foot touched nothing after the front landing
+            "rr_edge_m": self.rear_edge[:, 1],
+            "rl_on_top": self.rear_on_top[:, 0].float(),
+            "rr_on_top": self.rear_on_top[:, 1].float(),
         }
 
 
@@ -123,6 +177,23 @@ def motion_summary(rows: list[dict]) -> list[str]:
         lines.append(
             f"Kicks (a front leg > {KICK_THRESHOLD} rad from the final pose after landing): "
             f"left {sum(left)}/{k}, right {sum(right)}/{k}, both {both}/{k}"
+        )
+    k = len(rows)
+    parts = []
+    for pair in ("front", "rear"):
+        t = [r[f"{pair}_leg_touch_s"] for r in rows if r[f"{pair}_leg_touch_s"] > 0]
+        when = f" ({sum(t) / len(t) * 1000:.0f} ms on average when it happens)" if t else ""
+        parts.append(f"{pair} {len(t)}/{k}{when}")
+    lines.append("Thigh or calf touching anything during the attempt: " + ", ".join(parts))
+    feet = [(r[f"{f}_edge_m"], r[f"{f}_on_top"]) for r in rows for f in ("rl", "rr")]
+    feet = [(e, o) for e, o in feet if not np.isnan(e)]  # nan: the foot touched nothing after the front landing
+    if feet:
+        edge = [e for e, _ in feet]
+        lines.append(
+            f"Rear feet at their first touch after the front landing ({len(feet)} feet): inside the near edge "
+            f"mean {sum(edge) / len(edge) * 100:.1f} cm, lowest {min(edge) * 100:.1f} cm, "
+            f"short of the edge {sum(e < 0 for e in edge)}/{len(feet)}, "
+            f"on the target top {sum(o > 0 for _, o in feet)}/{len(feet)}"
         )
     lo, hi = SHIFT_GROUPS
     groups = (
