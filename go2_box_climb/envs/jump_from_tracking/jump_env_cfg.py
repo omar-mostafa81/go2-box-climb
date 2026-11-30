@@ -13,7 +13,8 @@ conditions (see mdp.JumpReferenceCommand).
                   - fall penalty - effort and smoothness penalties; calm landing: once the
                   front feet are down again, the front legs are asked for the final pose,
                   in the joint reward and in a per-leg reward (front_legs_hold;
-                  skills/jump/jump_from_tracking/landing.py)
+                  skills/jump/jump_from_tracking/landing.py); feet that touch something
+                  do not slide (feet_planted)
     training      PPO with left-right mirrored copies of every sample (agents.py,
                   skills/jump/jump_from_tracking/mirror.py)
     episode end   success (held JUMP_SUCCESS_SETTLE_S), fall (trunk/head contact or tilt
@@ -25,6 +26,7 @@ policy is judged with the shared jump rules only):
     * RSI_PROB of the attempts start part-way through the jump (reference state initialization)
     * curriculum: the start/box ranges grow from nominal to the full shared ranges between
       RANDOMIZATION_RAMP_ITERATIONS
+    * box friction randomized over BOX_FRICTION_RANGE (evaluation: the shared BOX_FRICTION)
 
 ``stress_mode({factor: level})`` (after eval_mode) makes conditions harder than in
 evaluation, for the stress test (stress.py): wider ranges, imperfect starts, a push
@@ -67,6 +69,7 @@ WEIGHTS = {
     "track_foot_contact": 0.5,
     "feet_on_target": 1.0,  # per step, from the planned landing on
     "front_legs_hold": 1.0,  # per step, once the front feet are down (calm landing, per leg)
+    "feet_planted": 1.0,  # per step: the feet that touch something do not slide (1 when none touches)
     "success": 250.0,
     "fall": -250.0,
     "action_rate": -0.01,
@@ -84,6 +87,7 @@ TRACK_STD = {
     # [rad], per front leg (hip, thigh, calf): a calm leg (~0.2 rad) scores ~0.85, a kicking
     # one (~1.2 rad) ~0
     "front_legs_hold": 0.5,
+    "feet_planted": 0.2,  # [m/s] horizontal speed of a touching foot: 0.2 m/s scores 0.37
 }
 FOOT_CONTACT_FORCE = 1.0  # [N] a foot counts as touching above this force
 FEET_SENSOR = SceneEntityCfg("contact_forces", body_names=list(mdp.FEET), preserve_order=True)
@@ -94,6 +98,12 @@ FAR_FROM_REFERENCE_M = 0.3  # early stop when the base is farther than this from
 RSI_PROB = 0.5  # share of attempts that start part-way through the jump
 RANDOMIZATION_RAMP_ITERATIONS = (200, 1000)  # start/box ranges: nominal before, full after
 BASE_MASS_RANGE = (1 / 1.1, 1.1)  # base mass scale (TO's MuJoCo check: the plan is sensitive to mass)
+# Box material friction in training (the shared BOX_FRICTION is 0.5). The box multiplies friction,
+# so feet on the box get robot friction (0.4-1.25) x this: 0.2-2.5 instead of 0.2-0.63. The plan
+# uses up to 0.4 on the box (TO: mu 0.5, 80% of it), which 0.2-0.63 gives only to about half the
+# robots; the wider range teaches a landing that also works on a grippy box. Evaluation keeps the
+# shared value (eval_mode removes this); eval.py --stress box_friction=<level> checks other values.
+BOX_FRICTION_RANGE = (0.5, 2.0)
 
 
 @configclass
@@ -150,6 +160,19 @@ class EventsCfg:
             "distribution": "log_uniform",
         },
     )
+    # startup, training only (eval_mode removes it): box friction (BOX_FRICTION_RANGE)
+    box_material = EventTerm(
+        func=base_mdp.randomize_rigid_body_material,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("box"),
+            "static_friction_range": BOX_FRICTION_RANGE,
+            "dynamic_friction_range": BOX_FRICTION_RANGE,
+            "restitution_range": (0.0, 0.0),
+            "num_buckets": 64,
+            "make_consistent": True,
+        },
+    )
     # reset: done by the command term (mdp.JumpReferenceCommand places robot and box)
 
 
@@ -164,6 +187,16 @@ class RewardsCfg:
         func=mdp.front_legs_hold_after_landing,
         weight=WEIGHTS["front_legs_hold"],
         params={"command_name": COMMAND, "std": TRACK_STD["front_legs_hold"]},
+    )
+    feet_planted = RewTerm(
+        func=mdp.feet_planted,
+        weight=WEIGHTS["feet_planted"],
+        params={
+            "sensor_cfg": FEET_SENSOR,
+            "asset_cfg": FEET_BODIES,
+            "std": TRACK_STD["feet_planted"],
+            "threshold": FOOT_CONTACT_FORCE,
+        },
     )
     track_base_height = RewTerm(
         func=mdp.track_base_height_exp,
@@ -266,6 +299,7 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
         self.terminations.far_from_reference = None
         self.commands.jump_reference.rsi_prob = 0.0
         self.commands.jump_reference.randomization_ramp_steps = None
+        self.events.box_material = None  # the shared box friction (stress box_friction checks others)
         return self
 
     def stress_mode(self, stress: dict[str, float]) -> "JumpTrackEnvCfg":

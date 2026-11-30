@@ -365,6 +365,26 @@ def track_foot_contact(
     return 1.0 - torch.mean(torch.abs(contact - ref.foot_contact), dim=-1)
 
 
+def feet_planted(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, asset_cfg: SceneEntityCfg, std: float, threshold: float = 1.0
+) -> torch.Tensor:
+    """(N,) in [0, 1]: the feet that touch something (force > threshold) stand still.
+
+    Each touching foot scores exp(-v^2 / std^2), v its horizontal speed [m/s]; the result is the
+    mean over the touching feet, and 1 when no foot touches. So touching down neither earns nor
+    costs anything, only sliding costs: no reason to touch down early, and none to avoid landing.
+    """
+    f = _t(env.scene.sensors[sensor_cfg.name].data.net_forces_w)[:, sensor_cfg.body_ids, :]
+    contact = torch.linalg.norm(f, dim=-1) > threshold
+    data = env.scene[asset_cfg.name].data
+    vel = getattr(data, "body_link_lin_vel_w", None)
+    vel = _t(vel if vel is not None else data.body_lin_vel_w)[:, asset_cfg.body_ids, :2]
+    score = torch.exp(-torch.sum(torch.square(vel), dim=-1) / std**2)
+    n = contact.float().sum(dim=-1)
+    mean = torch.where(contact, score, torch.zeros_like(score)).sum(dim=-1) / n.clamp(min=1.0)
+    return torch.where(n > 0, mean, torch.ones_like(mean))
+
+
 def feet_on_target_after_landing(env: ManagerBasedRLEnv, command_name: str, asset_cfg: SceneEntityCfg) -> torch.Tensor:
     """Fraction of feet on the target surface (checks.py), counted only from the planned landing time on."""
     cmd = reference_term(env, command_name)
