@@ -16,6 +16,11 @@ which condition breaks the jump first and how much margin there is.
     obs_noise          0.0      sensor noise: level x OBS_NOISE (uniform, on each step's observation)
     mass               1.1      base mass scaled by 1/level .. level (training: 1.1)
     friction_min       0.4      lowest friction of the robot's bodies (training: 0.4-1.25)
+    box_friction       0.5      friction of the box material (shared BOX_FRICTION). The box combines
+                                friction by multiplying, so feet on the box get robot friction x
+                                level (normal: 0.2-0.63) and the box on the floor gets level x 1.0.
+                                Not in the sweep: a check of more realistic, GRIPPIER feet on the
+                                box, not a harder condition (``--stress box_friction=1.0``).
 
 The push hits only during the jump (crouch, take-off or flight): a kick during the 1 s of
 standing still that success needs would only restart that second, which tests standing,
@@ -46,6 +51,7 @@ STRESS_FACTORS: dict[str, tuple[float, tuple[float, ...], str, str]] = {
     "obs_noise": (0.0, (0.5, 1.0, 2.0), "x OBS_NOISE", "sensor noise"),
     "mass": (1.1, (1.15, 1.25, 1.4), "max scale", "base mass range 1/level .. level"),
     "friction_min": (0.4, (0.3, 0.2), "", "lowest friction"),
+    "box_friction": (C.BOX_FRICTION, (), "", "box friction"),  # no levels: not in the sweep (see above)
 }
 
 #: Uniform noise amplitude per observation part at obs_noise = 1: Isaac Lab's locomotion values
@@ -189,7 +195,8 @@ def plot_stress(rows: list[dict], out_path) -> Path:
     from matplotlib.figure import Figure
 
     base = next((r for r in rows if r["factor"] == "baseline"), None)
-    factors = [f for f in STRESS_FACTORS if any(r["factor"] == f for r in rows)]
+    # only the sweep's (harder) conditions; checks without sweep levels (box_friction) stay in the table
+    factors = [f for f in STRESS_FACTORS if STRESS_FACTORS[f][1] and any(r["factor"] == f for r in rows)]
     fig = Figure(figsize=(3.2 * max(len(factors), 1), 3.2))
     fig.suptitle("Stress test: success rate when one condition gets harder")
     for i, name in enumerate(factors):

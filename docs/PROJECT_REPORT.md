@@ -501,6 +501,10 @@ from-scratch policy):
 **Randomization.** Start conditions above (with the curriculum); body friction
 0.4–1.25 (as in walking) and base mass ±10%. The mass range is narrower than walking's
 ±25%, because the TO part's MuJoCo check found the planned jump sensitive to the mass.
+The ground and the platform have friction 1.0, so the feet get 0.4–1.25 there. The box
+has friction 0.5 (shared contract) and its material multiplies the two values, so the feet
+get only 0.2–0.63 on the box top. `eval.py --stress box_friction=<level>` evaluates with a
+grippier box (feet on the box: robot friction × level).
 
 **Training.** PPO (rsl_rl) with the walking policy's settings as the start: 4096 robots,
 24 steps per robot per update, actor and critic MLPs 512-256-128 (ELU), learning rate

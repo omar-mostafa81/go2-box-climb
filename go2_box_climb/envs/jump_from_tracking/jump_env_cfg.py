@@ -292,6 +292,10 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
             f = (stress["friction_min"], FRICTION_MAX)
             self.events.physics_material.params["static_friction_range"] = f
             self.events.physics_material.params["dynamic_friction_range"] = f
+        if "box_friction" in stress:  # the box's own material (this env only; shared BOX_FRICTION unchanged)
+            f, spawn = stress["box_friction"], self.scene.box.spawn
+            material = spawn.physics_material.replace(static_friction=f, dynamic_friction=f)
+            self.scene.box = self.scene.box.replace(spawn=spawn.replace(physics_material=material))
         return self
 
     def play_mode(self):

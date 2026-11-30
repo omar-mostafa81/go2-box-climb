@@ -367,6 +367,8 @@ def test_stress_settings():
     plan = sweep_plan()
     assert len(plan) == 1 + sum(len(levels) for _, levels, _, _ in STRESS_FACTORS.values())
     assert is_nominal(parse_stress([plan[0]])) and not is_nominal({"push": 0.25})  # first: the baseline
+    assert parse_stress(["box_friction=1"]) == {"box_friction": 1.0} and is_nominal({"box_friction": C.BOX_FRICTION})
+    assert not any(p.startswith("box_friction") for p in plan)  # a realism check, not part of the sweep
     obs = torch.zeros(8, OBS_DIM)
     noisy = add_obs_noise(obs, {"joint_vel": 1.5, "box_pos": 0.02})
     expected = torch.zeros(OBS_DIM, dtype=torch.bool)
