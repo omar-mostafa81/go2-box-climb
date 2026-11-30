@@ -361,9 +361,10 @@ _Not started._
 
 #### TO-guided jump policy (jump from tracking)
 
-**Status.** Jump 1 (ground → box) is trained on the real reference from 4.3 and lands
-in 100% of 1024 evaluation attempts in simulation (see Results). Jump 2 (box →
-platform) uses the same pipeline and waits for its reference.
+**Status.** Jump 1 (ground → box) is trained on the real reference from 4.3. In
+simulation it succeeds in 2047 of 2048 evaluation attempts, with no falls and no
+front-leg kick after landing (see Results). Jump 2 (box → platform) uses the same
+pipeline and waits for its reference.
 
 **What it does.** One PPO policy per jump (ground → box, box → platform) turns the
 robot's state and the jump's **reference** into 12 joint targets at 50 Hz. The
@@ -389,6 +390,28 @@ its own; trajectory optimization is not run at deployment.
   *Why:* the planned jump has little room on the box (rear feet 7 cm inside its front
   edge, head 1 cm from the platform face). Shifting the whole jump with the start, which
   varies by up to 15 cm, would ask the robot to land off the box or into the platform.
+- *Calm landing* (`landing.py`). At the end of the flight the reference stretches the
+  front legs far forward, so the front feet come onto the box from above. Right after the
+  planned touch-down it swings them back under the body (front thigh angle about 0 rad
+  at landing, about 0.87 rad 0.16 s later). A policy that copies this on a clock keeps
+  sweeping when its front feet touch down a little early, which looks like a kick. So,
+  once a front foot is down again after the front feet were really in the air, both
+  front legs are asked for the reference's **final pose** (standing on the box) instead
+  of the rest of the sweep. The rear legs keep following the reference. Each front leg is
+  also scored on its own (reward "front legs hold the final pose" below): one score over
+  all 12 joints hardly changes when a single leg swings, so it cannot tell a calm leg
+  from a kicking one.
+  *Why only rewards:* a penalty that starts at the landing makes landing costly, so the
+  policy learns to avoid landing. A reward that starts at the landing makes landing more
+  attractive instead.
+- *Left-right mirroring* (`mirror.py`). The jump is left-right symmetric: the robot, the
+  reference (planned in a side view, so the left and right legs move the same way), the
+  box and platform, and the random start ranges. A policy can still learn a one-sided
+  habit, such as kicking with one front leg only. So PPO also trains on the mirror image
+  of every sample: the same situation reflected left to right (y → −y), with the
+  mirrored action. Vectors become (x, −y, z), angular velocities (−x, y, −z), the left
+  and right legs swap and the hip angles change sign, and the left and right feet swap.
+  `train.py` checks that the reference really is mirror-symmetric before it trains this way.
 - *One observation function.* The observation is built by one Isaac-free function,
   used both in training and by the skill that runs the policy, so the two always match.
 - *Placeholder.* Until the real references exist, `make_placeholder_reference.py`
@@ -439,7 +462,8 @@ exp(−error²/std²), 1 when perfect.
 | base height | +2.0 | 0.15 m | actually jump: leave the ground, land at the right height |
 | base horizontal position | +2.0 | 0.3 m | follow the path onto the actual box |
 | base orientation (rotation angle) | +1.0 | 0.4 rad | keep the planned body attitude |
-| joint angles (sum of the 12 squared errors) | +1.0 | 0.6 rad | follow the planned leg motion |
+| joint angles (sum of the 12 squared errors; after the front landing, the front legs' target is the final pose) | +1.0 | 0.6 rad | follow the planned leg motion |
+| front legs hold the final pose, after the front landing (one score per front leg, averaged) | +1.0 | 0.5 rad per leg | calm landing, each front leg on its own |
 | foot contacts match the plan (fraction of feet) | +0.5 | — | take off and land on time |
 | feet on the target surface (fraction), from the planned landing on | +1.0 | — | be on the box (platform) after the landing |
 | success (once) | +250 | — | land and settle |
@@ -481,7 +505,9 @@ from-scratch policy):
 **Training.** PPO (rsl_rl) with the walking policy's settings as the start: 4096 robots,
 24 steps per robot per update, actor and critic MLPs 512-256-128 (ELU), learning rate
 1e-3 (adaptive, target KL 0.01), γ 0.99, λ 0.95, clip 0.2, entropy 0.01, 5 epochs × 4
-mini-batches, 1500 iterations (about 1.5 h on one A100). Episodes are not started at random
+mini-batches, 1500 iterations (about 1.6 h on one A100). Every update also uses the mirror
+image of each sample (rsl_rl's symmetry data augmentation, see *Left-right mirroring*), so
+it learns from twice the samples. Episodes are not started at random
 lengths, because each one must begin at its own reference time. Besides the shared plots,
 each run draws `plots/jump.png`: how the attempts end (success, contact fall, tilt fall,
 time limit, early stop), the curriculum level, the joint and base tracking errors, and the
@@ -494,47 +520,69 @@ environment end to end, shows what the reference alone achieves, and checks the 
 kinematics (`kinematics.py`) against the simulator's foot positions.
 
 **Results: jump 1 (ground → box).** Trained on the reference `jump_ground_to_box.npz`
-from 4.3, final checkpoint `model_1499.pt` (run `2026-11-28_11-01-23_full_v2`).
+from 4.3, final checkpoint `model_1499.pt` (run `2026-11-29_19-35-02_full_v5`).
 
-*Evaluation* (`eval.py`): 1024 attempts (4 rounds × 256 robots), full start and box
-ranges, no training aids, and the policy's mean action (no random exploration).
+*Evaluation* (`eval.py`): two evaluations of 1024 attempts each (4 rounds × 256 robots,
+new random start conditions every round), full start and box ranges, no training aids,
+and the policy's mean action (no random exploration).
 
-| Outcome | Share |
-| --- | --- |
-| Success | 100% |
-| Fall (contact or tilt) | 0% |
-| Time limit | 0% |
-
-Success was declared 1.9–2.44 s after the start (median 2.06 s). The reference lands at
-0.64 s and success needs 1.0 s of standing still, so the earliest possible time is about
-1.64 s: every attempt really jumped, landed and then settled, 0.3–0.8 s after the
-planned touch-down.
+| Outcome | Evaluation 1 | Evaluation 2 |
+| --- | --- | --- |
+| Success | 99.9% | 100% |
+| Fall (contact or tilt) | 0% | 0% |
+| Time limit | 0.1% (1 attempt) | 0% |
 
 *Training curves.* During training the success rate stays below 1% and almost every
 attempt reaches the time limit. This is most likely because training actions include
-PPO's random exploration noise (action std still 0.73 at the end): the body shakes, so it
-rarely stays below 0.2 m/s for a full second. The same policy without the noise
-succeeds every time, so `eval.py` is the measure. Early on most attempts hit the early
-stop (base more than 0.3 m from the reference); after about 250 iterations almost none do.
-Around iteration 1350 the policy found a closer copy of the reference: the base error
-dropped from about 8 cm to 3.5 cm, and the joint error from 0.9 to 0.5 rad (length of the
-12-joint error vector, about 0.15 rad per joint). Both errors are measured with the
-exploration noise on.
+PPO's random exploration noise: the body shakes, so it rarely stays below 0.2 m/s for a
+full second. The same policy without the noise succeeds in almost every attempt, so
+`eval.py` is the measure. At the end of training the base is 3.4 cm from the reference on
+average and the joint error is 0.38 rad (length of the 12-joint error vector, about
+0.11 rad per joint), both measured with the exploration noise on. The symmetry loss stays
+small (0.007 at the end). It measures how far the policy's action in the mirrored
+situation is from the mirrored action, so a small value means the policy acts the same
+to both sides.
 
 ![Jump 1: how attempts end, curriculum level, tracking errors](figures/jump_tracking_ground_to_box_attempts.png)
 ![Jump 1: reward, losses, entropy, action noise, learning rate](figures/jump_tracking_ground_to_box_training.png)
 ![Jump 1: reward terms](figures/jump_tracking_ground_to_box_rewards.png)
 
+*Motion check* (`eval.py --motion`, the two evaluations above; each row names the
+evaluation it comes from):
+
+| Measure | Result |
+| --- | --- |
+| Front legs after landing: joint error to the final pose, mean and largest per attempt (averaged over the attempts; evaluation 1) | left 0.10 and 0.22 rad, right 0.11 and 0.23 rad |
+| Kicks: a front leg more than 0.8 rad from the final pose after landing (evaluations 1 and 2) | 0 of 1024 in each, on either leg |
+| A thigh or calf touches anything (evaluation 2) | front legs: 0 of 1024 attempts; rear legs: 766 of 1024, about 57 ms each |
+| Rear feet at their first touch after the front landing (evaluation 2) | on average 5.4 cm inside the box's near edge (plan: 7 cm); 2043 of 2048 on the box top, 5 short of the edge |
+| Rear feet before the planned front lift-off (evaluation 1) | both in the air for 74–125 ms, 18–26 cm forward (plan: on the ground) |
+
+The 0.8 rad kick threshold lies between a calm leg (largest error about 0.2–0.4 rad,
+mostly the touch-down itself) and a leg that swings forward after landing (about 1.2 rad).
+
+What this means:
+- *Calm, symmetric landing.* Both front legs land and stay in the final pose, the left
+  and right legs alike. Their largest error after landing is about 0.2 rad, far below
+  the kick threshold. With 0 kicks in 1024 attempts, the chance of a kick in one
+  attempt is below about 0.3% (95% confidence).
+- *A short hop before the take-off.* The reference keeps the rear feet on the ground
+  until the flight, but the policy makes a quick hop that brings them 18–26 cm closer to
+  the box first. It happens even when the anchoring hardly moves the path (21 cm for
+  shifts within ±5 cm), and it grows with the forward shift (correlation 0.97 between
+  the shift and the distance). So it is the policy's own way of starting the jump closer
+  to the box. It is quick and does not cost any success.
+- *A brief rear-calf touch.* In 3 of 4 attempts a rear calf brushes the box's near edge
+  for about 57 ms right after touch-down; the robot then stands with all four feet on
+  the box. The cause is geometry. The box leaves little room (rear feet planned 7 cm
+  inside the near edge, head 1 cm from the platform face), and the Go2's rear knees point
+  backwards. When the rear legs fold to soften the landing, the calves reach back over
+  the edge. Avoiding the touch needs more room for the rear feet in the plan (for example,
+  rear feet landing further under the body), which is a change to the reference (4.3).
+
 *Video check* (`play.py --video`, rendered on an L40S GPU, because the A100s cannot
-render): one robot for 60 s made 29 attempts in a row (each from new random start
-conditions, the robot reset after each one) and succeeded in all 29. With 16 robots for
-6 s, 32 of 33 attempts succeeded and 1 ended in a body-contact fall. The robot jumps the
-way the reference plans it. Right at touch-down the front legs are stretched far forward
-and then swing back under the body within 0.2 s, which looks like a short kick. This
-comes from the reference itself (front thigh angle about 0 rad at landing, back to
-about 0.87 rad by 0.80 s), not from the policy or its rewards: the open-loop replay
-(`play.py --open_loop`, the motors follow the reference with no policy and no reward)
-shows the same sweep.
+render): the robot lands on the box, a rear calf briefly touches the box's near edge,
+and the robot then settles with all four feet on the box.
 
 *Limits.* Simulation only, with the same start/box ranges and friction/mass
 randomization as in training. The stress test below measures harder conditions.
