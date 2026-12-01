@@ -1,23 +1,31 @@
-"""The push skill: MPPI plans walking commands that push the box flush against the platform.
+"""The push skill: MPPI plans walking commands that push the box to a goal pose (x, y, yaw).
+
+The default goal is flush against the platform, centered and square. Any other goal can be
+given with ``PushConfig.goal`` or ``set_target()``. ``PushConfig.platform`` turns the
+platform wall in the planner's model (and its cost term) on or off; use off on open floor.
 
 Per policy step (POLICY_DT = 0.02 s):
     every ``replan_every`` steps: state -> planar state -> MPPI -> (vx, vy, wz)
-    body height h from a fixed rule (low near the push point, so the head hits the box face)
-    (vx, vy, wz, h) -> WalkSkill (the walking policy) -> 12 joint actions
-Once the box has settled against the platform, the robot is commanded to stand still.
+    (vx, vy, wz, h = PUSH_BODY_HEIGHT) -> WalkSkill (the walking policy) -> 12 joint actions
+The body height is the push height (0.27 m) for the whole skill.
 
-End of the skill (``status``; the reason is kept in ``end_reason``):
-    fell            the robot fell
-    success         box settled flush (gap < 1 cm, speed < 1 cm/s for 1 s), y and yaw within tolerance
-    box_off_center  box settled flush, but y or yaw outside the tolerance
-    no_contact      the head never touched the box within 15 s
-    timeout         none of the above within 30 s
+Errors vs the goal: position error = |box xy - goal xy|, x / y error = box - goal,
+yaw error = wrap90(box yaw - goal yaw) (the box is square, so mod 90 deg).
 
-The box is square and any side may be pushed and end flush (see cost.py, model.py):
-    - box yaw errors are taken mod 90 deg; contact uses the side nearest to the head
-    - the box only counts as settled (so success / box_off_center can only happen) after the
-      robot has pushed from the push point: head within push_reach of it, and the box moved
-      push_moved since then. A box that starts flush is therefore never "done" before the robot acts.
+Tolerance (tol_pos, tol_yaw): ONE limit used both for hold mode and for success.
+Hold mode: while the box is within the tolerance, MPPI stops and the robot is commanded to
+stand still (zero velocity, push height). If the box leaves the tolerance, MPPI takes over
+again (fresh plan).
+
+"Still" = box speed < still_box_speed, robot base speed < still_robot_speed and
+|yaw rate| < still_yaw_rate. End of the skill (``status``; the reason is kept in ``end_reason``):
+    fell        the robot fell
+    success     box within tolerance and everything still, for success_time in a row
+    stuck       box NOT within tolerance and everything still, for stuck_time in a row
+    no_contact  the head never touched the box within contact_timeout
+    timeout     none of the above within timeout
+Robot orientation does not matter for success. The rules live in ``PushMonitor`` (plain
+numbers), so the planar test script applies exactly the same ones.
 """
 
 from dataclasses import dataclass, field
@@ -28,42 +36,43 @@ from go2_box_climb.common import constants as C
 from go2_box_climb.common.robot_geometry import go2_geometry
 from go2_box_climb.common.skill import Skill, SkillStatus
 from go2_box_climb.common.state import TaskState
-from go2_box_climb.skills.locomotion import DEFAULT_BODY_HEIGHT, PUSH_BODY_HEIGHT, WalkSkill, has_fallen
+from go2_box_climb.skills.locomotion import PUSH_BODY_HEIGHT, WalkSkill, has_fallen
 
-from .cost import GOAL, push_point
-from .model import face_gap, head_point, wrap_yaw90
+from .model import DEFAULT_GOAL, SIDE_NAMES, face_gap, nearest_side, side_direction, wrap_angle, wrap_yaw90
 from .mppi import MPPIConfig, MPPIPlanner
 
 
 @dataclass
 class PushConfig:
     mppi: MPPIConfig = field(default_factory=MPPIConfig)
+    goal: tuple[float, float, float] = DEFAULT_GOAL  # goal box pose (x [m], y [m], yaw [rad]), env frame
+    platform: bool = True  # planner models the platform wall (False on open floor)
     # Head contact point = head_lower frame x (from the Go2 USD) + this margin. The USD gives
     # the frame, not the head's collision size, so the margin is tuned in simulation
     # (0.05 m: the real head touches the box ~5 cm before the frame; 0 m left the box 4-6 cm off center).
-    contact_margin: float = 0.05  # [m]
-    # Settled: box front within settle_gap of the platform and slower than settle_speed for settle_time.
-    settle_gap: float = 0.01  # [m]
-    settle_speed: float = 0.01  # [m/s]
-    settle_time: float = 1.0  # [s]
-    # Success tolerances: provisional = the box placements the jump policies are trained on
-    # (common/constants.py), until the box-placement study gives real values. After settling,
-    # only y and yaw decide success; tol_gap is used for reporting (see placement_within).
-    tol_gap: float = C.BOX_GAP_RANGE[1]  # box front face to platform face [m]
-    tol_y: float = C.BOX_LATERAL_RANGE[1]  # [m]
-    tol_yaw: float = C.BOX_YAW_RANGE[1]  # [rad]
-    # "Tight" levels: the target the cost weights are tuned for (not used by status()).
-    tight_gap: float = 0.02  # [m]
-    tight_y: float = 0.03  # [m]
-    tight_yaw: float = np.deg2rad(3.0)  # [rad]
+    contact_margin: float = 0.045  # [m]
+    # Robot body rectangle for the body cost (from go2_geometry(), see body_box), base frame:
+    #   front edge at  +(hip x + body_front_margin)
+    #   rear edge at   -(hip x + body_rear_margin)
+    #   side edges at  +-(hip y + thigh offset + body_side_margin)
+    body_front_margin: float = 0.05  # [m] guess, may be replaced by measured foot reach
+    body_rear_margin: float = 0.2  # [m] guess, may be replaced by measured foot reach
+    body_side_margin: float = 0.05  # [m] widen the rectangle so it covers the legs / feet
+    # Tolerance: box within this -> hold mode (stop MPPI, stand still), and the success limit.
+    # Provisional, until the box-placement study gives what the jumps really need.
+    tol_pos: float = 0.05  # |box xy - goal xy| [m]
+    tol_yaw: float = np.deg2rad(5.0)  # |wrap90(box yaw - goal yaw)| [rad]
+    # "Still": all three below their limit
+    still_box_speed: float = 0.01  # box xy speed [m/s]
+    still_robot_speed: float = 0.05  # robot base xy speed [m/s]
+    still_yaw_rate: float = 0.1  # |robot yaw rate| [rad/s]
+    success_time: float = 1.0  # within tolerance and still this long -> success [s]
+    stuck_time: float = 3.0  # outside tolerance and still this long -> stuck [s]
     # Failure checks
     contact_gap: float = 0.01  # head within this of the nearest box side counts as contact [m]
-    contact_timeout: float = 15.0  # no contact by then -> no_contact [s]
-    timeout: float = 30.0  # [s]
-    # Push point rules (see the module docstring)
-    push_low: float = 0.80  # crouch (PUSH_BODY_HEIGHT) with the head within this of the push point [m]
-    push_reach: float = 0.05  # head within this of the push point = at the push point [m]
-    push_moved: float = 0.02  # box moved this far since then = "pushed from the push point" [m]
+    contact_timeout: float = 40.0  # no contact by then -> no_contact [s]
+    timeout: float = 40.0  # [s]
+    timeout_open: float = 45.0  # timeout used by the scripts on open floor (long pushes) [s]
 
     @property
     def replan_every(self) -> int:
@@ -84,51 +93,88 @@ def planar_state(state: TaskState) -> np.ndarray:
     )
 
 
-def box_errors_planar(x: np.ndarray) -> tuple[float, float, float]:
-    """(gap, y, yaw) of the box relative to the goal, from a planar state (6,).
+def box_errors_planar(x: np.ndarray, goal=DEFAULT_GOAL) -> tuple[float, float, float, float]:
+    """(pos, x, y, yaw) errors of the box vs the goal pose, from a planar state (6,).
 
-    gap: platform face minus the box's front-most point (yaw-aware) [m]; y: sideways offset
-    from the goal [m]; yaw: box yaw mod 90 deg, in [-45, 45) deg [rad].
+    pos: |box xy - goal xy| [m]; x, y: box minus goal [m];
+    yaw: wrap90(box yaw - goal yaw), in [-45, 45) deg [rad].
     """
-    byaw = float(wrap_yaw90(x[5]))
-    front = x[3] + C.BOX_SIZE[0] / 2 * abs(np.cos(byaw)) + C.BOX_SIZE[1] / 2 * abs(np.sin(byaw))
-    return float(C.PLATFORM_FRONT_X - front), float(x[4] - GOAL[1]), byaw
+    ex, ey = float(x[3] - goal[0]), float(x[4] - goal[1])
+    return float(np.hypot(ex, ey)), ex, ey, float(wrap_yaw90(x[5] - goal[2]))
 
 
-def box_errors(state: TaskState) -> tuple[float, float, float]:
+def box_errors(state: TaskState, goal=DEFAULT_GOAL) -> tuple[float, float, float, float]:
     """box_errors_planar for a TaskState."""
-    return box_errors_planar(planar_state(state))
+    return box_errors_planar(planar_state(state), goal)
 
 
-def placement_within(state: TaskState, gap: float, y: float, yaw: float) -> bool:
-    """Box gap, |y| and |yaw| all within the given limits (e.g. cfg.tol_* or cfg.tight_*)."""
-    g, dy, dyaw = box_errors(state)
-    return g <= gap and abs(dy) <= y and abs(dyaw) <= yaw
+def robot_vs_box(x: np.ndarray, p) -> tuple[str, float, float]:
+    """Robot pose relative to the box, for one planar state (6,), for logging:
+    (side nearest to the head (box frame), head offset from that side's center to the left of
+    the push direction [m], heading error = robot yaw - push direction into that side [rad])."""
+    ns = nearest_side(x[None], p)
+    side = int(ns["side"][0])
+    return SIDE_NAMES[side], float(ns["lateral"][0]), float(wrap_angle(x[2] - side_direction(x[5], side)))
 
 
-def push_point_progress(x: np.ndarray, p) -> tuple[bool, float]:
-    """(push point valid, head distance to it [m]) for one planar state (6,).
-    Not valid = box within 2 cm of the goal (no push point; distance is then inf)."""
-    pp, _, valid = push_point(x[None], p)
-    return bool(valid[0]), float(np.linalg.norm(head_point(x[None], p.head_x)[0] - pp[0])) if valid[0] else np.inf
+def body_box(cfg: PushConfig) -> tuple[float, float, float]:
+    """(half-length, half-width, center offset ahead of the base) of the robot body rectangle [m],
+    from the Go2 USD (rule 13) and the PushConfig margins."""
+    g = go2_geometry()
+    hip = g.hip_joint_pos["FL"]
+    front, rear = hip[0] + cfg.body_front_margin, hip[0] + cfg.body_rear_margin  # base -> front / rear edge
+    half_wid = abs(hip[1]) + abs(g.thigh_joint_offset["FL"][1]) + cfg.body_side_margin
+    return (front + rear) / 2, half_wid, (front - rear) / 2
 
 
-class PushLatch:
-    """Has the robot pushed from the push point? (head within push_reach of it, then the box moved
-    push_moved). A box already at the goal (no push point) counts as pushed."""
+class PushMonitor:
+    """Hold mode and the end-of-skill rules, on plain numbers (see the module docstring).
 
-    def __init__(self, cfg: PushConfig):
-        self.cfg, self.start, self.pushed = cfg, None, False
+    Call ``update`` once per control step with the current planar state and speeds, then
+    ``end_reason``. Both the skill (Isaac) and planar_scenarios.py use it.
+    """
 
-    def update(self, x: np.ndarray, p) -> bool:
-        valid, dist = push_point_progress(x, p)
-        if not valid:
-            self.pushed = True
-        if self.start is None and dist <= self.cfg.push_reach:
-            self.start = x[3:5].copy()
-        if self.start is not None and np.linalg.norm(x[3:5] - self.start) >= self.cfg.push_moved:
-            self.pushed = True
-        return self.pushed
+    def __init__(self, cfg: PushConfig, params):
+        self.cfg, self.params = cfg, params
+        self.t = 0.0  # time since the start [s]
+        self.hold = False  # hold mode: no MPPI, stand still
+        self.hold_time = 0.0  # total time spent in hold mode [s]
+        self.contact = False  # the head has touched the box
+        self._success_t = 0.0  # within tolerance and still, in a row [s]
+        self._stuck_t = 0.0  # outside tolerance and still, in a row [s]
+
+    def within_tol(self, x) -> bool:
+        pos, _, _, yaw = box_errors_planar(x, self.params.goal)
+        return pos <= self.cfg.tol_pos and abs(yaw) <= self.cfg.tol_yaw
+
+    def update(self, x: np.ndarray, box_speed: float, robot_speed: float, yaw_rate: float, dt: float) -> bool:
+        """Advance by dt; returns True when hold mode was just LEFT (the planner should restart)."""
+        cfg = self.cfg
+        pos, _, _, yaw = box_errors_planar(x, self.params.goal)
+        within = pos <= cfg.tol_pos and abs(yaw) <= cfg.tol_yaw
+        left = self.hold and not within
+        self.hold = within  # hold mode exactly while the box is within the tolerance
+        self.contact |= bool(face_gap(x[None], self.params)[0][0] <= cfg.contact_gap)
+        still = box_speed < cfg.still_box_speed and robot_speed < cfg.still_robot_speed and abs(yaw_rate) < cfg.still_yaw_rate
+        self._success_t = self._success_t + dt if (within and still) else 0.0
+        self._stuck_t = self._stuck_t + dt if (not within and still) else 0.0
+        self.hold_time += dt if self.hold else 0.0
+        self.t += dt
+        return left
+
+    def end_reason(self, fell: bool = False) -> str | None:
+        cfg, eps = self.cfg, 1e-9
+        if fell:
+            return "fell"
+        if self._success_t >= cfg.success_time - eps:
+            return "success"
+        if self._stuck_t >= cfg.stuck_time - eps:
+            return "stuck"
+        if not self.contact and self.t >= cfg.contact_timeout - eps:
+            return "no_contact"
+        if self.t > cfg.timeout + eps:
+            return "timeout"
+        return None
 
 
 class PushMPPISkill(Skill):
@@ -141,14 +187,23 @@ class PushMPPISkill(Skill):
         self.walk = walk or WalkSkill()
         if head_x is None:
             head_x = go2_geometry().head_lower_pos[0] + self.cfg.contact_margin
-        self.planner = MPPIPlanner(head_x, self.cfg.mppi)
+        self.planner = MPPIPlanner(head_x, self.cfg.mppi, goal=self.cfg.goal, platform=self.cfg.platform,
+                                   body=body_box(self.cfg))  # fmt: skip
         self.command = np.zeros(4)  # last (vx, vy, wz, h) sent to the walking policy
+        self.monitor = PushMonitor(self.cfg, self.planner.params)  # hold mode and end rules
         self._steps = 0
-        self._low = False
-        self._settle_steps = 0  # consecutive policy steps with the box flush and still
-        self._contact = False  # the head has touched the box
-        self._latch = PushLatch(self.cfg)  # pushed from the push point yet?
         self.end_reason: str | None = None  # set by status() once the skill ends
+
+    @property
+    def goal(self) -> tuple[float, float, float]:
+        """Goal box pose (x [m], y [m], yaw [rad]) in the env frame."""
+        return self.planner.params.goal
+
+    def set_target(self, goal) -> None:
+        """Set the goal box pose (x [m], y [m], yaw [rad]). Call reset() before the next push."""
+        self.cfg.goal = tuple(map(float, goal))
+        self.planner.set_goal(self.cfg.goal)
+        self.monitor = PushMonitor(self.cfg, self.planner.params)
 
     @property
     def last_cost_terms(self) -> dict[str, float]:
@@ -158,63 +213,35 @@ class PushMPPISkill(Skill):
     def reset(self, state: TaskState) -> None:
         self.walk.reset(state)
         self.planner.reset()
-        self.command = np.array([0.0, 0.0, 0.0, DEFAULT_BODY_HEIGHT])
+        self.command = np.array([0.0, 0.0, 0.0, PUSH_BODY_HEIGHT])
+        self.monitor = PushMonitor(self.cfg, self.planner.params)
         self._steps = 0
-        self._low = False
-        self._settle_steps = 0
-        self._contact = False
-        self._latch = PushLatch(self.cfg)
         self.end_reason = None
 
     @property
-    def settled(self) -> bool:
-        """Box flush against the platform and still for settle_time."""
-        return self._settle_steps * C.POLICY_DT >= self.cfg.settle_time
-
-    def body_height(self, x: np.ndarray) -> float:
-        """Fixed height rule: PUSH_BODY_HEIGHT with the head within push_low of the push point,
-        DEFAULT_BODY_HEIGHT otherwise. No push point (box at the goal): keep the current height."""
-        valid, dist = push_point_progress(x, self.planner.params)
-        if valid:
-            self._low = dist < self.cfg.push_low
-        return PUSH_BODY_HEIGHT if self._low else DEFAULT_BODY_HEIGHT
+    def hold(self) -> bool:
+        """Hold mode: box within the tolerance, MPPI off, robot standing still."""
+        return self.monitor.hold
 
     def act(self, state: TaskState) -> np.ndarray:
         x = planar_state(state)
-        h = self.body_height(x)
-        # bookkeeping for status(): contact and settling
-        head_gap, _ = face_gap(x[None], self.planner.params)
-        self._contact |= bool(head_gap[0] <= self.cfg.contact_gap)
-        gap, _, _ = box_errors(state)
-        still = np.linalg.norm(state.box_lin_vel[:2]) < self.cfg.settle_speed
-        flush = gap < self.cfg.settle_gap and self._latch.update(x, self.planner.params)
-        self._settle_steps = self._settle_steps + 1 if (flush and still) else 0
-        if self.settled:
-            vel = np.zeros(3)  # done: stand still
-        elif self._steps % self.cfg.replan_every == 0:
+        left_hold = self.monitor.update(x, float(np.linalg.norm(state.box_lin_vel[:2])),
+                                        float(np.linalg.norm(state.base_lin_vel[:2])), float(state.base_ang_vel[2]),
+                                        C.POLICY_DT)  # fmt: skip
+        if left_hold:
+            self.planner.reset()  # the old plan is stale
+        if self.monitor.hold:
+            vel = np.zeros(3)  # box within the tolerance: stand still
+        elif left_hold or self._steps % self.cfg.replan_every == 0:
             vel = self.planner.plan(x)
         else:
             vel = self.command[:3]  # hold the command between replans
-        self.command = self.walk.set_command(*vel, h)
+        self.command = self.walk.set_command(*vel, PUSH_BODY_HEIGHT)
         self._steps += 1
         return self.walk.act(state)
 
     def status(self, state: TaskState) -> SkillStatus:
-        self.end_reason = self._end_reason(state)
+        self.end_reason = self.monitor.end_reason(fell=has_fallen(state))
         if self.end_reason is None:
             return SkillStatus.RUNNING
         return SkillStatus.SUCCESS if self.end_reason == "success" else SkillStatus.FAILURE
-
-    def _end_reason(self, state: TaskState) -> str | None:
-        t = self._steps * C.POLICY_DT
-        if has_fallen(state):
-            return "fell"
-        if self.settled:
-            # flush and still: only y and yaw decide success
-            _, dy, dyaw = box_errors(state)
-            return "success" if abs(dy) <= self.cfg.tol_y and abs(dyaw) <= self.cfg.tol_yaw else "box_off_center"
-        if not self._contact and t >= self.cfg.contact_timeout:
-            return "no_contact"
-        if t > self.cfg.timeout:
-            return "timeout"
-        return None

@@ -6,21 +6,23 @@
     push_skill.py  PushConfig, PushMPPISkill (the Skill interface: MPPI -> WalkSkill -> 12 actions)
 """
 
-from .cost import GOAL, CostWeights
-from .model import PlanarParams
+from .cost import CostWeights
+from .model import DEFAULT_GOAL, PlanarParams
 from .mppi import MPPIConfig, MPPIPlanner
-from .push_skill import PushConfig, PushMPPISkill, box_errors, box_errors_planar, placement_within, planar_state
+from .push_skill import PushConfig, PushMPPISkill, PushMonitor, body_box, box_errors, box_errors_planar, planar_state, robot_vs_box
 
 __all__ = [
-    "GOAL",
+    "DEFAULT_GOAL",
     "CostWeights",
     "MPPIConfig",
     "MPPIPlanner",
     "PlanarParams",
     "PushConfig",
     "PushMPPISkill",
+    "PushMonitor",
+    "body_box",
     "box_errors",
     "box_errors_planar",
-    "placement_within",
     "planar_state",
+    "robot_vs_box",
 ]

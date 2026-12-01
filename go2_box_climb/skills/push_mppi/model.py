@@ -19,12 +19,14 @@ What the model does in one step of length dt:
        where c is the box's radius of gyration. This is the usual quasi-static
        "pushing a sliding object" approximation: a push through the center only
        translates, a push far from the center mostly rotates.
-    4. Wall: the box cannot pass the platform face. Its front-most point is capped at
-       wall_x. When pushed against the wall, a crooked box straightens toward the nearest
-       multiple of 90 deg (any side may end flush).
+    4. Wall (only with platform=True): the box cannot pass the platform face. Its
+       front-most point is capped at wall_x. When pushed against the wall, a crooked box
+       straightens toward the nearest multiple of 90 deg (any side may end flush).
+       With platform=False (open floor) this step is skipped.
     5. The robot cannot pass through the box: if the head is still inside after the box
        moved, it is moved back out along the pushed side's normal.
-Only the head point touches the box: the robot's body and legs are not modeled.
+Only the head point pushes the box. The robot's body (a rectangle around the base, see
+``body_overlap``) is only used by the cost, to keep it out of the box; it does not push.
 """
 
 from dataclasses import dataclass
@@ -32,6 +34,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from go2_box_climb.common import constants as C
+
+# Default goal box pose: flush against the platform, centered, square (x [m], y [m], yaw [rad]).
+DEFAULT_GOAL = (C.BOX_TARGET_POS[0], C.BOX_TARGET_POS[1], 0.0)
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,13 @@ class PlanarParams:
     box_length: float = C.BOX_SIZE[0]  # along the push direction (box x) [m]
     box_width: float = C.BOX_SIZE[1]  # the face being pushed (box y) [m]
     wall_x: float = C.PLATFORM_FRONT_X  # platform face [m]
+    platform: bool = True  # model the platform wall (False: open floor, no wall)
+    goal: tuple[float, float, float] = DEFAULT_GOAL  # goal box pose (x [m], y [m], yaw [rad]), used by the cost
+    # Robot body rectangle around the base (for the body cost; from go2_geometry(), see
+    # push_skill.body_box). 0 = no body (the body cost is then 0).
+    body_half_len: float = 0.0  # along the robot's x [m]
+    body_half_wid: float = 0.0  # along the robot's y [m]
+    body_offset_x: float = 0.0  # rectangle center ahead of the base origin (front and rear margins differ) [m]
     rot_gain: float = 1.0  # scales how much off-center pushes rotate the box [-]
 
     @property
@@ -119,6 +131,30 @@ def face_gap(x: np.ndarray, p: PlanarParams) -> tuple[np.ndarray, np.ndarray]:
     return s["gap"], s["lateral"]
 
 
+def body_overlap(x: np.ndarray, p: PlanarParams) -> np.ndarray:
+    """Overlap depth (K,) of the robot body rectangle with the box [m]; 0 when they are apart.
+
+    Separating axis test: for the 4 edge normals n (robot x, y; box x, y),
+        o(n) = rho_robot(n) + rho_box(n) - |(box - robot) . n|,  rho(n) = half_len |n . x'| + half_wid |n . y'|
+    delta = min over n of o(n): > 0 only if the shapes overlap on every axis, and then it is
+    the smallest push that would separate them.
+    """
+    if p.body_half_len <= 0 or p.body_half_wid <= 0:
+        return np.zeros(len(x))
+    cr, sr, cb, sb = np.cos(x[:, 2]), np.sin(x[:, 2]), np.cos(x[:, 5]), np.sin(x[:, 5])
+    rx, ry = np.stack([cr, sr], 1), np.stack([-sr, cr], 1)  # robot axes (K, 2)
+    bx, by = np.stack([cb, sb], 1), np.stack([-sb, cb], 1)  # box axes
+    center = x[:, 0:2] + p.body_offset_x * rx  # rectangle center (may sit ahead of / behind the base)
+    dc = x[:, 3:5] - center
+    hb_l, hb_w = p.box_length / 2, p.box_width / 2
+    o = []
+    for n in (rx, ry, bx, by):
+        rho_r = p.body_half_len * np.abs(np.sum(n * rx, 1)) + p.body_half_wid * np.abs(np.sum(n * ry, 1))
+        rho_b = hb_l * np.abs(np.sum(n * bx, 1)) + hb_w * np.abs(np.sum(n * by, 1))
+        o.append(rho_r + rho_b - np.abs(np.sum(dc * n, 1)))
+    return np.maximum(np.min(o, axis=0), 0.0)
+
+
 def step(x: np.ndarray, u: np.ndarray, p: PlanarParams) -> tuple[np.ndarray, dict]:
     """Advance K states (K, 6) by one step with controls (K, 3).
 
@@ -148,13 +184,14 @@ def step(x: np.ndarray, u: np.ndarray, p: PlanarParams) -> tuple[np.ndarray, dic
     x[:, 5] = wrap_angle(x[:, 5] - p.rot_gain * lat * push / (p.gyration_sq + lat**2))
 
     # 4. wall: cap the front-most point at the platform face; straighten toward the nearest 90 deg
-    max_x = p.wall_x - box_front_extent(x[:, 5], p)
-    at_wall = x[:, 3] > max_x
-    over = np.where(at_wall, x[:, 3] - max_x, 0.0)
-    x[:, 3] -= over
-    r = wrap_yaw90(x[:, 5])
-    x[:, 5] = np.where(at_wall, wrap_angle(x[:, 5] - r + r * np.exp(-over / (p.box_length / 2))), x[:, 5])
-    x[:, 3] = np.minimum(x[:, 3], p.wall_x - box_front_extent(x[:, 5], p))
+    if p.platform:
+        max_x = p.wall_x - box_front_extent(x[:, 5], p)
+        at_wall = x[:, 3] > max_x
+        over = np.where(at_wall, x[:, 3] - max_x, 0.0)
+        x[:, 3] -= over
+        r = wrap_yaw90(x[:, 5])
+        x[:, 5] = np.where(at_wall, wrap_angle(x[:, 5] - r + r * np.exp(-over / (p.box_length / 2))), x[:, 5])
+        x[:, 3] = np.minimum(x[:, 3], p.wall_x - box_front_extent(x[:, 5], p))
 
     # 5. robot cannot stay inside the box: move it back out along the pushed side's outward normal
     h = head_in_box_frame(x, p.head_x)

@@ -10,14 +10,14 @@ Each replan:
     5. Send the plan's first command; shift the plan one step left for next time.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from go2_box_climb.skills.locomotion import COMMAND_LIMITS
 
 from .cost import CostWeights, running_cost, terminal_cost
-from .model import PlanarParams, rollout
+from .model import DEFAULT_GOAL, PlanarParams, rollout
 
 
 def _limits(lo_hi: tuple[float, float], key: str) -> tuple[float, float]:
@@ -29,7 +29,7 @@ def _limits(lo_hi: tuple[float, float], key: str) -> tuple[float, float]:
 @dataclass
 class MPPIConfig:
     dt: float = 0.1  # model step = replan period [s]
-    horizon: int = 30  # steps (4 s)
+    horizon: int = 30  # steps (3 s)
     num_samples: int = 512  # K
     noise_std: tuple[float, float, float] = (0.15, 0.1, 0.3)  # (vx, vy, wz)
     temperature: float = 1.0  # lambda
@@ -58,16 +58,27 @@ def evaluate(x0, U, u_prev, p: PlanarParams, w: CostWeights) -> tuple[np.ndarray
         total += c
         for k, v in terms.items():
             term_sums[k] = term_sums.get(k, 0.0) + v
-    term_sums["terminal"] = terminal_cost(X[:, -1], w)
+    term_sums["terminal"] = terminal_cost(X[:, -1], p, w)
     total += term_sums["terminal"]
     return total, term_sums, X
 
 
 class MPPIPlanner:
-    def __init__(self, head_x: float, config: MPPIConfig | None = None):
+    def __init__(self, head_x: float, config: MPPIConfig | None = None, goal=DEFAULT_GOAL, platform: bool = True,
+                 body: tuple[float, float, float] = (0.0, 0.0, 0.0)):  # fmt: skip
+        """goal: goal box pose (x, y, yaw) [m, m, rad]; platform: model the platform wall;
+        body: (half-length, half-width, center offset ahead of the base) of the robot body rectangle [m]
+        (0 = no body cost), see push_skill.body_box."""
         self.cfg = config or MPPIConfig()
-        self.params = PlanarParams(dt=self.cfg.dt, head_x=head_x)
+        self.params = PlanarParams(dt=self.cfg.dt, head_x=head_x, platform=platform, goal=tuple(map(float, goal)),
+                                   body_half_len=float(body[0]), body_half_wid=float(body[1]),
+                                   body_offset_x=float(body[2]))  # fmt: skip
         self.lo, self.hi = self.cfg.bounds()
+        self.reset()
+
+    def set_goal(self, goal) -> None:
+        """New goal box pose (x, y, yaw); the plan starts over."""
+        self.params = replace(self.params, goal=tuple(map(float, goal)))
         self.reset()
 
     def reset(self) -> None:
