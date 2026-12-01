@@ -131,6 +131,59 @@ def test_physics_check_catches_a_collision(robot, solution):
     assert check_jump(bad, robot).worst_overlap > 0.05
 
 
+@pytest.fixture(scope="module")
+def edge_solution(robot):
+    pytest.importorskip("casadi")
+    from go2_box_climb.skills.jump.to.optimizer import EDGE_CLEARANCE_SETTINGS, ground_to_box_task, solve_jump
+
+    return solve_jump(ground_to_box_task(), robot, EDGE_CLEARANCE_SETTINGS)
+
+
+def test_edge_clearance_plan_keeps_its_room(robot, edge_solution):
+    """Rear calves 5 cm from the box edge, head 3 cm from the platform (box flush), and still physical."""
+    from go2_box_climb.skills.jump.to.physics_check import check_edges, check_jump
+
+    assert edge_solution.status == "solved"
+    edges = check_edges(edge_solution, robot)
+    assert min(edges.calf_flight, edges.calf_landing) >= 0.05
+    assert min(edges.head_wall, edges.head_any) >= 0.03
+    report = check_jump(edge_solution, robot)
+    assert report.worst_overlap <= 0.0, report.worst_overlap_part
+    assert report.torque_curve_use <= 0.9 + 1e-3 and report.friction_use <= 0.8 + 1e-3
+
+
+def test_edge_clearance_lands_with_a_gap_to_the_platform(robot, edge_solution):
+    pytest.importorskip("mujoco")
+    from go2_box_climb.skills.jump.to.mujoco_model import load_scene
+    from go2_box_climb.skills.jump.to.mujoco_sim import simulate_jump
+    from go2_box_climb.skills.jump.to.optimizer import place_on_box
+
+    for gap in C.BOX_GAP_RANGE:
+        result = simulate_jump(*load_scene(box_gap=gap), place_on_box(edge_solution, gap), mode="feedback")
+        assert result.success, (gap, result.reason)
+        edge = np.array([C.BOX_TARGET_POS[0] - gap - C.BOX_SIZE[0] / 2, C.BOX_SIZE[2]])
+        room = np.linalg.norm(result.feet[:, :, [0, 2]] - edge, axis=2).min() - robot.foot_radius
+        assert room > 0.02, (gap, room)  # no foot clips the box's near edge
+
+
+def test_foot_friction_reaches_the_simulation(robot):
+    """The friction of every contact is the product of the two surfaces, as in Isaac Lab."""
+    mujoco = pytest.importorskip("mujoco")
+    from go2_box_climb.skills.jump.to.mujoco_model import load_scene
+    from go2_box_climb.skills.jump.to.mujoco_sim import set_robot_state
+
+    model, data = load_scene(foot_friction=0.4)
+    set_robot_state(model, data, (0.0, 0.0, 0.27), (0.0, 0.0, 0.0, 1.0), C.DEFAULT_JOINT_POS)
+    found = {}
+    for c in data.contact[: data.ncon]:
+        names = {mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) for g in (c.geom1, c.geom2)}
+        kind = "box" if "box" in names else "foot"
+        if "ground" in names:
+            found[kind] = c.friction[0]
+    assert found["foot"] == pytest.approx(0.4 * C.GROUND_FRICTION)
+    assert found["box"] == pytest.approx(C.BOX_FRICTION * C.GROUND_FRICTION)
+
+
 def test_dc_motor_limit_matches_isaac_lab():
     from go2_box_climb.skills.jump.to.mujoco_sim import motor_torque
 

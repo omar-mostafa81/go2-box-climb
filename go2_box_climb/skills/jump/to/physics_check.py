@@ -127,3 +127,52 @@ def check_jump(sol: JumpSolution, robot: JumpRobotParams, settings: JumpSettings
         max_joint_speed=float(np.abs(speed).max()),
         friction_use=float(friction),
     )
+
+
+@dataclass
+class EdgeReport:
+    """Free space at the box's near edge and at the platform (from the surfaces, not center lines)."""
+
+    calf_flight: float  # rear calf surface to the box's near top edge, in the flight [m]
+    calf_landing: float  # the same, from touch-down on [m]
+    foot_inside: float  # rear foot center inside the near edge when standing [m]
+    head_wall: float  # smallest horizontal gap from the head surface to the platform face [m]
+    head_any: float  # smallest distance from the head surface to the platform (corner included) [m]
+
+    def lines(self) -> list[str]:
+        return [
+            f"rear calf to the box edge: {self.calf_flight * 100:.1f} cm in flight, "
+            f"{self.calf_landing * 100:.1f} cm from touch-down on",
+            f"rear feet land {self.foot_inside * 100:.1f} cm inside the edge",
+            f"head to the platform (box flush): {self.head_any * 100:.1f} cm, horizontally {self.head_wall * 100:.1f} cm",
+        ]
+
+
+def point_segment_distance(p, a, b) -> float:
+    """Shortest distance from point p to the line segment a-b."""
+    p, a, b = np.asarray(p, float), np.asarray(a, float), np.asarray(b, float)
+    s = np.clip(np.dot(p - a, b - a) / max(np.dot(b - a, b - a), 1e-12), 0.0, 1.0)
+    return float(np.linalg.norm(p - a - s * (b - a)))
+
+
+def check_edges(sol: JumpSolution, robot: JumpRobotParams, substeps: int = 10) -> EdgeReport:
+    """Exact clearances in the plan: rear calves to the box edge, head to the platform."""
+    L1, L2, tz, tilt = robot.thigh_length, robot.calf_length, robot.thigh_joint_z, robot.leg_tilt_cos
+    edge = (sol.task.target_x[0], sol.task.target_height)
+    wall_x, wall_top = sol.task.steps[1]
+    calf = {2: np.inf, 3: np.inf}
+    head_wall = head_any = np.inf
+    for k in range(len(sol.t) - 1):
+        for s in np.linspace(0.0, 1.0, substeps + 1):
+            x, z, th = (1 - s) * sol.base[k] + s * sol.base[k + 1]
+            q = (1 - s) * sol.joints[k] + s * sol.joints[k + 1]
+            if sol.phase[k] in calf:
+                knee = pm.knee_world(x, z, th, robot.rear_hip_x, q[2], L1, np, tz, tilt)
+                foot = pm.foot_world(x, z, th, robot.rear_hip_x, q[2], q[3], L1, L2, np, tz, tilt)
+                d = point_segment_distance(edge, knee, foot) - robot.calf_radius
+                calf[sol.phase[k]] = min(calf[sol.phase[k]], d)
+            for cx, cz, rad in (robot.head_upper, robot.head_lower):
+                hx, hz = pm.point_world(x, z, th, cx, cz)
+                head_wall = min(head_wall, wall_x - hx - rad)
+                head_any = min(head_any, -_circle_overlap(hx, hz, rad, wall_x, np.inf, wall_top))
+    return EdgeReport(calf[2], calf[3], float(sol.feet[-1, 1, 0] - edge[0]), head_wall, head_any)

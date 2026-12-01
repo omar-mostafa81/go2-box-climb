@@ -26,6 +26,8 @@ Constraints (all numbers from the robot USD and common/constants.py):
     * joint angle limits from the USD
     * every collision shape of the robot (trunk box, head, hips, thighs, knees, calves,
       swinging feet) stays above the ground, the box and the platform
+    * optional extra room (EDGE_CLEARANCE_SETTINGS): from the flight on the rear calves keep a
+      set gap to the near top edge of the box, and the head a set gap to the platform face
     * start: standing still in the default pose; end: standing still in a balanced pose
       with all feet on the target surface
 
@@ -33,7 +35,7 @@ Cost: low effort (forces), smooth joints (speed and acceleration), little pitchi
 final pose close to the default standing pose.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import casadi as ca
 import numpy as np
@@ -111,6 +113,14 @@ class JumpSettings:
     body_clearance: float = 0.01  # gap between robot collision shapes and the scene [m]
     head_clearance: float = 0.025  # gap for the head [m]: the soft motors let the body sag ~1 cm (MuJoCo check)
     foot_clearance: float = 0.03  # extra gap under a swinging foot [m]
+    rear_calf_edge_clearance: float = 0.0  # rear calf surface to the box's near top edge, flight and landing [m]; 0 = off
+    front_leg_edge_clearance: float = 0.0  # front calf and foot surface to that edge while in the air [m]; 0 = off
+    rear_foot_edge_clearance: float = 0.0  # rear foot surface to that edge while in the air [m]; 0 = off
+    head_wall_clearance: float = 0.0  # head surface to the face of the next step (platform) [m]; 0 = off
+    rear_foot_inside: float = 0.0  # landed rear feet at least this far inside the near edge (foot center) [m]; 0 = off
+    min_base_height: float = 0.0  # lowest base height above the start surface in the crouch [m]; 0 = only the collision gap
+    landing_max_pitch: float = 0.6  # |pitch| limit from shortly before touch-down on [rad]
+    swing_torque_margin: float = 0.9  # share of the motor curve a leg in the air may use (less = easier to track)
     land_margin: float = 0.05  # landed feet at least this far inside the landing surface [m]
     w_force: float = 1.0  # cost weight on (force / weight)^2
     w_force_rate: float = 1e-3  # cost weight on (force change / weight)^2 per second, while contacts stay the same
@@ -119,6 +129,19 @@ class JumpSettings:
     w_pitch_rate: float = 1e-2  # cost weight on pitch rate^2
     w_end_pose: float = 1.0  # cost weight on (final joints - default pose)^2
     max_iter: int = 3000
+
+
+#: Edge-clearance version of jump 1: rear calves 5 cm from the box's near edge, head 3 cm from
+#: the platform (0.2 cm more than that, because the optimizer checks only moments in time).
+#: Feet and front calves swing 8.5-10 cm clear of the edge: the soft motors lag, and use up half of it.
+#: The crouch stays above 0.17 m (base height), so the belly keeps well off the ground.
+#: Feet further in, a flat landing and gentler leg swings keep that room when the motors lag.
+EDGE_CLEARANCE_SETTINGS = JumpSettings(rear_calf_edge_clearance=0.052, head_wall_clearance=0.032,
+                                       rear_foot_inside=0.12, landing_max_pitch=0.1, swing_torque_margin=0.5,
+                                       front_leg_edge_clearance=0.10, rear_foot_edge_clearance=0.085,
+                                       min_base_height=0.17)  # fmt: skip
+#: The two versions of jump 1 (the original reference stays available).
+JUMP_SETTINGS = {"edge_clearance": EDGE_CLEARANCE_SETTINGS, "original": JumpSettings()}
 
 
 @dataclass
@@ -141,6 +164,25 @@ class JumpSolution:
     durations: np.ndarray  # (4,) phase durations [s]
     status: str
     info: dict = field(default_factory=dict)
+
+
+def place_on_box(sol: JumpSolution, box_gap: float) -> JumpSolution:
+    """The same plan, moved back with the box when the box stands ``box_gap`` before the platform.
+
+    The plan is made for a flush box. Like the tracking policy does, the whole jump is placed
+    relative to the box, so start, feet and box keep their distances; only the platform is farther.
+    """
+
+    def moved(a):
+        out = a.copy()
+        out[..., 0] -= box_gap
+        return out
+
+    task = sol.task
+    (x0, h0), *rest = task.steps
+    task = replace(task, steps=((x0 - box_gap, h0), *rest), start_base_x=task.start_base_x - box_gap,
+                   target_x=tuple(x - box_gap for x in task.target_x))  # fmt: skip
+    return replace(sol, task=task, base=moved(sol.base), com=moved(sol.com), feet=moved(sol.feet), knees=moved(sol.knees))
 
 
 def terrain_height(x, task: JumpTask, xp=ca, width=0.008, lead=0.025):
@@ -286,16 +328,19 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
                                       F[2 * leg + 1, kf] / 2, L1, L2, ca, leg_tilt)  # fmt: skip
             else:
                 taus = (swing_inertia[2 * leg] * QDD[2 * leg, kf], swing_inertia[2 * leg + 1] * QDD[2 * leg + 1, kf])
+            margin = S.torque_margin if contact_surface(kf, leg) is not None else S.swing_torque_margin
             for j, tau in zip((2 * leg, 2 * leg + 1), taus):
                 # Isaac Lab DCMotor: tau in [S(-1 - w/w_max), S(1 - w/w_max)], and |tau| <= effort limit
-                opti.subject_to(tau <= tau_sat * (S.torque_margin - speed[j] / speed_max))
-                opti.subject_to(tau >= tau_sat * (-S.torque_margin - speed[j] / speed_max))
-                opti.subject_to(opti.bounded(-S.torque_margin * tau_sat, tau, S.torque_margin * tau_sat))
+                opti.subject_to(tau <= tau_sat * (margin - speed[j] / speed_max))
+                opti.subject_to(tau >= tau_sat * (-margin - speed[j] / speed_max))
+                opti.subject_to(opti.bounded(-margin * tau_sat, tau, margin * tau_sat))
 
         # --- joint limits, pitch limit ---
         for j in range(4):
             opti.subject_to(opti.bounded(lim[j][0] + S.joint_margin, Q[j, k], lim[j][1] - S.joint_margin))
         opti.subject_to(opti.bounded(-S.max_pitch, X[2, k], S.max_pitch))
+        if S.landing_max_pitch < S.max_pitch and k >= K - 1 - S.nodes[3] - S.nodes[2] // 4:
+            opti.subject_to(opti.bounded(-S.landing_max_pitch, X[2, k], S.landing_max_pitch))
 
         # --- feet: on the surface in contact, clear of the scene in the air ---
         for leg in (0, 1):
@@ -314,6 +359,8 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
 
         # --- the robot's body never touches the scene ---
         bx, bz = base(k)
+        if S.min_base_height > 0:
+            opti.subject_to(bz >= task.start_height + S.min_base_height)
         heads = {robot.head_upper, robot.head_lower}
         for cx, cz, rad in body_circles(robot):
             wx, wz = pm.point_world(bx, bz, X[2, k], cx, cz, ca)
@@ -326,6 +373,32 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
             above_scene(0.5 * (hx + kx), 0.5 * (hz + kz), robot.thigh_half_thickness)  # middle of the thigh
             above_scene(kx, kz, robot.thigh_half_thickness)  # knee
             above_scene(0.5 * (kx + fx_), 0.5 * (kz + fz_), robot.calf_radius)  # middle of the calf
+
+        # --- extra room at the box's near edge (rear calves) and at the platform face (head) ---
+        if S.rear_calf_edge_clearance > 0 and phase_of[k] >= 2:
+            edge_x, edge_z = task.target_x[0], task.target_height
+            (kx, kz), (px, pz) = knee(k, 1), foot(k, 1)
+            gap = robot.calf_radius + S.rear_calf_edge_clearance + (0.006 if phase_of[k] == 2 else 0.0)  # fast: + 6 mm
+            if phase_of[k] == 3:  # the calf lies across the edge: the edge stays this far below its line
+                below = (pz - kz) * (edge_x - kx) - (px - kx) * (edge_z - kz)
+                opti.subject_to(below >= gap * L2)
+            else:  # flying over the edge: no point of the calf comes nearer than this
+                for a in (0.0, 0.25, 0.5, 0.75, 1.0):
+                    opti.subject_to((kx + a * (px - kx) - edge_x) ** 2 + (kz + a * (pz - kz) - edge_z) ** 2 >= gap**2)
+        if S.front_leg_edge_clearance > 0 and contact_surface(k, 0) is None:
+            (kx, kz), (px, pz) = knee(k, 0), foot(k, 0)
+            for a, rad in ((0.0, robot.calf_radius), (0.25, robot.calf_radius), (0.5, robot.calf_radius),
+                           (0.75, robot.calf_radius), (1.0, r)):  # fmt: skip
+                dx, dz = kx + a * (px - kx) - task.target_x[0], kz + a * (pz - kz) - task.target_height
+                opti.subject_to(dx**2 + dz**2 >= (rad + S.front_leg_edge_clearance) ** 2)
+        if S.rear_foot_edge_clearance > 0 and contact_surface(k, 1) is None:
+            px, pz = foot(k, 1)
+            opti.subject_to((px - task.target_x[0]) ** 2 + (pz - task.target_height) ** 2
+                            >= (r + S.rear_foot_edge_clearance) ** 2)  # fmt: skip
+        if S.head_wall_clearance > 0 and len(task.steps) > 1:
+            for cx, cz, rad in heads:
+                wx, wz = pm.point_world(bx, bz, X[2, k], cx, cz, ca)
+                opti.subject_to(wx + rad + S.head_wall_clearance <= task.steps[1][0])
 
         if k == K - 1:
             continue
@@ -358,6 +431,8 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
     for leg in (0, 1):
         px, _ = foot(K - 1, leg)
         opti.subject_to(opti.bounded(task.target_x[0] + S.land_margin + r, px, task.target_x[1] - S.land_margin - r))
+    if S.rear_foot_inside > 0:
+        opti.subject_to(foot(K - 1, 1)[0] >= task.target_x[0] + S.rear_foot_inside)
     cost += S.w_end_pose * ca.sumsqr(Q[:, K - 1] - ca.DM(q_default))
     for p, (lo, hi) in enumerate(S.duration_bounds):
         opti.subject_to(opti.bounded(lo, T[p], hi))

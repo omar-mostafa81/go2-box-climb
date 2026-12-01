@@ -29,11 +29,11 @@ SIDE_LEG = (0, 0, 1, 1)  # side-view leg (0 front pair, 1 rear pair) of FL, FR, 
 TRAIL_RGBA = {0: (0.16, 0.47, 0.84, 1.0), 1: (0.92, 0.41, 0.20, 1.0)}  # front feet blue, rear feet orange
 
 
-def load_replay_scene():
-    """The jump-1 scene with the real Go2 meshes. Returns (mujoco.MjModel, mujoco.MjData)."""
+def load_replay_scene(box_gap: float = 0.0):
+    """The jump-1 scene with the real Go2 meshes (box ``box_gap`` [m] before the platform). Returns (mujoco.MjModel, mujoco.MjData)."""
     import mujoco
 
-    model = mujoco.MjModel.from_xml_string(go2_scene_xml(visual_meshes=export_visual_meshes()))
+    model = mujoco.MjModel.from_xml_string(go2_scene_xml(visual_meshes=export_visual_meshes(), box_gap=box_gap))
     return model, mujoco.MjData(model)
 
 
@@ -59,7 +59,7 @@ class _Pose:
         side = np.array([[np.interp(t, sol.t, sol.joints[:, j]) for j in range(4)]])
         data.qpos[self.root : self.root + 7] = [x, 0.0, z, np.cos(pitch / 2), 0.0, np.sin(pitch / 2), 0.0]  # (w, x, y, z)
         data.qpos[self.qadr] = joints_12(side)[0]
-        data.qpos[self.box : self.box + 7] = [*C.BOX_TARGET_POS, 1.0, 0.0, 0.0, 0.0]  # the box stays where it is
+        data.qpos[self.box : self.box + 7] = self.m.qpos0[self.box : self.box + 7]  # the box stays where it is
         mujoco.mj_kinematics(self.m, data)  # where every link is: forward kinematics only, no dynamics
         mujoco.mj_camlight(self.m, data)  # camera and light positions (for rendering)
 

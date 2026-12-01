@@ -11,8 +11,8 @@ compare like with like, nothing is typed in by hand (rule 13):
 Matching Isaac Lab's choices:
     * no collisions between the robot's own parts (Isaac's Go2 has self-collisions off),
     * friction: Isaac multiplies the two surfaces' values. MuJoCo normally takes the
-      larger one; giving the box a higher "priority" makes every box contact use the
-      box's 0.5, which is what multiplying gives with feet, ground and platform at 1.0,
+      larger one, so the products are written into the scene: robot-ground, robot-box and
+      (as explicit contact pairs) box-ground and box-platform,
     * contacts: an elliptic friction cone with impratio 100, so feet stick like in PhysX.
       With MuJoCo's defaults the feet slowly creep sideways; with these settings the
       robot holding its default pose settles at 0.279 m, as Isaac reports (~0.28 m),
@@ -31,6 +31,11 @@ from .robot_params import _geometry
 
 LINK_COLORS = {"F": "0.16 0.47 0.84 1", "R": "0.92 0.41 0.20 1"}  # front legs blue, rear legs orange
 TRUNK_COLOR = "0.80 0.80 0.78 1"
+
+
+#: Gap between the box and the platform in the demo scene: the middle of the range the jump
+#: policies train on (BOX_GAP_RANGE in common/constants.py, 0 to 0.15 m) [m].
+DEMO_BOX_GAP = sum(C.BOX_GAP_RANGE) / 2
 
 
 def _usd_robot():
@@ -165,8 +170,8 @@ def _fmt(values) -> str:
     return " ".join(f"{float(v):.6g}" for v in values)
 
 
-def go2_scene_xml(foot_friction: float = 1.0, visual_meshes: dict | None = None) -> str:
-    """MJCF text of the jump-1 scene: ground, Go2, the box flush against the platform.
+def go2_scene_xml(foot_friction: float = 1.0, visual_meshes: dict | None = None, box_gap: float = 0.0) -> str:
+    """MJCF text of the jump-1 scene: ground, Go2, the box ``box_gap`` [m] before the platform.
 
     Args:
         visual_meshes: ``export_visual_meshes()`` to draw the robot with its real Isaac Sim
@@ -205,6 +210,8 @@ def go2_scene_xml(foot_friction: float = 1.0, visual_meshes: dict | None = None)
 
     bx, by, bz = C.BOX_SIZE
     px, py, pz = C.PLATFORM_SIZE
+    box_mu = C.BOX_FRICTION * C.GROUND_FRICTION
+    box_pos = (C.BOX_TARGET_POS[0] - box_gap, *C.BOX_TARGET_POS[1:])
     actuators = "\n".join(f'    <motor name="{n}" joint="{n}" ctrlrange="{-C.EFFORT_LIMIT} {C.EFFORT_LIMIT}"/>'
                           for n in C.JOINT_NAMES)  # fmt: skip
     mesh_assets = "\n".join(f'    <mesh name="{link}_visual_{i}" file="{file}" inertia="shell"/>'
@@ -227,24 +234,28 @@ def go2_scene_xml(foot_friction: float = 1.0, visual_meshes: dict | None = None)
   </asset>
   <default>
     <default class="robot">
-      <geom contype="1" conaffinity="0" friction="{foot_friction} 0.005 0.0001"/>
+      <geom contype="1" conaffinity="0" friction="{foot_friction * C.GROUND_FRICTION} 0.005 0.0001"/>
     </default>
   </default>
   <worldbody>
     <light pos="1.2 -1.5 3" dir="-0.2 0.4 -1" diffuse="0.9 0.9 0.9" castshadow="true"/>
     <light pos="-1 1 2.5" dir="0.3 -0.3 -1" diffuse="0.4 0.4 0.4" castshadow="false"/>
     <camera name="side" pos="1.3 -1.75 0.62" xyaxes="1 0 0 0 0.3 1"/>
-    <geom name="ground" type="plane" size="6 6 0.1" material="grid" friction="{C.GROUND_FRICTION} 0.005 0.0001"/>
+    <geom name="ground" type="plane" size="6 6 0.1" material="grid" friction="{foot_friction * C.GROUND_FRICTION} 0.005 0.0001"/>
     <geom name="platform" type="box" size="{px / 2} {py / 2} {pz / 2}" pos="{_fmt(C.PLATFORM_POS)}"
-          rgba="0.72 0.72 0.70 1" friction="{C.GROUND_FRICTION} 0.005 0.0001"/>
+          rgba="0.72 0.72 0.70 1" friction="{foot_friction * C.GROUND_FRICTION} 0.005 0.0001"/>
     <camera name="three_quarter" pos="0.35 -1.45 0.95" mode="targetbody" target="box"/>
-    <body name="box" pos="{_fmt(C.BOX_TARGET_POS)}">
+    <body name="box" pos="{_fmt(box_pos)}">
       <freejoint name="box_root"/>
       <geom name="box" type="box" size="{bx / 2} {by / 2} {bz / 2}" mass="{C.BOX_MASS}" rgba="0.78 0.60 0.40 1"
-            friction="{C.BOX_FRICTION} 0.005 0.0001" priority="1"/>
+            friction="{foot_friction * C.BOX_FRICTION} 0.005 0.0001" priority="1"/>
     </body>
 {body_xml("base", 4)}
   </worldbody>
+  <contact>
+    <pair geom1="box" geom2="ground" condim="3" friction="{box_mu} {box_mu} 0.005 0.0001 0.0001"/>
+    <pair geom1="box" geom2="platform" condim="3" friction="{box_mu} {box_mu} 0.005 0.0001 0.0001"/>
+  </contact>
   <actuator>
 {actuators}
   </actuator>
@@ -252,15 +263,17 @@ def go2_scene_xml(foot_friction: float = 1.0, visual_meshes: dict | None = None)
 """
 
 
-def load_scene(foot_friction: float = 1.0, real_meshes: bool = False):
+def load_scene(foot_friction: float = 1.0, real_meshes: bool = False, box_gap: float = 0.0):
     """Compile the scene. Returns (mujoco.MjModel, mujoco.MjData).
 
     Args:
         real_meshes: also draw the robot with its real Isaac Sim meshes. They are visual
             only (no mass, no collisions), so the physics is exactly the same.
+        box_gap: distance between the box and the platform [m]. Move the plan along with
+            ``optimizer.place_on_box(sol, box_gap)``.
     """
     import mujoco
 
     meshes = export_visual_meshes() if real_meshes else None
-    model = mujoco.MjModel.from_xml_string(go2_scene_xml(foot_friction, visual_meshes=meshes))
+    model = mujoco.MjModel.from_xml_string(go2_scene_xml(foot_friction, visual_meshes=meshes, box_gap=box_gap))
     return model, mujoco.MjData(model)

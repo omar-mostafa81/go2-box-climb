@@ -101,6 +101,8 @@ def _draw_scene(ax, sol: JumpSolution, x_max: float):
     fills = (BOX_FILL, PLATFORM_FILL)
     for i, (x0, top) in enumerate(task.steps):
         x1 = task.steps[i + 1][0] if i + 1 < len(task.steps) else x_max
+        if names[i] == "box":
+            x1 = min(x1, x0 + C.BOX_SIZE[0])  # a gap to the platform stays visible
         ax.add_patch(Rectangle((x0, 0.0), x1 - x0, top, facecolor=fills[i % 2], edgecolor=MUTED, linewidth=1, zorder=1))
         ax.text(0.5 * (x0 + x1), 0.5 * top, names[i], ha="center", va="center", color=INK_2, fontsize=9, zorder=1)
 
