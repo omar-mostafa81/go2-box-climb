@@ -90,12 +90,15 @@ class JumpReferenceCommand(CommandTerm):
         # stress test: when this attempt's one push comes, and whether it came already
         self.push_time = torch.zeros(n, device=self.device)
         self.pushed = torch.ones(n, dtype=torch.bool, device=self.device)
-        # calm landing (landing.py): really flown (all four feet off) / a front foot down again, per env
-        # (False at every reset)
-        self.front_airborne = torch.zeros(n, dtype=torch.bool, device=self.device)
+        # calm landing (landing.py), per env (False at every reset): in a flight now / the flight ended and
+        # every foot touched the target top first / a front foot down on it after that / feet touched since
+        self.in_flight = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self.jumped = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.front_down = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self.touched = torch.zeros(n, 4, dtype=torch.bool, device=self.device)
         self.feet_sensor = SceneEntityCfg(cfg.contact_sensor_name, body_names=list(FEET), preserve_order=True)
         self.feet_sensor.resolve(env.scene)
+        self.feet_bodies = self.robot.find_bodies(list(FEET), preserve_order=True)[0]
         self.final_joint_pos = self.track.joint_pos[-1]  # (12,) the reference's final (standing) pose
         self.metrics["error_joint_pos"] = torch.zeros(n, device=self.device)
         self.metrics["error_base_pos"] = torch.zeros(n, device=self.device)
@@ -130,17 +133,22 @@ class JumpReferenceCommand(CommandTerm):
         return self.track.at_anchored(self.time() + lookahead, self.anchor)
 
     def front_landed(self) -> torch.Tensor:
-        """(N,) True once a front foot is down again after a real flight, all four feet in the air (landing.py).
+        """(N,) True once a front foot is down on the target top after a real jump onto it: a flight
+        (all four feet in the air) after which every foot first touched the target top (landing.py).
 
-        Updates the flags from the contact sensor; calling it again in the same step changes nothing.
+        Updates the flags from the contact sensor and the feet's positions; calling it again in the
+        same step changes nothing.
         """
         sensor = self._env.scene.sensors[self.feet_sensor.name]
         f = _t(sensor.data.net_forces_w)[:, self.feet_sensor.body_ids, :]
         contact = torch.linalg.norm(f, dim=-1) > self.cfg.foot_contact_force
+        origins = self._env.scene.env_origins
+        feet = _t(self.robot.data.body_pos_w)[:, self.feet_bodies, :] - origins.unsqueeze(1)
+        box_pos, box_quat = _t(self.box.data.root_pos_w) - origins, _t(self.box.data.root_quat_w)
+        on_top = feet_on_target(self.cfg.jump, feet, box_pos, box_quat, FOOT_RADIUS)
         fresh = self._env.episode_length_buf > 0  # right after a reset the sensor still shows the previous attempt
-        return update_front_landing(
-            self.front_airborne, self.front_down, self.time(), self.track.front_liftoff_time, contact, fresh
-        )
+        flags = (self.in_flight, self.jumped, self.front_down, self.touched)
+        return update_front_landing(*flags, self.time(), self.track.front_liftoff_time, contact, on_top, fresh)
 
     def joint_targets(self) -> torch.Tensor:
         """(N, 12) joint angles the policy is rewarded for: the reference's, except that with
@@ -208,8 +216,10 @@ class JumpReferenceCommand(CommandTerm):
         self.target_yaw[ids] = s.anchor.target_yaw
         self.box_gap[ids], self.box_offset_y[ids], self.box_yaw[ids] = s.box_gap, s.box_offset_y, s.box_yaw
         self.start_distance[ids] = s.start_distance
-        self.front_airborne[ids] = False
+        self.in_flight[ids] = False
+        self.jumped[ids] = False
         self.front_down[ids] = False
+        self.touched[ids] = False
         if self.cfg.push_speed > 0:  # stress test: one push at a random time before the planned landing
             self.push_time[ids] = t0 + torch.rand(n, device=self.device) * (self.track.landing_time - t0).clamp(min=0.0)
             self.pushed[ids] = False

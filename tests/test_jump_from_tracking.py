@@ -439,27 +439,35 @@ def test_front_liftoff_before_landing(jump):
     assert 0.0 < track.front_liftoff_time < track.landing_time
 
 
+def _landing(steps, liftoff=0.3):
+    """``landed`` after each step of one robot: steps of (time, feet down, feet on the target top[, fresh])."""
+    flags = [torch.zeros(1, dtype=torch.bool) for _ in range(3)] + [torch.zeros(1, 4, dtype=torch.bool)]
+    out = []
+    for time, down, top, *fresh in steps:
+        f = torch.tensor([fresh[0] if fresh else True])
+        r = update_front_landing(*flags, torch.tensor([time]), liftoff, torch.tensor([down]), torch.tensor([top]), f)
+        out.append(bool(r[0]))
+    return out
+
+
 def test_front_landing_flags():
-    airborne, landed = torch.zeros(1, dtype=torch.bool), torch.zeros(1, dtype=torch.bool)
-
-    def step(time, feet, fresh=True):  # one policy step of one robot (feet: FL FR RL RR down); lift-off at 0.3 s
-        out = update_front_landing(
-            airborne, landed, torch.tensor([time]), 0.3, torch.tensor([feet]), torch.tensor([fresh])
-        )
-        return bool(out[0])
-
-    up, down = [False] * 4, [True] * 4
-    assert not step(0.1, up)  # off the ground before the planned lift-off (e.g. a start placed high)
-    assert not step(0.2, down)  # ... so touching down then is no landing
-    assert not step(0.35, down)  # after the lift-off time, but the feet are still on the start surface
-    assert not step(0.38, [False, False, True, True])  # front feet up, rear feet still pushing: no flight yet
-    assert not step(0.4, [True, True, True, True])  # front feet on the box, rear on the ground: a step-up
-    assert not step(0.42, up, fresh=False)  # contact data from the previous attempt (reset step)
-    assert not airborne.item()
-    assert not step(0.45, up)  # all four feet in the air: a real flight
-    assert airborne.item()
-    assert step(0.6, [True, False, False, False])  # one front foot down again: landed
-    assert step(0.62, up)  # stays landed when the foot bounces
+    up = none = (False,) * 4
+    every = (True,) * 4
+    front, rear = (True, True, False, False), (False, False, True, True)
+    rl, fl_rl = (False, False, True, False), (True, False, True, False)
+    # a real jump: all four feet in the air, then every foot first on the top (RL first, then FL: landed);
+    # RR slipping off onto the ground later cancels nothing
+    jump = [(0.2, every, none), (0.35, rear, none), (0.5, up, none), (0.6, rl, rl), (0.62, fl_rl, fl_rl),
+            (0.64, every, every), (0.8, every, (True, True, True, False))]  # fmt: skip
+    assert _landing(jump) == [False, False, False, False, True, True, True]
+    # tricks that are no jump onto the box: never landed
+    assert not any(_landing([(0.1, up, none), (0.2, every, front)]))  # in the air before the planned lift-off
+    assert not any(_landing([(0.35, rear, none), (0.38, every, front)]))  # a step-up: no flight
+    assert not any(_landing([(0.4, up, none), (0.42, every, none), (0.44, every, front)]))  # ground hop, step-up
+    assert not any(_landing([(0.5, up, none), (0.6, rl, none), (0.62, fl_rl, (True, False, False, False))]))  # side
+    assert not any(_landing([(0.5, up, none, False), (0.6, front, front)]))  # contact data of the previous attempt
+    # a lunge: the front feet reach the top (landed), then the rear feet come down on the ground (cancelled)
+    assert _landing([(0.5, up, none), (0.6, front, front), (0.65, every, front)]) == [False, True, False]
 
 
 def test_landing_joint_targets():
