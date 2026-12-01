@@ -33,7 +33,6 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (
 )
 from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (
-    FRONT_FEET,
     front_leg_errors,
     landing_joint_targets,
     update_front_landing,
@@ -91,12 +90,12 @@ class JumpReferenceCommand(CommandTerm):
         # stress test: when this attempt's one push comes, and whether it came already
         self.push_time = torch.zeros(n, device=self.device)
         self.pushed = torch.ones(n, dtype=torch.bool, device=self.device)
-        # calm landing (landing.py): front feet really in the air / down again, per env (False at every reset)
+        # calm landing (landing.py): really flown (all four feet off) / a front foot down again, per env
+        # (False at every reset)
         self.front_airborne = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.front_down = torch.zeros(n, dtype=torch.bool, device=self.device)
-        front_feet = [FEET[i] for i in FRONT_FEET]
-        self.front_feet = SceneEntityCfg(cfg.contact_sensor_name, body_names=front_feet, preserve_order=True)
-        self.front_feet.resolve(env.scene)
+        self.feet_sensor = SceneEntityCfg(cfg.contact_sensor_name, body_names=list(FEET), preserve_order=True)
+        self.feet_sensor.resolve(env.scene)
         self.final_joint_pos = self.track.joint_pos[-1]  # (12,) the reference's final (standing) pose
         self.metrics["error_joint_pos"] = torch.zeros(n, device=self.device)
         self.metrics["error_base_pos"] = torch.zeros(n, device=self.device)
@@ -131,12 +130,12 @@ class JumpReferenceCommand(CommandTerm):
         return self.track.at_anchored(self.time() + lookahead, self.anchor)
 
     def front_landed(self) -> torch.Tensor:
-        """(N,) True once a front foot is down again after the front feet were really in the air (landing.py).
+        """(N,) True once a front foot is down again after a real flight, all four feet in the air (landing.py).
 
         Updates the flags from the contact sensor; calling it again in the same step changes nothing.
         """
-        sensor = self._env.scene.sensors[self.front_feet.name]
-        f = _t(sensor.data.net_forces_w)[:, self.front_feet.body_ids, :]
+        sensor = self._env.scene.sensors[self.feet_sensor.name]
+        f = _t(sensor.data.net_forces_w)[:, self.feet_sensor.body_ids, :]
         contact = torch.linalg.norm(f, dim=-1) > self.cfg.foot_contact_force
         fresh = self._env.episode_length_buf > 0  # right after a reset the sensor still shows the previous attempt
         return update_front_landing(

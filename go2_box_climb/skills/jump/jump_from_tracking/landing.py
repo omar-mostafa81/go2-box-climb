@@ -13,9 +13,12 @@ Fix (training rewards only; the reference and the observation do not change). On
 front foot touches a surface again after the front feet were really in the air, the
 front legs (FL, FR: hip, thigh, calf) are asked for the reference's FINAL pose (standing
 on the target) instead of the rest of its sweep. The rear legs keep following the
-reference. "Really in the air": both front feet off any surface after the reference's
-front lift-off time. Without this, a robot whose front feet are still on the start
-surface (just before take-off) would count as landed.
+reference. "Really in the air": a real flight, all four feet off every surface at the same
+time, after the reference's front lift-off time. Front feet alone are not enough: a robot
+that puts its front feet on the box while its rear feet are still on the ground (a step-up
+instead of a jump) would count as landed and collect the landing rewards before it ever
+jumped, which makes stepping up pay; and a robot whose front feet are still on the start
+surface (just before take-off) would count as landed too.
 
 Each front leg is also scored on its own after landing (``front_leg_errors``, reward
 front_legs_hold in envs/jump_from_tracking). The joint reward is one score over all 12
@@ -66,19 +69,21 @@ def update_front_landing(
     landed: torch.Tensor,
     time: torch.Tensor,
     liftoff_time: float,
-    front_contact: torch.Tensor,
+    feet_contact: torch.Tensor,
     fresh: torch.Tensor,
 ) -> torch.Tensor:
     """Update the per-robot landing flags IN PLACE and return ``landed`` (N,) bool.
 
-    airborne, landed: (N,) bool, kept from step to step (both False at a reset).
-    time: (N,) reference time [s]; front_contact: (N, 2) bool, FL and FR touching a surface.
+    airborne, landed: (N,) bool, kept from step to step (both False at a reset). airborne: the
+    robot has really flown, ALL FOUR feet off every surface after the reference's front lift-off;
+    landed: a front foot is down again after that.
+    time: (N,) reference time [s]; feet_contact: (N, 4) bool, the feet touching a surface, FEET order.
     fresh: (N,) bool, False where the contact data is not from this attempt yet (reset step).
     Both flags stay True until the next reset (a bouncing foot does not undo the landing).
     """
-    down = front_contact.any(dim=-1)
-    now_up = fresh & (time > liftoff_time) & ~down
-    landed.logical_or_(airborne & fresh & down)  # down again after being in the air (earlier steps)
+    front_down = feet_contact[:, list(FRONT_FEET)].any(dim=-1)
+    now_up = fresh & (time > liftoff_time) & ~feet_contact.any(dim=-1)
+    landed.logical_or_(airborne & fresh & front_down)  # down again after a flight (earlier steps)
     airborne.logical_or_(now_up)
     return landed
 

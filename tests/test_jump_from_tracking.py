@@ -442,21 +442,24 @@ def test_front_liftoff_before_landing(jump):
 def test_front_landing_flags():
     airborne, landed = torch.zeros(1, dtype=torch.bool), torch.zeros(1, dtype=torch.bool)
 
-    def step(time, fl, fr, fresh=True):  # one policy step of one robot; planned front lift-off at 0.3 s
+    def step(time, feet, fresh=True):  # one policy step of one robot (feet: FL FR RL RR down); lift-off at 0.3 s
         out = update_front_landing(
-            airborne, landed, torch.tensor([time]), 0.3, torch.tensor([[fl, fr]]), torch.tensor([fresh])
+            airborne, landed, torch.tensor([time]), 0.3, torch.tensor([feet]), torch.tensor([fresh])
         )
         return bool(out[0])
 
-    assert not step(0.1, False, False)  # off the ground before the planned lift-off (e.g. a start placed high)
-    assert not step(0.2, True, True)  # ... so touching down then is no landing
-    assert not step(0.35, True, True)  # after the lift-off time, but the feet are still on the start surface
-    assert not step(0.4, False, False, fresh=False)  # contact data from the previous attempt (reset step)
+    up, down = [False] * 4, [True] * 4
+    assert not step(0.1, up)  # off the ground before the planned lift-off (e.g. a start placed high)
+    assert not step(0.2, down)  # ... so touching down then is no landing
+    assert not step(0.35, down)  # after the lift-off time, but the feet are still on the start surface
+    assert not step(0.38, [False, False, True, True])  # front feet up, rear feet still pushing: no flight yet
+    assert not step(0.4, [True, True, True, True])  # front feet on the box, rear on the ground: a step-up
+    assert not step(0.42, up, fresh=False)  # contact data from the previous attempt (reset step)
     assert not airborne.item()
-    assert not step(0.45, False, False)  # really in the air now
+    assert not step(0.45, up)  # all four feet in the air: a real flight
     assert airborne.item()
-    assert step(0.6, True, False)  # one front foot down again: landed
-    assert step(0.62, False, False)  # stays landed when the foot bounces
+    assert step(0.6, [True, False, False, False])  # one front foot down again: landed
+    assert step(0.62, up)  # stays landed when the foot bounces
 
 
 def test_landing_joint_targets():
