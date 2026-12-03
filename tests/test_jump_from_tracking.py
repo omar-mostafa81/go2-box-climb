@@ -53,6 +53,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     LANDING_WINDOW_S,
     MIN_FLIGHT_STEPS,
     JumpState,
+    broke_feet_of,
     flight_start_time,
     front_leg_errors,
     front_liftoff_time,
@@ -473,6 +474,11 @@ TAKE_OFF = [(0.40, "gggg"), (0.48, "--gg"), (0.52, "----"), (0.54, "----"), (0.6
 
 def _jump(steps, t0=0.0):
     """(landed, real jump, reason) after each step."""
+    return _run(steps, t0)[1]
+
+
+def _run(steps, t0=0.0):
+    """The final JumpState, and (landed, real jump, reason) after each step."""
     s = JumpState(1)
     s.reset(torch.tensor([0]), torch.tensor([t0]), flight_start=0.5, landing_time=0.8)
     out = []
@@ -486,7 +492,7 @@ def _jump(steps, t0=0.0):
         contact, leg_touch = where("gts"), torch.tensor([leg])
         update_jump(s, torch.tensor([time]), contact, leg_touch, where("g"), where("t"), torch.tensor([fresh]))
         out.append((bool(s.landed[0]), bool(s.ok()[0]), int(s.reason[0])))
-    return out
+    return s, out
 
 
 def _final(steps, t0=0.0):
@@ -548,6 +554,37 @@ def test_jump_rule_edge_cases():
     assert _final([(0.62, "----"), (0.80, "tttt")], t0=0.6) == (True, True, 0)  # starts inside the flight
     assert _final([(0.92, "----"), (0.94, "tttt")], t0=0.9) == (True, True, 0)  # starts after the landing
     assert _final([(0.62, "----"), (0.80, "tt--"), (0.82, "ttgg")], t0=0.6) == (False, False, 3)
+
+
+def test_jump_rule_report():
+    def feet(s):
+        return broke_feet_of(s.bad_feet[0].tolist(), s.bad_on_start[0].tolist())
+
+    # a hop on the ground: in the air from 0.22 s, three feet back on the ground at 0.26 s
+    s, _ = _run([(0.20, "gggg"), (0.22, "----"), (0.24, "----"), (0.26, "g-gg")])
+    assert float(s.flight_t[0]) == pytest.approx(0.22) and float(s.first_touch_t[0]) == pytest.approx(0.26)
+    assert float(s.void_t[0]) == pytest.approx(0.26) and int(s.reason[0]) == 3
+    assert feet(s) == ("FL+RL+RR", "start surface")
+    s, _ = _run(TAKE_OFF + [(0.80, "-ts-")])  # FR on the top, RL first on the box side
+    assert feet(s) == ("RL", "elsewhere")
+    s, _ = _run([(0.40, "gggg"), (0.46, "tsgg")])  # before take-off: FL on the box top, FR on its side
+    assert feet(s) == ("FL+FR", "elsewhere") and int(s.reason[0]) == 1
+    assert broke_feet_of([True, False, True, False], [True, False, False, False]) == ("FL+RL", "both")
+    assert broke_feet_of([False] * 4, [False] * 4) == ("", "")
+    row = {"outcome": "success", "landing_spread_s": 0.0, "broke_feet": "RL+RR", "broke_where": "start surface"}
+    rows = [
+        {**row, "jump": "no_jump_3", "broke_at_s": 0.46, "flight_start_s": 0.40, "flight_end_s": 0.46},
+        {**row, "jump": "no_jump_3", "broke_at_s": 0.50, "flight_start_s": 0.44, "flight_end_s": 0.50},
+        {**row, "jump": "real_jump", "broke_at_s": -1.0, "flight_start_s": 0.54, "flight_end_s": 0.80,
+         "landing_spread_s": 0.04, "broke_feet": "", "broke_where": ""},
+    ]  # fmt: skip
+    lines = jump_summary(rows, (0.48, 0.54, 0.82))
+    assert lines[3] == "Reference: front feet up at 0.48 s, all four in the air 0.54-0.82 s (attempt times below are reference times too)"  # noqa: E501
+    assert lines[4] == (
+        "first touch after the flight off the target top (hop back, lunge, side) (2): broken at 0.48 s on average "
+        "(0.46-0.50); that flight started at 0.42 s and ended at 0.48 s on average (2 attempts); "
+        "feet RL+RR 2 (where: start surface 2)"
+    )
 
 
 def test_jump_category_and_summary():

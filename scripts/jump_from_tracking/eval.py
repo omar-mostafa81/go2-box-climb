@@ -19,9 +19,13 @@ so the box-placement study and the sequencer can read it.
     --train_box_friction              a check: keep the training's box friction randomization,
                                       print the friction each box really got (read back from
                                       PhysX) and the success per friction band
+    --stochastic                      a check: act like in training, the policy's action plus
+                                      random noise of its learned spread (the Gaussian PPO
+                                      samples from), instead of the noise-free action
 
 Every evaluation also reports, per attempt, whether the robot made one real jump or which
-jump rule it broke first (a step-up or crawl, a hop back, a leg touching, ...; landing.py).
+jump rule it broke first (a step-up or crawl, a hop back, a leg touching, ...; landing.py),
+when it broke it, when the one flight started and ended, and which feet touched where.
 "Success" stays the shared rule, so it compares with the from-scratch policy; "success after
 a real jump" is the share that also jumped.
 
@@ -30,7 +34,7 @@ Output (never overwritten, a new time stamp per run):
     open loop:   outputs/jump_from_tracking/eval/open_loop_<jump>_<date_time>_... (the same files)
     stress:      the same folder + stress/, the setting in the file name and in the summary
                  (scripts/jump_from_tracking/stress_report.py turns a sweep into a table and plot);
-                 --train_box_friction goes there too ("train_box_friction" in the file name)
+                 --train_box_friction and --stochastic go there too (named in the file name)
     --motion:    the same folder, <...>_motion.csv (one row per attempt, same trial_id) and a printed summary
 
 Examples (from the repository root):
@@ -67,12 +71,19 @@ parser.add_argument(
     action="store_true",
     help="Check: keep the training's box friction randomization and report the friction each box really got.",
 )
+parser.add_argument(
+    "--stochastic",
+    action="store_true",
+    help="Check: act with the training's exploration noise (action + Gaussian noise of the learned std).",
+)
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
 stress = parse_stress(args.stress)
 if args.train_box_friction and "box_friction" in stress:
     parser.error("--train_box_friction and --stress box_friction=... cannot be combined")
+if args.stochastic and not args.checkpoint:
+    parser.error("--stochastic needs --checkpoint (the open-loop replay has no policy noise)")
 
 simulation_app = launch(args)
 
@@ -101,6 +112,7 @@ from go2_box_climb.envs.jump_from_tracking.mdp import FEET, FOOT_RADIUS, _t, ope
 from go2_box_climb.skills.jump.jump_from_tracking.checks import feet_on_target  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.jump_policy import SKILL_NAMES  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (  # noqa: E402
+    broke_feet_of,
     front_leg_errors,
     jump_category,
     jump_summary,
@@ -134,6 +146,35 @@ def box_friction_per_env(box) -> torch.Tensor | None:
     except Exception as e:  # a check only: report it, the evaluation itself still runs
         print(f"[WARN] Could not read the box friction from PhysX: {e!r}")
         return None
+
+
+def jump_now(js) -> dict[str, torch.Tensor]:
+    """The values of the jump state (landing.JumpState) the report needs, per env, this step."""
+    none = torch.full_like(js.flight_t, -1.0)
+    return {
+        "ok": js.ok(),
+        "used": js.used.clone(),
+        "void": js.void.clone(),
+        "reason": js.reason.clone(),
+        "spread": js.landing_spread(),
+        "broke_at": js.void_t.clone(),
+        "flight_start": torch.where(js.used, js.flight_t, none),
+        "flight_end": torch.where(js.jumped, js.first_touch_t, none),
+        "bad_feet": js.bad_feet.clone(),
+        "bad_on_start": js.bad_on_start.clone(),
+    }
+
+
+def action_std(runner) -> torch.Tensor:
+    """(12,) the policy's learned exploration noise: the std of the Gaussian PPO samples actions from
+    (rsl_rl logs its mean as "Mean action std"). Found by name among the algorithm's networks."""
+    for module in vars(runner.alg).values():
+        if isinstance(module, torch.nn.Module):
+            for name, p in module.named_parameters():
+                last = name.split(".")[-1]
+                if "std" in last:
+                    return (p.detach().exp() if "log" in last else p.detach()).reshape(-1)
+    raise RuntimeError("No action std parameter found in the policy; --stochastic cannot be used.")
 
 
 def main():
@@ -194,6 +235,18 @@ def main():
         runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
         runner.load(args.checkpoint)
         policy = runner.get_inference_policy(device=u.device)
+        if args.stochastic:  # as in training: the noise-free action plus Gaussian noise of the learned std
+            std = action_std(runner).to(u.device)
+            print(
+                f"[INFO] Stochastic actions: learned std mean {std.mean():.3f} "
+                f"(min {std.min():.3f}, max {std.max():.3f})"
+            )
+            mean_action = policy
+
+            def policy(obs):
+                a = mean_action(obs)
+                return a + std * torch.randn_like(a)
+
         variant = "to_rl"
         out_dir = Path(args.checkpoint).parent / "eval"
         prefix = f"{Path(args.checkpoint).stem}_{args.jump}_{stamp}"
@@ -205,9 +258,10 @@ def main():
         variant = "reference_open_loop"
         out_dir = PLACEHOLDER_DIR / "eval"
         prefix = f"open_loop_{args.jump}_{stamp}"
-    if args.stress or args.train_box_friction:  # apart from the normal evaluations (the trial logs other parts read)
+    tags = [stress_tag(stress)] if args.stress else []
+    tags += [name for name in ("train_box_friction", "stochastic") if getattr(args, name)]
+    if tags:  # apart from the normal evaluations (the trial logs other parts read)
         out_dir = out_dir / "stress"
-        tags = ([stress_tag(stress)] if args.stress else []) + (["train_box_friction"] if args.train_box_friction else [])
         prefix = prefix.replace(f"_{stamp}", f"_{'_'.join(tags)}_{stamp}")
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / f"{prefix}_trials.csv"
@@ -242,9 +296,7 @@ def main():
         outcome = torch.full((n,), -1, dtype=torch.long, device=dev)
         duration = torch.zeros(n, device=dev)
         # each attempt's jump state (landing.py) as it was in its last step before it finished
-        jump = {key: torch.zeros(n, dtype=torch.bool, device=dev) for key in ("ok", "used", "void")}
-        jump["reason"] = torch.zeros(n, dtype=torch.long, device=dev)
-        jump["spread"] = torch.zeros(n, device=dev)
+        jump = {key: v.clone() for key, v in jump_now(cmd.jump).items()}
         for k in range(u.max_episode_length + 1):
             with torch.inference_mode():
                 obs, _, dones, _ = env.step(policy(obs))
@@ -258,10 +310,9 @@ def main():
                 duration[new] = (k + 1) * u.step_dt
                 finished |= new
             # robots that just finished are already reset: keep their values from the step before
-            js, live = cmd.jump, ~finished
-            for key, value in (("ok", js.ok()), ("used", js.used), ("void", js.void), ("reason", js.reason)):
+            live = ~finished
+            for key, value in jump_now(cmd.jump).items():
                 jump[key][live] = value[live]
-            jump["spread"][live] = js.landing_spread()[live]
             if args.motion:  # robots that just finished are already reset: only the others count
                 with torch.inference_mode():
                     m = motion_inputs()
@@ -296,9 +347,20 @@ def main():
             if args.motion:
                 row = {"trial_id": trial_id, **{key: round(float(v[e]), 4) for key, v in res.items()}}
                 motion_rows.append({**row, "outcome": name})
-            flags = (bool(jump["ok"][e]), bool(jump["used"][e]), bool(jump["void"][e]), int(jump["reason"][e]))
-            jump_row = {"trial_id": trial_id, "outcome": name, "jump": jump_category(*flags)}
-            jump_row["landing_spread_s"] = round(float(jump["spread"][e]), 3)
+            j = {key: v[e] for key, v in jump.items()}
+            flags = (bool(j["ok"]), bool(j["used"]), bool(j["void"]), int(j["reason"]))
+            broke_feet, broke_where = broke_feet_of(j["bad_feet"].tolist(), j["bad_on_start"].tolist())
+            jump_row = {
+                "trial_id": trial_id,
+                "outcome": name,
+                "jump": jump_category(*flags),
+                "landing_spread_s": round(float(j["spread"]), 3),
+                "broke_at_s": round(float(j["broke_at"]), 3) if flags[2] else -1.0,
+                "flight_start_s": round(float(j["flight_start"]), 3),
+                "flight_end_s": round(float(j["flight_end"]), 3),
+                "broke_feet": broke_feet,
+                "broke_where": broke_where,
+            }
             if box_mu is not None:
                 jump_row["box_friction"] = round(float(box_mu[e]), 4)
             jump_rows.append(jump_row)
@@ -317,6 +379,7 @@ def main():
         writer.writerows(jump_rows)
     real_success = sum(1 for row in jump_rows if row["outcome"] == "success" and row["jump"] == "real_jump")
     kinds = sorted({row["jump"] for row in jump_rows})
+    ref_times = (cmd.track.front_liftoff_time, cmd.track.flight_start_time, cmd.track.landing_time)
     summary = {
         "jump": args.jump,
         "variant": variant,
@@ -324,12 +387,13 @@ def main():
         "reference": str(reference),
         "stress": stress,  # {} = normal evaluation
         "train_box_friction": bool(args.train_box_friction),
+        "stochastic": bool(args.stochastic),
         "attempts": attempts,
         "success_rate": round(totals["success"] / attempts, 4),
         "success_after_real_jump_rate": round(real_success / attempts, 4),
         "outcomes": {k: round(v / attempts, 4) for k, v in totals.items()},
         "jumps": {kind: sum(1 for row in jump_rows if row["jump"] == kind) for kind in kinds},
-        "jump_lines": jump_summary(jump_rows),
+        "jump_lines": jump_summary(jump_rows, ref_times),
         "mean_success_duration_s": round(sum(success_durations) / len(success_durations), 3) if success_durations else None,
         "trials_csv": str(csv_path),
         "jumps_csv": str(jumps_path),

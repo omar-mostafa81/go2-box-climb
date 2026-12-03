@@ -46,6 +46,8 @@ landed teaches it not to land (with a front-leg speed penalty of that kind the p
 its front feet down and never jumped).
 """
 
+from collections import Counter
+
 import numpy as np
 import torch
 
@@ -114,19 +116,27 @@ class JumpState:
     void           a rule was broken: no real jump in this attempt
     reason         the first rule broken (NO_JUMP_REASONS), 0 = none
     landed         a real jump so far and a front foot down on the target top
+    For the evaluation's report (they change no reward):
+    air_t          reference time when the current spell with nothing touching began [s]
+    flight_t       reference time when the one flight began [s]
+    void_t         reference time when the first rule was broken [s]
+    bad_feet       (N, 4) the feet whose touch broke rule 1 or 3
+    bad_on_start   (N, 4) ... and that stood on the start surface when they did (e.g. back on the ground)
     """
 
     def __init__(self, n: int, device: str | torch.device = "cpu"):
-        def flag():
-            return torch.zeros(n, dtype=torch.bool, device=device)
+        def flag(*shape):
+            return torch.zeros(n, *shape, dtype=torch.bool, device=device)
+
+        def time():
+            return torch.zeros(n, device=device)
 
         self.grounded, self.used, self.in_flight, self.jumped = flag(), flag(), flag(), flag()
         self.all_down, self.void, self.landed = flag(), flag(), flag()
         self.air_steps = torch.zeros(n, dtype=torch.long, device=device)
         self.reason = torch.zeros(n, dtype=torch.long, device=device)
-        self.touched = torch.zeros(n, 4, dtype=torch.bool, device=device)
-        self.first_touch_t = torch.zeros(n, device=device)
-        self.all_down_t = torch.zeros(n, device=device)
+        self.touched, self.bad_feet, self.bad_on_start = flag(4), flag(4), flag(4)
+        self.first_touch_t, self.all_down_t, self.air_t, self.flight_t, self.void_t = (time() for _ in range(5))
 
     def reset(self, ids: torch.Tensor, t0: torch.Tensor, flight_start: float, landing_time: float) -> None:
         """New attempts in envs ``ids`` that start at reference time ``t0`` (N_ids,): everything back to
@@ -134,14 +144,17 @@ class JumpState:
         flight) or after its landing (they count as having jumped)."""
         for x in (self.grounded, self.used, self.in_flight, self.jumped, self.all_down, self.void, self.landed):
             x[ids] = False
-        for x in (self.air_steps, self.reason, self.touched, self.first_touch_t, self.all_down_t):
+        for x in (self.air_steps, self.reason, self.touched, self.bad_feet, self.bad_on_start):
             x[ids] = 0
+        for x in (self.first_touch_t, self.all_down_t, self.air_t, self.flight_t, self.void_t):
+            x[ids] = 0.0
         in_air = (t0 >= flight_start) & (t0 < landing_time)
         after = t0 >= landing_time
         self.used[ids] = in_air | after
         self.in_flight[ids] = in_air
         self.jumped[ids] = after
         self.all_down[ids] = after
+        self.flight_t[ids] = torch.where(in_air, t0, torch.zeros_like(t0))
 
     def ok(self) -> torch.Tensor:
         """(N,) bool: a real jump, finished (all four feet came down on the target top)."""
@@ -170,21 +183,30 @@ def update_jump(
     (N,) False where the contact data is not from this attempt yet (the step of a reset).
     """
 
-    def void(mask: torch.Tensor, code: int) -> None:
-        s.reason.copy_(torch.where(mask & ~s.void, torch.full_like(s.reason, code), s.reason))
+    def void(mask: torch.Tensor, code: int, feet: torch.Tensor | None = None) -> None:
+        new = mask & ~s.void
+        s.reason.copy_(torch.where(new, torch.full_like(s.reason, code), s.reason))
+        s.void_t.copy_(torch.where(new, time, s.void_t))
+        if feet is not None:  # which feet broke the rule, and whether they stood on the start surface
+            s.bad_feet.copy_(torch.where(new.unsqueeze(-1), feet, s.bad_feet))
+            s.bad_on_start.copy_(torch.where(new.unsqueeze(-1), feet & on_start, s.bad_on_start))
         s.void.logical_or_(mask)
 
     touching = foot_contact.any(dim=-1) | other_contact
     # before the flight: only feet on the start surface may touch anything
     before = fresh & ~s.used
-    void(before & (foot_contact & ~on_start).any(dim=-1), 1)
+    off_start = foot_contact & ~on_start
+    void(before & off_start.any(dim=-1), 1, off_start)
     void(before & other_contact, 2)
     s.grounded.logical_or_(fresh & touching)
     # the flight: nothing touches for MIN_FLIGHT_STEPS steps in a row; only the first one counts
-    s.air_steps.copy_(torch.where(fresh & ~touching, s.air_steps + 1, torch.zeros_like(s.air_steps)))
+    up = fresh & ~touching
+    s.air_t.copy_(torch.where(up & (s.air_steps == 0), time, s.air_t))
+    s.air_steps.copy_(torch.where(up, s.air_steps + 1, torch.zeros_like(s.air_steps)))
     start = s.grounded & ~s.used & (s.air_steps >= MIN_FLIGHT_STEPS)
     s.used.logical_or_(start)
     s.in_flight.logical_or_(start)
+    s.flight_t.copy_(torch.where(start, s.air_t, s.flight_t))
     # it ends at the first touch of anything
     end = s.in_flight & fresh & touching
     s.in_flight.logical_and_(~end)
@@ -193,7 +215,8 @@ def update_jump(
     # from then until all four feet are down: each foot first on the target top, nothing else touching, in time
     landing = s.jumped & fresh & ~s.all_down
     first = landing.unsqueeze(-1) & foot_contact & ~s.touched
-    void(landing & (first & ~on_top).any(dim=-1), 3)
+    off_top = first & ~on_top
+    void(landing & off_top.any(dim=-1), 3, off_top)
     void(landing & other_contact, 4)
     void(landing & (time - s.first_touch_t > window), 5)
     s.touched.logical_or_(first)
@@ -228,15 +251,36 @@ def jump_category(ok: bool, used: bool, void: bool, reason: int) -> str:
     return "unfinished" if used else "no_flight"
 
 
-def jump_summary(rows: list[dict]) -> list[str]:
-    """Printable lines over the attempts of an evaluation. Each row: "jump" (jump_category), "outcome"
-    ("success", ...), "landing_spread_s", and optionally "box_friction" (success per friction band)."""
+def broke_feet_of(bad_feet, bad_on_start) -> tuple[str, str]:
+    """One attempt's ("RL+RR", "start surface" / "elsewhere" / "both" / ""): the feet that broke the
+    jump rule (JumpState.bad_feet, 4 bools in FEET order) and where they touched (bad_on_start)."""
+    feet = [name for name, bad in zip(FEET, bad_feet) if bad]
+    on = [bool(o) for o, bad in zip(bad_on_start, bad_feet) if bad]
+    if not feet:
+        return "", ""
+    where = "start surface" if all(on) else ("elsewhere" if not any(on) else "both")
+    return "+".join(feet), where
+
+
+def jump_summary(rows: list[dict], reference: tuple[float, float, float] | None = None) -> list[str]:
+    """Printable lines over the attempts of an evaluation.
+
+    Each row: "jump" (jump_category), "outcome" ("success", ...), "landing_spread_s"; optionally
+    "broke_at_s", "flight_start_s", "flight_end_s" (< 0: none), "broke_feet" (e.g. "RL+RR"),
+    "broke_where" (where those feet touched: "start surface", "elsewhere", "both" or ""): when
+    and how the rule was broken (broke_feet_of);
+    and "box_friction" (success per friction band). ``reference``: (front lift-off, flight start,
+    landing) times of the reference [s], printed next to those details.
+    """
     n = len(rows)
     if n == 0:
         return []
 
     def count(rs, key, value):
         return sum(1 for r in rs if r[key] == value)
+
+    def mean(xs):
+        return sum(xs) / len(xs)
 
     real = [r for r in rows if r["jump"] == "real_jump"]
     ok_success = sum(1 for r in real if r["outcome"] == "success")
@@ -255,7 +299,32 @@ def jump_summary(rows: list[dict]) -> list[str]:
             f"Real jumps, first touch to all four feet down: mean {1000 * sum(spread) / len(spread):.0f} ms, "
             f"95% within {1000 * spread[int(0.95 * (len(spread) - 1))]:.0f} ms, max {1000 * spread[-1]:.0f} ms"
         )
-    if rows and "box_friction" in rows[0]:
+    if "broke_at_s" in rows[0]:  # when and how each broken rule was broken
+        if reference is not None:
+            lines.append(
+                f"Reference: front feet up at {reference[0]:.2f} s, all four in the air {reference[1]:.2f}-"
+                f"{reference[2]:.2f} s (attempt times below are reference times too)"
+            )
+        for key in JUMP_LABELS:
+            broken = [r for r in rows if r["jump"] == key and key.startswith("no_jump")]
+            if not broken:
+                continue
+            at = [r["broke_at_s"] for r in broken]
+            text = f"{JUMP_LABELS[key]} ({len(broken)}): broken at {mean(at):.2f} s on average"
+            text += f" ({min(at):.2f}-{max(at):.2f})"
+            flown = [r for r in broken if 0 <= r["flight_start_s"] <= r["broke_at_s"]]
+            if flown:
+                ended = [r["flight_end_s"] for r in flown if r["flight_end_s"] >= 0]
+                text += f"; that flight started at {mean([r['flight_start_s'] for r in flown]):.2f} s"
+                text += f" and ended at {mean(ended):.2f} s" if ended else ""
+                text += f" on average ({len(flown)} attempts)"
+            feet = Counter(r["broke_feet"] for r in broken if r["broke_feet"])
+            if feet:
+                text += "; feet " + ", ".join(f"{f} {c}" for f, c in feet.most_common(4))
+                where = Counter(r["broke_where"] for r in broken if r["broke_where"])
+                text += " (where: " + ", ".join(f"{w} {c}" for w, c in where.most_common()) + ")"
+            lines.append(text)
+    if "box_friction" in rows[0]:
         edges = (0.0, 0.75, 1.0, 1.5, float("inf"))
         for lo, hi in zip(edges[:-1], edges[1:]):
             band = [r for r in rows if lo <= r["box_friction"] < hi]
