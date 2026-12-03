@@ -3,9 +3,10 @@
     JumpReferenceCommand   holds the reference, places robot and box at every reset
                            (random start conditions from common/constants.py), and
                            remembers each robot's start pose (the reference's anchor)
-                           and whether its front feet have landed (calm landing, landing.py)
+                           and the state of its one jump (real jump, landing; landing.py)
     jump_obs               the policy observation (built by the Isaac-free observation.py)
     track_* rewards        closeness to the reference at the current time
+    success_after_jump     the success bonus, paid only after a real jump (landing.py)
     JumpSuccess            success termination (conditions held for JUMP_SUCCESS_SETTLE_S)
     open_loop_actions      actions that just replay the reference's joint angles (checks)
 
@@ -27,15 +28,17 @@ from go2_box_climb.common import constants as C
 from go2_box_climb.common.robot_geometry import go2_geometry
 from go2_box_climb.skills.jump.jump_from_tracking.checks import (
     FEET_ON_TARGET_DEFAULT,
+    feet_on_start,
     feet_on_target,
     settle_steps,
     success_now,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (
+    JumpState,
     front_leg_errors,
     landing_joint_targets,
-    update_front_landing,
+    update_jump,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import Anchor, ReferenceSample, load_reference
@@ -90,14 +93,14 @@ class JumpReferenceCommand(CommandTerm):
         # stress test: when this attempt's one push comes, and whether it came already
         self.push_time = torch.zeros(n, device=self.device)
         self.pushed = torch.ones(n, dtype=torch.bool, device=self.device)
-        # calm landing (landing.py), per env (False at every reset): in a flight now / the flight ended and
-        # every foot touched the target top first / a front foot down on it after that / feet touched since
-        self.in_flight = torch.zeros(n, dtype=torch.bool, device=self.device)
-        self.jumped = torch.zeros(n, dtype=torch.bool, device=self.device)
-        self.front_down = torch.zeros(n, dtype=torch.bool, device=self.device)
-        self.touched = torch.zeros(n, 4, dtype=torch.bool, device=self.device)
+        # the attempt's one jump (landing.py), per env; updated once per policy step (_update_jump)
+        self.jump = JumpState(n, self.device)
+        self._jump_step = -1  # common_step_counter of the last update
         self.feet_sensor = SceneEntityCfg(cfg.contact_sensor_name, body_names=list(FEET), preserve_order=True)
         self.feet_sensor.resolve(env.scene)
+        sensor = env.scene.sensors[cfg.contact_sensor_name]
+        every_body = sensor.find_bodies(".*", preserve_order=True)[0]  # the sensor covers every robot part
+        self.other_sensor_ids = [i for i in every_body if i not in set(self.feet_sensor.body_ids)]
         self.feet_bodies = self.robot.find_bodies(list(FEET), preserve_order=True)[0]
         self.final_joint_pos = self.track.joint_pos[-1]  # (12,) the reference's final (standing) pose
         self.metrics["error_joint_pos"] = torch.zeros(n, device=self.device)
@@ -132,23 +135,34 @@ class JumpReferenceCommand(CommandTerm):
         """Anchored reference values at time() + lookahead (env frame)."""
         return self.track.at_anchored(self.time() + lookahead, self.anchor)
 
-    def front_landed(self) -> torch.Tensor:
-        """(N,) True once a front foot is down on the target top after a real jump onto it: a flight
-        (all four feet in the air) after which every foot first touched the target top (landing.py).
-
-        Updates the flags from the contact sensor and the feet's positions; calling it again in the
-        same step changes nothing.
-        """
+    def _update_jump(self) -> None:
+        """Advance the jump state (landing.py) by this policy step, once per step whoever asks first
+        (a reward, or _update_command at the end of the step)."""
+        step = self._env.common_step_counter
+        if step == self._jump_step:
+            return
+        self._jump_step = step
         sensor = self._env.scene.sensors[self.feet_sensor.name]
-        f = _t(sensor.data.net_forces_w)[:, self.feet_sensor.body_ids, :]
-        contact = torch.linalg.norm(f, dim=-1) > self.cfg.foot_contact_force
+        touching = torch.linalg.norm(_t(sensor.data.net_forces_w), dim=-1) > self.cfg.foot_contact_force
+        foot_contact = touching[:, self.feet_sensor.body_ids]
+        other_contact = touching[:, self.other_sensor_ids].any(dim=-1)
         origins = self._env.scene.env_origins
         feet = _t(self.robot.data.body_pos_w)[:, self.feet_bodies, :] - origins.unsqueeze(1)
         box_pos, box_quat = _t(self.box.data.root_pos_w) - origins, _t(self.box.data.root_quat_w)
+        on_start = feet_on_start(self.cfg.jump, feet, box_pos, box_quat, FOOT_RADIUS)
         on_top = feet_on_target(self.cfg.jump, feet, box_pos, box_quat, FOOT_RADIUS)
         fresh = self._env.episode_length_buf > 0  # right after a reset the sensor still shows the previous attempt
-        flags = (self.in_flight, self.jumped, self.front_down, self.touched)
-        return update_front_landing(*flags, self.time(), self.track.front_liftoff_time, contact, on_top, fresh)
+        update_jump(self.jump, self.time(), foot_contact, other_contact, on_start, on_top, fresh)
+
+    def front_landed(self) -> torch.Tensor:
+        """(N,) True once a front foot is down on the target top after a real jump (landing.py)."""
+        self._update_jump()
+        return self.jump.landed
+
+    def jump_ok(self) -> torch.Tensor:
+        """(N,) True once the attempt has made a real jump: all four feet came down on the target top (landing.py)."""
+        self._update_jump()
+        return self.jump.ok()
 
     def joint_targets(self) -> torch.Tensor:
         """(N, 12) joint angles the policy is rewarded for: the reference's, except that with
@@ -216,16 +230,15 @@ class JumpReferenceCommand(CommandTerm):
         self.target_yaw[ids] = s.anchor.target_yaw
         self.box_gap[ids], self.box_offset_y[ids], self.box_yaw[ids] = s.box_gap, s.box_offset_y, s.box_yaw
         self.start_distance[ids] = s.start_distance
-        self.in_flight[ids] = False
-        self.jumped[ids] = False
-        self.front_down[ids] = False
-        self.touched[ids] = False
+        self.jump.reset(ids, t0, self.track.flight_start_time, self.track.landing_time)
         if self.cfg.push_speed > 0:  # stress test: one push at a random time before the planned landing
             self.push_time[ids] = t0 + torch.rand(n, device=self.device) * (self.track.landing_time - t0).clamp(min=0.0)
             self.pushed[ids] = False
 
     def _update_command(self):
-        """Stress test only: give each attempt its one push (a sudden horizontal velocity change) when it is due."""
+        """Every step: keep the jump state current even if no reward asked for it. Stress test only: give
+        each attempt its one push (a sudden horizontal velocity change) when it is due."""
+        self._update_jump()
         if self.cfg.push_speed <= 0:
             return
         # not in the step of a reset itself: the robot's velocity data is only fresh after one physics step
@@ -392,6 +405,13 @@ def feet_planted(
     n = contact.float().sum(dim=-1)
     mean = torch.where(contact, score, torch.zeros_like(score)).sum(dim=-1) / n.clamp(min=1.0)
     return torch.where(n > 0, mean, torch.ones_like(mean))
+
+
+def success_after_jump(env: ManagerBasedRLEnv, command_name: str, term_key: str = "success") -> torch.Tensor:
+    """(N,) 1 when the attempt succeeds (the shared success rule, termination ``term_key``) after a real
+    jump (landing.py), else 0. Ending up on the target any other way (a step-up, a crawl) earns nothing."""
+    done = env.termination_manager.get_term(term_key)
+    return (done & reference_term(env, command_name).jump_ok()).float()
 
 
 def feet_on_target_after_landing(env: ManagerBasedRLEnv, command_name: str, asset_cfg: SceneEntityCfg) -> torch.Tensor:

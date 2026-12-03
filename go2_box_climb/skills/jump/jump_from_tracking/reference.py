@@ -46,7 +46,7 @@ from go2_box_climb.common.formats import REFERENCE_FILES, JumpReference
 from go2_box_climb.utils.runs import REPO_ROOT
 
 from .jump_math import quat_from_yaw, quat_mul, yaw_of
-from .landing import front_liftoff_time
+from .landing import flight_start_time, front_liftoff_time
 
 #: The two jumps, named like the keys of REFERENCE_FILES.
 JUMPS = tuple(REFERENCE_FILES)  # ("ground_to_box", "box_to_platform")
@@ -172,6 +172,7 @@ class ReferenceTrack:
         self.start_yaw = yaw_of(self.base_quat[0])  # scalar tensor
         self.landing_time = landing_time(t, ref.foot_contact)
         self.front_liftoff_time = front_liftoff_time(t, ref.foot_contact)  # landing.py
+        self.flight_start_time = flight_start_time(t, ref.foot_contact)  # landing.py
         self.target_xy_nominal = torch.tensor(nominal_target(jump) if jump else (0.0, 0.0), device=device)
 
     def at(self, time: torch.Tensor) -> ReferenceSample:

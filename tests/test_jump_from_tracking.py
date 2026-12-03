@@ -32,7 +32,13 @@ from go2_box_climb.envs.jump_from_tracking.stress import (
 from go2_box_climb.envs.locomotion.standing_pose import standing_joint_pos
 from go2_box_climb.skills.jump.jump_from_tracking import JumpTrackingSkill
 from go2_box_climb.skills.jump.jump_from_tracking import jump_math as M
-from go2_box_climb.skills.jump.jump_from_tracking.checks import feet_on_target, settle_steps, success_now, tilted_over
+from go2_box_climb.skills.jump.jump_from_tracking.checks import (
+    feet_on_start,
+    feet_on_target,
+    settle_steps,
+    success_now,
+    tilted_over,
+)
 from go2_box_climb.skills.jump.jump_from_tracking.kinematics import (
     foot_positions,
     foot_positions_base,
@@ -44,10 +50,16 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     FRONT_LEFT_JOINTS,
     FRONT_LEG_JOINTS,
     FRONT_RIGHT_JOINTS,
+    LANDING_WINDOW_S,
+    MIN_FLIGHT_STEPS,
+    JumpState,
+    flight_start_time,
     front_leg_errors,
     front_liftoff_time,
+    jump_category,
+    jump_summary,
     landing_joint_targets,
-    update_front_landing,
+    update_jump,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.mirror import (
     augment_with_mirror,
@@ -306,6 +318,10 @@ def test_success_checks():
     assert not feet_on_target("ground_to_box", high, box_pos, IDENTITY, r).any()
     plat = torch.tensor([[[2.3, 0.0, 0.5 + r], [2.3, 0.2, 0.5 + r], [2.6, 0.0, 0.5 + r], [1.9, 0.0, 0.5 + r]]])
     assert feet_on_target("box_to_platform", plat, box_pos, IDENTITY, r).tolist() == [[True, True, True, False]]
+    # start surfaces: the ground for jump 1 (a foot on the box top is not on it), the box top for jump 2
+    ground = torch.tensor([[[0.5, 0.1, r], [0.5, -0.1, r + 0.02], [0.2, 0.1, r + 0.05], [1.6, 0.0, top + r]]])
+    assert feet_on_start("ground_to_box", ground, box_pos, IDENTITY, r).tolist() == [[True, True, False, False]]
+    assert feet_on_start("box_to_platform", feet, box_pos, IDENTITY, r).tolist() == [[True, True, True, False]]
 
     all_on, three_on = torch.ones(1, 4, dtype=torch.bool), torch.tensor([[True, True, True, False]])
     still, moving = torch.zeros(1, 3), torch.tensor([[0.5, 0.0, 0.0]])
@@ -436,38 +452,121 @@ def test_front_liftoff_time():
 @pytest.mark.parametrize("jump", JUMPS)
 def test_front_liftoff_before_landing(jump):
     track = ReferenceTrack(placeholder_reference(jump))
-    assert 0.0 < track.front_liftoff_time < track.landing_time
+    assert 0.0 < track.front_liftoff_time <= track.flight_start_time < track.landing_time
 
 
-def _landing(steps, liftoff=0.3):
-    """``landed`` after each step of one robot: steps of (time, feet down, feet on the target top[, fresh])."""
-    flags = [torch.zeros(1, dtype=torch.bool) for _ in range(3)] + [torch.zeros(1, 4, dtype=torch.bool)]
+def test_flight_start_time():
+    t = np.arange(6) * 0.1
+    contact = np.ones((6, 4), dtype=bool)
+    assert flight_start_time(t, contact) == pytest.approx(0.5)  # never all off: the end time
+    contact[2:4, :2] = False  # front feet up from 0.2 s
+    contact[3:5, 2:] = False  # rear feet up from 0.3 s: all four off at 0.3 s
+    assert flight_start_time(t, contact) == pytest.approx(0.3)
+
+
+# Jump-rule scenarios (one robot, policy steps of 0.02 s; flight 0.5-0.8 s in the reference).
+# A step: (time, feet[, leg touching[, fresh]]); feet: one letter per foot (FL FR RL RR):
+# g on the start surface (ground), t on the target top, s touching something else (box side,
+# edge, platform), - in the air.
+TAKE_OFF = [(0.40, "gggg"), (0.48, "--gg"), (0.52, "----"), (0.54, "----"), (0.60, "----")]
+
+
+def _jump(steps, t0=0.0):
+    """(landed, real jump, reason) after each step."""
+    s = JumpState(1)
+    s.reset(torch.tensor([0]), torch.tensor([t0]), flight_start=0.5, landing_time=0.8)
     out = []
-    for time, down, top, *fresh in steps:
-        f = torch.tensor([fresh[0] if fresh else True])
-        r = update_front_landing(*flags, torch.tensor([time]), liftoff, torch.tensor([down]), torch.tensor([top]), f)
-        out.append(bool(r[0]))
+    for time, feet, *rest in steps:
+        leg = rest[0] if rest else False
+        fresh = rest[1] if len(rest) > 1 else True
+
+        def where(letters):
+            return torch.tensor([[c in letters for c in feet]])
+
+        contact, leg_touch = where("gts"), torch.tensor([leg])
+        update_jump(s, torch.tensor([time]), contact, leg_touch, where("g"), where("t"), torch.tensor([fresh]))
+        out.append((bool(s.landed[0]), bool(s.ok()[0]), int(s.reason[0])))
     return out
 
 
-def test_front_landing_flags():
-    up = none = (False,) * 4
-    every = (True,) * 4
-    front, rear = (True, True, False, False), (False, False, True, True)
-    rl, fl_rl = (False, False, True, False), (True, False, True, False)
-    # a real jump: all four feet in the air, then every foot first on the top (RL first, then FL: landed);
-    # RR slipping off onto the ground later cancels nothing
-    jump = [(0.2, every, none), (0.35, rear, none), (0.5, up, none), (0.6, rl, rl), (0.62, fl_rl, fl_rl),
-            (0.64, every, every), (0.8, every, (True, True, True, False))]  # fmt: skip
-    assert _landing(jump) == [False, False, False, False, True, True, True]
-    # tricks that are no jump onto the box: never landed
-    assert not any(_landing([(0.1, up, none), (0.2, every, front)]))  # in the air before the planned lift-off
-    assert not any(_landing([(0.35, rear, none), (0.38, every, front)]))  # a step-up: no flight
-    assert not any(_landing([(0.4, up, none), (0.42, every, none), (0.44, every, front)]))  # ground hop, step-up
-    assert not any(_landing([(0.5, up, none), (0.6, rl, none), (0.62, fl_rl, (True, False, False, False))]))  # side
-    assert not any(_landing([(0.5, up, none, False), (0.6, front, front)]))  # contact data of the previous attempt
-    # a lunge: the front feet reach the top (landed), then the rear feet come down on the ground (cancelled)
-    assert _landing([(0.5, up, none), (0.6, front, front), (0.65, every, front)]) == [False, True, False]
+def _final(steps, t0=0.0):
+    return _jump(steps, t0)[-1]
+
+
+def test_real_jump():
+    # front feet first (landed), all four down 0.06 s later (a real jump); RR slipping off later cancels nothing
+    out = _jump(TAKE_OFF + [(0.80, "tt--"), (0.84, "tttt"), (1.00, "tttg")])
+    assert [o[:2] for o in out[-3:]] == [(True, False), (True, True), (True, True)]
+    assert all(o[2] == 0 for o in out)
+    s = JumpState(1)  # the spread from the first touch to all four feet down
+    s.reset(torch.tensor([0]), torch.tensor([0.0]), 0.5, 0.8)
+    s.jumped[:], s.all_down[:], s.first_touch_t[:], s.all_down_t[:] = True, True, 0.80, 0.84
+    assert float(s.landing_spread()[0]) == pytest.approx(0.04, abs=1e-6)
+    # a one-step contact flicker on the ground is no flight: the real jump later still counts
+    assert _final([(0.20, "gggg"), (0.22, "----"), (0.24, "gggg")] + TAKE_OFF + [(0.80, "tttt")]) == (True, True, 0)
+    assert MIN_FLIGHT_STEPS == 2
+
+
+@pytest.mark.parametrize(
+    "steps, reason",
+    [
+        ([(0.40, "gggg"), (0.50, "ttgg"), (0.70, "tttg"), (0.80, "tttt")], 1),  # step-up: front feet on the box first
+        # crawl: front feet on the box top, a front-foot hop off it during the rear push, then all down on the top
+        ([(0.40, "gggg"), (0.50, "ttgg"), (0.54, "--gg"), (0.56, "----"), (0.58, "----"), (0.70, "tttt")], 1),
+        ([(0.40, "gggg"), (0.46, "ssgg")] + TAKE_OFF[2:] + [(0.80, "tttt")], 1),  # front feet pushing on the box side
+        ([(0.40, "gggg", True)] + TAKE_OFF[1:] + [(0.80, "tttt")], 2),  # kneeling / a leg on the box before take-off
+        ([(0.40, "gggg"), (0.52, "----", True), (0.54, "----", True), (0.80, "tttt")], 2),  # "flight" on a knee
+        # a hop on the ground first: it used up the one jump
+        ([(0.20, "gggg"), (0.22, "----"), (0.24, "----"), (0.26, "gggg")] + TAKE_OFF + [(0.80, "tttt")], 3),
+        (TAKE_OFF + [(0.80, "tt--"), (0.84, "ttgg")], 3),  # lunge: rear feet back on the ground
+        (TAKE_OFF + [(0.80, "--s-"), (0.84, "tttt")], 3),  # a rear foot first on the box side
+        (TAKE_OFF + [(0.70, "----", True), (0.80, "tttt")], 4),  # a calf on the edge during the flight
+        (TAKE_OFF + [(0.80, "tt--", True), (0.84, "tttt")], 4),  # a rear calf on the edge at the landing
+        (TAKE_OFF + [(0.80, "tt--"), (1.00, "tt--"), (1.20, "tttt")], 5),  # rear legs swung up much later
+    ],
+)
+def test_no_real_jump(steps, reason):
+    landed, ok, r = _final(steps)
+    assert (landed, ok, r) == (False, False, reason)
+
+
+def test_jump_rule_edge_cases():
+    # the lunge counted as landed until the rear feet came down on the ground
+    assert [o[0] for o in _jump(TAKE_OFF + [(0.80, "tt--"), (0.84, "ttgg")])[-2:]] == [True, False]
+    # rear feet down just inside the window: still a real jump
+    assert _final(TAKE_OFF + [(0.80, "tt--"), (0.80 + LANDING_WINDOW_S - 0.02, "tttt")]) == (True, True, 0)
+    # contact data of the previous attempt (the step of a reset) is ignored
+    assert _final([(0.0, "tttt", True, False)] + TAKE_OFF + [(0.80, "tttt")]) == (True, True, 0)
+    # no flight at all (stands still): no rule broken, but no jump either
+    assert _final([(0.40, "gggg"), (1.00, "gggg")]) == (False, False, 0)
+    # starts part-way (training): the 2 cm drop at the start is no flight
+    assert _final([(0.32, "----"), (0.34, "----"), (0.36, "gggg")] + TAKE_OFF + [(0.80, "tttt")], t0=0.3) == (
+        True,
+        True,
+        0,
+    )
+    assert _final([(0.62, "----"), (0.80, "tttt")], t0=0.6) == (True, True, 0)  # starts inside the flight
+    assert _final([(0.92, "----"), (0.94, "tttt")], t0=0.9) == (True, True, 0)  # starts after the landing
+    assert _final([(0.62, "----"), (0.80, "tt--"), (0.82, "ttgg")], t0=0.6) == (False, False, 3)
+
+
+def test_jump_category_and_summary():
+    assert jump_category(True, True, False, 0) == "real_jump"
+    assert jump_category(False, True, True, 3) == "no_jump_3"
+    assert jump_category(False, False, False, 0) == "no_flight"
+    assert jump_category(False, True, False, 0) == "unfinished"
+    rows = [
+        {"outcome": "success", "jump": "real_jump", "landing_spread_s": 0.04, "box_friction": 0.5},
+        {"outcome": "success", "jump": "no_jump_1", "landing_spread_s": 0.0, "box_friction": 1.2},
+        {"outcome": "fall_tilt", "jump": "real_jump", "landing_spread_s": 0.08, "box_friction": 1.7},
+    ]
+    lines = jump_summary(rows)
+    assert "2/3" in lines[0] and "success after a real jump 1/3" in lines[0] and "success without one 1/3" in lines[0]
+    assert lines[1] == "No real jump: foot off the start surface before take-off (step-up, crawl) 1"
+    assert "mean 60 ms" in lines[2]
+    assert len(lines) == 6 and lines[3].startswith("Box friction 0.00-0.75 (1 attempts): success 100.0%")
+    assert lines[5].startswith("Box friction 1.50 and above (1 attempts): success 0.0%") and "falls 100.0%" in lines[5]
+    assert jump_summary([]) == []
 
 
 def test_landing_joint_targets():

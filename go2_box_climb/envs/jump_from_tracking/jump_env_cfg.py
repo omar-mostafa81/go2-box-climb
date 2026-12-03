@@ -11,10 +11,12 @@ conditions (see mdp.JumpReferenceCommand).
     rewards       follow the reference (base height / position / orientation, joints, foot
                   contacts) + feet on the target after the planned landing + success bonus
                   - fall penalty - effort and smoothness penalties; calm landing: once the
-                  front feet are down again, the front legs are asked for the final pose,
-                  in the joint reward and in a per-leg reward (front_legs_hold;
-                  skills/jump/jump_from_tracking/landing.py); feet that touch something
-                  do not slide (feet_planted)
+                  front feet are down after a real jump, the front legs are asked for the
+                  final pose, in the joint reward and in a per-leg reward (front_legs_hold);
+                  the success bonus and the landing rewards need ONE real jump: a flight from
+                  the start surface, every foot first down on the target top
+                  (skills/jump/jump_from_tracking/landing.py); feet that touch something do
+                  not slide (feet_planted)
     training      PPO with left-right mirrored copies of every sample (agents.py,
                   skills/jump/jump_from_tracking/mirror.py)
     episode end   success (held JUMP_SUCCESS_SETTLE_S), fall (trunk/head contact or tilt
@@ -223,7 +225,7 @@ class RewardsCfg:
         weight=WEIGHTS["feet_on_target"],
         params={"command_name": COMMAND, "asset_cfg": FEET_BODIES},
     )
-    success = RewTerm(func=base_mdp.is_terminated_term, weight=WEIGHTS["success"], params={"term_keys": "success"})
+    success = RewTerm(func=mdp.success_after_jump, weight=WEIGHTS["success"], params={"command_name": COMMAND})
     fall = RewTerm(
         func=base_mdp.is_terminated_term, weight=WEIGHTS["fall"], params={"term_keys": ["fall_contact", "fall_tilt"]}
     )

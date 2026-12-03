@@ -16,12 +16,21 @@ so the box-placement study and the sequencer can read it.
                                       where the rear feet land, how close the rear calves
                                       come to the box edge, and how far the feet slide after
                                       landing (motion_check.py)
+    --train_box_friction              a check: keep the training's box friction randomization,
+                                      print the friction each box really got (read back from
+                                      PhysX) and the success per friction band
+
+Every evaluation also reports, per attempt, whether the robot made one real jump or which
+jump rule it broke first (a step-up or crawl, a hop back, a leg touching, ...; landing.py).
+"Success" stays the shared rule, so it compares with the from-scratch policy; "success after
+a real jump" is the share that also jumped.
 
 Output (never overwritten, a new time stamp per run):
-    checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv and _summary.json
-    open loop:   outputs/jump_from_tracking/eval/open_loop_<jump>_<date_time>_trials.csv and _summary.json
+    checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv, _jumps.csv and _summary.json
+    open loop:   outputs/jump_from_tracking/eval/open_loop_<jump>_<date_time>_... (the same files)
     stress:      the same folder + stress/, the setting in the file name and in the summary
-                 (scripts/jump_from_tracking/stress_report.py turns a sweep into a table and plot)
+                 (scripts/jump_from_tracking/stress_report.py turns a sweep into a table and plot);
+                 --train_box_friction goes there too ("train_box_friction" in the file name)
     --motion:    the same folder, <...>_motion.csv (one row per attempt, same trial_id) and a printed summary
 
 Examples (from the repository root):
@@ -53,10 +62,17 @@ parser.add_argument(
 parser.add_argument(
     "--motion", action="store_true", help="Also log per-attempt motion measures (motion_check.py)."
 )
+parser.add_argument(
+    "--train_box_friction",
+    action="store_true",
+    help="Check: keep the training's box friction randomization and report the friction each box really got.",
+)
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
 stress = parse_stress(args.stress)
+if args.train_box_friction and "box_friction" in stress:
+    parser.error("--train_box_friction and --stress box_friction=... cannot be combined")
 
 simulation_app = launch(args)
 
@@ -75,11 +91,20 @@ from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
 from go2_box_climb.common.formats import append_trial_log  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.agents import JumpTrackPPORunnerCfg  # noqa: E402
-from go2_box_climb.envs.jump_from_tracking.jump_env_cfg import COMMAND, JumpTrackEnvCfg  # noqa: E402
+from go2_box_climb.envs.jump_from_tracking.jump_env_cfg import (  # noqa: E402
+    BOX_FRICTION_RANGE,
+    COMMAND,
+    EventsCfg,
+    JumpTrackEnvCfg,
+)
 from go2_box_climb.envs.jump_from_tracking.mdp import FEET, FOOT_RADIUS, _t, open_loop_actions  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.checks import feet_on_target  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.jump_policy import SKILL_NAMES  # noqa: E402
-from go2_box_climb.skills.jump.jump_from_tracking.landing import front_leg_errors  # noqa: E402
+from go2_box_climb.skills.jump.jump_from_tracking.landing import (  # noqa: E402
+    front_leg_errors,
+    jump_category,
+    jump_summary,
+)
 from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (  # noqa: E402
     LEG_BODIES,
     REAR_FEET,
@@ -93,11 +118,31 @@ from go2_box_climb.skills.jump.jump_from_tracking.reference import PLACEHOLDER_D
 OUTCOMES = ("success", "fall_contact", "fall_tilt", "time_out")  # priority if several happen at once
 
 
+def box_friction_per_env(box) -> torch.Tensor | None:
+    """(N,) static friction of each env's box as PhysX holds it now, or None if it cannot be read."""
+    try:
+        view = getattr(box, "root_physx_view", None) or getattr(box, "root_view")
+        m = view.get_material_properties()  # (N, shapes, 3): static friction, dynamic friction, restitution
+        if not isinstance(m, torch.Tensor):
+            if hasattr(m, "torch"):
+                m = m.torch
+            else:
+                import warp as wp
+
+                m = wp.to_torch(m)
+        return m.reshape(m.shape[0], -1, 3)[:, 0, 0].float().cpu()
+    except Exception as e:  # a check only: report it, the evaluation itself still runs
+        print(f"[WARN] Could not read the box friction from PhysX: {e!r}")
+        return None
+
+
 def main():
     # shared jump rules only: no training aids (early stop, part-way starts), full start/box ranges
     env_cfg = JumpTrackEnvCfg().configure(args.jump, str(reference)).eval_mode()
     if args.stress:
         env_cfg.stress_mode(stress)
+    if args.train_box_friction:  # the check: box friction randomized as in training (eval_mode removes it)
+        env_cfg.events.box_material = EventsCfg().box_material
     env_cfg = resolve_presets(env_cfg)
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.sim.device = args.device
@@ -105,6 +150,13 @@ def main():
     u = env.unwrapped
     cmd = u.command_manager.get_term(COMMAND)
     tm = u.termination_manager
+    box_mu = box_friction_per_env(u.scene["box"]) if args.train_box_friction else None
+    if box_mu is not None:
+        print(
+            f"[INFO] Box friction as PhysX holds it (static, one value per box): min {box_mu.min():.3f}, "
+            f"mean {box_mu.mean():.3f}, max {box_mu.max():.3f}, {len(torch.unique(box_mu))} different values "
+            f"(training range {BOX_FRICTION_RANGE[0]}-{BOX_FRICTION_RANGE[1]})"
+        )
     if args.motion:  # feet and legs among the robot's bodies and in the contact sensor (motion_check.py)
         robot = u.scene["robot"]
         sensor = u.scene.sensors[cmd.cfg.contact_sensor_name]
@@ -153,9 +205,10 @@ def main():
         variant = "reference_open_loop"
         out_dir = PLACEHOLDER_DIR / "eval"
         prefix = f"open_loop_{args.jump}_{stamp}"
-    if args.stress:  # kept apart from the normal evaluations (the trial logs other parts read)
+    if args.stress or args.train_box_friction:  # apart from the normal evaluations (the trial logs other parts read)
         out_dir = out_dir / "stress"
-        prefix = prefix.replace(f"_{stamp}", f"_{stress_tag(stress)}_{stamp}")
+        tags = ([stress_tag(stress)] if args.stress else []) + (["train_box_friction"] if args.train_box_friction else [])
+        prefix = prefix.replace(f"_{stamp}", f"_{'_'.join(tags)}_{stamp}")
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / f"{prefix}_trials.csv"
 
@@ -164,6 +217,7 @@ def main():
     totals = dict.fromkeys(OUTCOMES, 0)
     success_durations = []
     motion_rows = []
+    jump_rows = []
     for r in range(args.rounds):
         u.reset()
         obs = env.get_observations()
@@ -187,6 +241,10 @@ def main():
         finished = torch.zeros(n, dtype=torch.bool, device=dev)
         outcome = torch.full((n,), -1, dtype=torch.long, device=dev)
         duration = torch.zeros(n, device=dev)
+        # each attempt's jump state (landing.py) as it was in its last step before it finished
+        jump = {key: torch.zeros(n, dtype=torch.bool, device=dev) for key in ("ok", "used", "void")}
+        jump["reason"] = torch.zeros(n, dtype=torch.long, device=dev)
+        jump["spread"] = torch.zeros(n, device=dev)
         for k in range(u.max_episode_length + 1):
             with torch.inference_mode():
                 obs, _, dones, _ = env.step(policy(obs))
@@ -199,6 +257,11 @@ def main():
                     undecided &= ~hit
                 duration[new] = (k + 1) * u.step_dt
                 finished |= new
+            # robots that just finished are already reset: keep their values from the step before
+            js, live = cmd.jump, ~finished
+            for key, value in (("ok", js.ok()), ("used", js.used), ("void", js.void), ("reason", js.reason)):
+                jump[key][live] = value[live]
+            jump["spread"][live] = js.landing_spread()[live]
             if args.motion:  # robots that just finished are already reset: only the others count
                 with torch.inference_mode():
                     m = motion_inputs()
@@ -233,22 +296,46 @@ def main():
             if args.motion:
                 row = {"trial_id": trial_id, **{key: round(float(v[e]), 4) for key, v in res.items()}}
                 motion_rows.append({**row, "outcome": name})
+            flags = (bool(jump["ok"][e]), bool(jump["used"][e]), bool(jump["void"][e]), int(jump["reason"][e]))
+            jump_row = {"trial_id": trial_id, "outcome": name, "jump": jump_category(*flags)}
+            jump_row["landing_spread_s"] = round(float(jump["spread"][e]), 3)
+            if box_mu is not None:
+                jump_row["box_friction"] = round(float(box_mu[e]), 4)
+            jump_rows.append(jump_row)
             trial_id += 1
-        print(f"[INFO] Round {r + 1}/{args.rounds}: success {(outcome == 0).float().mean().item():.1%}")
+        real = jump["ok"] & (outcome == 0)
+        print(
+            f"[INFO] Round {r + 1}/{args.rounds}: success {(outcome == 0).float().mean().item():.1%}, "
+            f"after a real jump {real.float().mean().item():.1%}"
+        )
 
     attempts = trial_id
+    jumps_path = out_dir / f"{prefix}_jumps.csv"
+    with open(jumps_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(jump_rows[0]))
+        writer.writeheader()
+        writer.writerows(jump_rows)
+    real_success = sum(1 for row in jump_rows if row["outcome"] == "success" and row["jump"] == "real_jump")
+    kinds = sorted({row["jump"] for row in jump_rows})
     summary = {
         "jump": args.jump,
         "variant": variant,
         "checkpoint": args.checkpoint,
         "reference": str(reference),
         "stress": stress,  # {} = normal evaluation
+        "train_box_friction": bool(args.train_box_friction),
         "attempts": attempts,
         "success_rate": round(totals["success"] / attempts, 4),
+        "success_after_real_jump_rate": round(real_success / attempts, 4),
         "outcomes": {k: round(v / attempts, 4) for k, v in totals.items()},
+        "jumps": {kind: sum(1 for row in jump_rows if row["jump"] == kind) for kind in kinds},
+        "jump_lines": jump_summary(jump_rows),
         "mean_success_duration_s": round(sum(success_durations) / len(success_durations), 3) if success_durations else None,
         "trials_csv": str(csv_path),
+        "jumps_csv": str(jumps_path),
     }
+    if box_mu is not None:
+        summary["box_friction"] = {"min": float(box_mu.min()), "mean": float(box_mu.mean()), "max": float(box_mu.max())}
     if args.motion:
         motion_path = out_dir / f"{prefix}_motion.csv"
         with open(motion_path, "w", newline="") as f:
@@ -260,9 +347,9 @@ def main():
     with open(out_dir / f"{prefix}_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     print(f"\n[INFO] {attempts} attempts: " + ", ".join(f"{k} {v:.1%}" for k, v in summary["outcomes"].items()))
-    for line in summary.get("motion", []):
+    for line in summary["jump_lines"] + summary.get("motion", []):
         print(f"[INFO] {line}")
-    print(f"[INFO] Saved: {csv_path}\n[INFO] Saved: {out_dir / f'{prefix}_summary.json'}")
+    print(f"[INFO] Saved: {csv_path}\n[INFO] Saved: {jumps_path}\n[INFO] Saved: {out_dir / f'{prefix}_summary.json'}")
     if args.motion:
         print(f"[INFO] Saved: {motion_path}")
     env.close()

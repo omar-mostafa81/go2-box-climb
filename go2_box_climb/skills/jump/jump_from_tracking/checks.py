@@ -57,6 +57,20 @@ def feet_on_target(
     return inside & ((bottom - surface).abs() <= C.JUMP_FOOT_ON_SURFACE_TOL)
 
 
+def feet_on_start(
+    jump: str, feet_pos: torch.Tensor, box_pos: torch.Tensor, box_quat: torch.Tensor, foot_radius: float
+) -> torch.Tensor:
+    """Which feet stand on the jump's START surface: the ground (jump 1) or the box top (jump 2).
+
+    Same tolerance as feet_on_target; the ground is the plane z = 0. Arguments as feet_on_target.
+    Returns (N, 4) bool.
+    """
+    check_jump(jump)
+    if jump == "ground_to_box":
+        return (feet_pos[..., 2] - foot_radius).abs() <= C.JUMP_FOOT_ON_SURFACE_TOL
+    return feet_on_target("ground_to_box", feet_pos, box_pos, box_quat, foot_radius)  # the box top
+
+
 def success_now(
     base_quat: torch.Tensor, base_lin_vel: torch.Tensor, on_target: torch.Tensor, min_feet: int = FEET_ON_TARGET_DEFAULT
 ) -> torch.Tensor:
