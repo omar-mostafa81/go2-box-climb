@@ -8,6 +8,10 @@ Each replan:
     4. New plan = weighted average of the samples with weights exp(-(S_k - min S) / lambda):
        cheap rollouts count much more than expensive ones.
     5. Send the plan's first command; shift the plan one step left for next time.
+Before step 2, each replan builds the walking-distance field (distance_field.py) for the
+current push point; the approach cost reads it. With a path tracker (path_mode="dubins",
+experimental, see path_planner.py), each replan also sets the cost's target pose to the
+tracker's carrot; without one the cost aims at the goal directly.
 """
 
 from dataclasses import dataclass, field, replace
@@ -16,8 +20,8 @@ import numpy as np
 
 from go2_box_climb.skills.locomotion import COMMAND_LIMITS
 
-from .cost import CostWeights, running_cost, terminal_cost
-from .model import DEFAULT_GOAL, PlanarParams, rollout
+from .cost import CostWeights, push_point, running_cost, terminal_cost
+from .model import DEFAULT_GOAL, PlanarParams, head_point, rollout
 
 
 def _limits(lo_hi: tuple[float, float], key: str) -> tuple[float, float]:
@@ -45,16 +49,23 @@ class MPPIConfig:
         return np.array([lo for lo, _ in lims]), np.array([hi for _, hi in lims])
 
 
+def with_field(p: PlanarParams, x0: np.ndarray, w: CostWeights, field_builder) -> PlanarParams:
+    """p with the walking-distance field for state x0 (6,): to the push point of x0, around its box."""
+    X0 = x0[None]
+    pp, d = push_point(X0, p, w)
+    F = field_builder(x0[3:6], pp[0], d[0], head_point(X0, p.head_x)[0], p.platform, p.wall_x, p.wall_half_y)
+    return replace(p, field=F)
+
+
 def evaluate(x0, U, u_prev, p: PlanarParams, w: CostWeights) -> tuple[np.ndarray, dict, np.ndarray]:
     """Total cost (K,), per-term sums over the horizon {name: (K,)}, and the states (K, T+1, 6)."""
-    X, info = rollout(x0, U, p)
+    X, _ = rollout(x0, U, p)
     K, T, _ = U.shape
     total = np.zeros(K)
     term_sums: dict[str, np.ndarray] = {}
     for t in range(T):
         prev = np.broadcast_to(u_prev, (K, 3)) if t == 0 else U[:, t - 1]
-        step_info = {k: v[:, t] for k, v in info.items()}
-        c, terms = running_cost(X[:, t + 1], X[:, t], U[:, t], prev, step_info, p, w)
+        c, terms = running_cost(X[:, t + 1], X[:, t], U[:, t], prev, p, w)
         total += c
         for k, v in terms.items():
             term_sums[k] = term_sums.get(k, 0.0) + v
@@ -64,13 +75,21 @@ def evaluate(x0, U, u_prev, p: PlanarParams, w: CostWeights) -> tuple[np.ndarray
 
 
 class MPPIPlanner:
-    def __init__(self, head_x: float, config: MPPIConfig | None = None, goal=DEFAULT_GOAL, platform: bool = True,
-                 body: tuple[float, float, float] = (0.0, 0.0, 0.0)):  # fmt: skip
-        """goal: goal box pose (x, y, yaw) [m, m, rad]; platform: model the platform wall;
+    def __init__(self, head_x: float, field_builder, config: MPPIConfig | None = None, goal=DEFAULT_GOAL,
+                 platform: bool = True, body: tuple[float, float, float] = (0.0, 0.0, 0.0), tracker=None,
+                 wall_half_y: float = float("inf")):  # fmt: skip
+        """field_builder: distance_field.FieldBuilder for the approach cost (push_skill.make_field_builder);
+        goal: goal box pose (x, y, yaw) [m, m, rad]; platform: model the platform wall;
         body: (half-length, half-width, center offset ahead of the base) of the robot body rectangle [m]
-        (0 = no body cost), see push_skill.body_box."""
+        (0 = no body cost), see push_skill.body_box; tracker: optional path_planner.PathTracker
+        (path_mode="dubins"; None = aim at the goal directly)."""
         self.cfg = config or MPPIConfig()
+        self.tracker = tracker
+        self.field_builder = field_builder
+        if tracker is not None:
+            tracker.set_goal(goal)
         self.params = PlanarParams(dt=self.cfg.dt, head_x=head_x, platform=platform, goal=tuple(map(float, goal)),
+                                   wall_half_y=float(wall_half_y),
                                    body_half_len=float(body[0]), body_half_wid=float(body[1]),
                                    body_offset_x=float(body[2]))  # fmt: skip
         self.lo, self.hi = self.cfg.bounds()
@@ -79,6 +98,8 @@ class MPPIPlanner:
     def set_goal(self, goal) -> None:
         """New goal box pose (x, y, yaw); the plan starts over."""
         self.params = replace(self.params, goal=tuple(map(float, goal)))
+        if self.tracker is not None:
+            self.tracker.set_goal(self.params.goal)
         self.reset()
 
     def reset(self) -> None:
@@ -87,10 +108,18 @@ class MPPIPlanner:
         self.u_prev = np.zeros(3)  # last command sent
         self.last_terms: dict[str, float] = {}  # cost breakdown of the chosen plan (for logging)
         self.last_states: np.ndarray | None = None  # predicted states of the chosen plan (T+1, 6)
+        if self.tracker is not None:
+            self.tracker.reset()  # the box path is planned again at the next plan()
+            self.params = replace(self.params, target=None)
+        self.field_builder.reset()
+        self.params = replace(self.params, field=None)
 
     def plan(self, x0: np.ndarray) -> np.ndarray:
         """One MPPI update from state x0 (6,); returns the command (vx, vy, wz) to send now."""
         cfg = self.cfg
+        if self.tracker is not None:
+            self.params = replace(self.params, target=self.tracker.target(x0))
+        self.params = with_field(self.params, x0, cfg.weights, self.field_builder)  # walking distance to the push point
         noise = self.rng.normal(size=(cfg.num_samples, cfg.horizon, 3)) * np.array(cfg.noise_std)
         noise[0] = 0.0  # keep the current plan as one of the samples
         samples = np.clip(self.U + noise, self.lo, self.hi)

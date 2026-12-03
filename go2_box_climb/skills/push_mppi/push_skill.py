@@ -25,10 +25,10 @@ again (fresh plan).
     no_contact  the head never touched the box within contact_timeout
     timeout     none of the above within timeout
 Robot orientation does not matter for success. The rules live in ``PushMonitor`` (plain
-numbers), so the planar test script applies exactly the same ones.
+numbers), so they are easy to unit-test.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -40,6 +40,8 @@ from go2_box_climb.skills.locomotion import PUSH_BODY_HEIGHT, WalkSkill, has_fal
 
 from .model import DEFAULT_GOAL, SIDE_NAMES, face_gap, nearest_side, side_direction, wrap_angle, wrap_yaw90
 from .mppi import MPPIConfig, MPPIPlanner
+from .distance_field import FieldBuilder
+from .path_planner import PathTracker
 
 
 @dataclass
@@ -47,6 +49,9 @@ class PushConfig:
     mppi: MPPIConfig = field(default_factory=MPPIConfig)
     goal: tuple[float, float, float] = DEFAULT_GOAL  # goal box pose (x [m], y [m], yaw [rad]), env frame
     platform: bool = True  # planner models the platform wall (False on open floor)
+    # Half-width of the modeled wall along y: inf = endless wall (default); 1.5 = the real platform
+    # (C.PLATFORM_SIZE[1] / 2), so a box beside the platform is not treated as stopped by it [m].
+    wall_half_y: float = float("inf")
     # Head contact point = head_lower frame x (from the Go2 USD) + this margin. The USD gives
     # the frame, not the head's collision size, so the margin is tuned in simulation
     # (0.05 m: the real head touches the box ~5 cm before the frame; 0 m left the box 4-6 cm off center).
@@ -72,7 +77,29 @@ class PushConfig:
     contact_gap: float = 0.01  # head within this of the nearest box side counts as contact [m]
     contact_timeout: float = 40.0  # no contact by then -> no_contact [s]
     timeout: float = 40.0  # [s]
-    timeout_open: float = 45.0  # timeout used by the scripts on open floor (long pushes) [s]
+    # Box path. "direct" (default): MPPI aims at the goal. "dubins" (EXPERIMENTAL, path_planner.py):
+    # a Dubins path for the box is planned and MPPI aims at a carrot on it; settings below.
+    path_mode: str = "direct"
+    rho: float = 0.59  # box turning radius = 1.2 x 0.49 m (tightest turn measured on the planar model) [m]
+    lookahead: float = 0.4  # carrot this far along the path ahead of the box's closest point [m]
+    waypoint_spacing: float = 0.2  # [m]
+    replan_dist: float = 0.10  # replan when the box is farther than this from the path [m]
+    beta: float = 1.0  # candidate score = path length + beta * head distance to the first push point [-]
+    hysteresis: float = 0.2  # switch candidate only if its score is >= 20 % lower [-]
+    final_zone: float = 0.5  # box within this of the goal: aim at the goal, no replanning [m]
+    # Heading term (cost.py). "always" (default): the robot must face the push direction everywhere;
+    # "near" (for experiments): only near the push point, weight exp(-walk / heading_length).
+    heading_mode: str = "always"
+    heading_length: float = 0.5  # L_h [m]
+    # Approach cost: walking distance around the box (and the platform) on a grid (distance_field.py)
+    field_size: float = 6.0  # square grid side, centered between the head and the box [m]
+    field_cell: float = 0.05  # [m]
+    # Obstacles grown by the body half-width + this [m]. Negative: grown by less than the body
+    # half-width (0.19 m -> 0.12 m), so the walking route stays close to the box.
+    field_margin: float = -0.07
+    field_standoff: float = 0.15  # s: the field's target p_pre = push point - s d [m]
+    field_lane_half: float = 0.10  # half-width of the free push lane from p_pre to the push point [m]
+    field_switch: float = 0.20  # head within this of the push point -> straight distance (pushing) [m]
 
     @property
     def replan_every(self) -> int:
@@ -117,6 +144,23 @@ def robot_vs_box(x: np.ndarray, p) -> tuple[str, float, float]:
     return SIDE_NAMES[side], float(ns["lateral"][0]), float(wrap_angle(x[2] - side_direction(x[5], side)))
 
 
+def make_tracker(cfg: PushConfig, head_x: float):
+    """PathTracker for path_mode="dubins" (experimental), None for "direct"."""
+    if cfg.path_mode == "direct":
+        return None
+    if cfg.path_mode != "dubins":
+        raise ValueError(f"unknown path_mode {cfg.path_mode!r} (direct | dubins)")
+    return PathTracker(cfg.rho, cfg.lookahead, cfg.waypoint_spacing, cfg.replan_dist, cfg.beta, cfg.hysteresis,
+                       head_x, C.BOX_SIZE[0] / 2, cfg.goal, final_zone=cfg.final_zone)  # fmt: skip
+
+
+def make_field_builder(cfg: PushConfig) -> FieldBuilder:
+    """FieldBuilder for the approach cost, from the PushConfig field settings and the body width."""
+    return FieldBuilder(half_len=C.BOX_SIZE[0] / 2, half_wid=C.BOX_SIZE[1] / 2, inflate=body_box(cfg)[1] + cfg.field_margin,
+                        standoff=cfg.field_standoff, lane_half=cfg.field_lane_half, size=cfg.field_size,
+                        cell=cfg.field_cell, switch=cfg.field_switch)  # fmt: skip
+
+
 def body_box(cfg: PushConfig) -> tuple[float, float, float]:
     """(half-length, half-width, center offset ahead of the base) of the robot body rectangle [m],
     from the Go2 USD (rule 13) and the PushConfig margins."""
@@ -131,7 +175,7 @@ class PushMonitor:
     """Hold mode and the end-of-skill rules, on plain numbers (see the module docstring).
 
     Call ``update`` once per control step with the current planar state and speeds, then
-    ``end_reason``. Both the skill (Isaac) and planar_scenarios.py use it.
+    ``end_reason``. The skill uses it; plain numbers keep it easy to unit-test.
     """
 
     def __init__(self, cfg: PushConfig, params):
@@ -184,11 +228,15 @@ class PushMPPISkill(Skill):
         """``walk``: the walking skill to drive (default: the released walking policy).
         ``head_x``: head contact point ahead of the base [m]; default from the Go2 USD (rule 13)."""
         self.cfg = config or PushConfig()
+        # the cost reads the heading settings from its weights
+        self.cfg.mppi.weights = replace(self.cfg.mppi.weights, heading_mode=self.cfg.heading_mode,
+                                        heading_length=self.cfg.heading_length)  # fmt: skip
         self.walk = walk or WalkSkill()
         if head_x is None:
             head_x = go2_geometry().head_lower_pos[0] + self.cfg.contact_margin
-        self.planner = MPPIPlanner(head_x, self.cfg.mppi, goal=self.cfg.goal, platform=self.cfg.platform,
-                                   body=body_box(self.cfg))  # fmt: skip
+        self.planner = MPPIPlanner(head_x, make_field_builder(self.cfg), self.cfg.mppi, goal=self.cfg.goal,
+                                   platform=self.cfg.platform, body=body_box(self.cfg),
+                                   tracker=make_tracker(self.cfg, head_x), wall_half_y=self.cfg.wall_half_y)  # fmt: skip
         self.command = np.zeros(4)  # last (vx, vy, wz, h) sent to the walking policy
         self.monitor = PushMonitor(self.cfg, self.planner.params)  # hold mode and end rules
         self._steps = 0
@@ -213,6 +261,7 @@ class PushMPPISkill(Skill):
     def reset(self, state: TaskState) -> None:
         self.walk.reset(state)
         self.planner.reset()
+        self.planner.field_builder.build_times.clear()  # build times per push (for logging)
         self.command = np.array([0.0, 0.0, 0.0, PUSH_BODY_HEIGHT])
         self.monitor = PushMonitor(self.cfg, self.planner.params)
         self._steps = 0

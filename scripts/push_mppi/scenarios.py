@@ -1,40 +1,78 @@
-"""Named push scenarios for testing the push skill (run_push.py / planar_scenarios.py --scenario).
+"""Named push scenarios for testing the push skill (run_push.py --scenario NAME).
 
-Test scenarios only: the skill itself does not know about them.
-Each scenario is (box start, goal) with poses (x [m], y [m], yaw [deg]).
+Test scenarios only: the skill itself does not know about them. Each scenario holds
+everything a run needs: box start and goal poses (x [m], y [m], yaw [deg]), the area, whether
+the planner models the platform wall, and the episode timeout.
 
-A-E      platform scenarios (--area normal): poses in the env frame, robot at its default
-         start pose; goal None = the default goal (flush against the platform, centered).
-L1-L8    open-floor scenarios (--area open --platform off): poses RELATIVE to the open-area
-         origin OPEN_ORIGIN, robot at (0, 0) facing +x.
+A-E      platform scenarios (area "normal", platform on, timeout 40 s): poses in the env frame,
+         robot at its default start pose; goal None = the default goal (flush against the
+         platform, centered).
+L1-L8    open-floor scenarios (area "open", platform off, timeout 45 s; L7 60 s): poses
+         RELATIVE to the open-area origin OPEN_ORIGIN, robot at (0, 0) facing +x.
+S1-S8    open-floor study scenarios (same frame as L1-L8; timeout 45 s; S2, S3, S4 60 s):
+         short / long / awkward start layouts for comparing path and heading modes.
+
+Run this file to check every open-floor scenario (box start clear of the robot's head
+point and body box; box start and goal > 1 m from the platform):
+    python scripts/push_mppi/scenarios.py
 """
+
+from dataclasses import dataclass
 
 import numpy as np
 
 from go2_box_climb.common import constants as C
 
+Pose = tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class Scenario:
+    box: Pose  # box start (x [m], y [m], yaw [deg])
+    goal: Pose | None  # goal box pose; None = the default goal (flush against the platform)
+    area: str = "normal"  # "normal": env frame; "open": relative to OPEN_ORIGIN (empty floor)
+    platform: bool = True  # the planner models the platform wall
+    timeout: float = 40.0  # [s]
+
+
+def _open(box: Pose, goal: Pose, timeout: float = 45.0) -> Scenario:
+    return Scenario(box, goal, area="open", platform=False, timeout=timeout)
+
+
 PLATFORM = {
-    "A": ((1.0, 0.0, 0.0), None),  # normal start
-    "B": ((1.4, 0.0, 60.0), None),  # rotated 60 deg
-    "C": ((1.0, 0.0, 45.0), None),  # rotated 45 deg
-    "D": ((1.3, 0.10, 0.0), None),  # 10 cm off center
-    "E": ((1.1, 2.40, 0.0), None),  # far to the side
+    "A": Scenario((1.0, 0.0, 0.0), None),  # normal start
+    "B": Scenario((1.4, 0.0, 60.0), None),  # rotated 60 deg
+    "C": Scenario((1.0, 0.0, 45.0), None),  # rotated 45 deg
+    "D": Scenario((1.3, 0.10, 0.0), None),  # 10 cm off center
+    "E": Scenario((1.1, 2.40, 0.0), None),  # far to the side
 }
 
-OPEN_ORIGIN = (-5.0, 0.0)  # open-area origin in the env frame (run_push.py --area open) [m]
+OPEN_ORIGIN = (-5.0, 0.0)  # open-area origin in the env frame [m]
 
 OPEN = {  # long open-floor pushes (box travel >= 2 m), relative to OPEN_ORIGIN
-    "L1": ((1.0, 0.0, 0.0), (3.0, 0.0, 0.0)),  # long straight: 2.0 m along x
-    "L2": ((1.0, 0.0, 0.0), (2.8, 1.0, 0.0)),  # long diagonal: 1.8 m x, 1.0 m y
-    "L3": ((1.0, 0.0, 0.0), (2.8, 1.0, 30.0)),  # diagonal (1.8 m x, 1.0 m y) + rotate 30 deg
-    "L4": ((1.0, 0.0, 0.0), (3.0, 0.0, 40.0)),  # straight 2.0 m + max rotation 45 deg
-    "L5": ((1.0, 0.0, 0.0), (1.5, 2.0, 0.0)),  # mostly sideways: 0.5 m x, 2.0 m y
-    "L6": ((1.0, 0.0, 45.0), (3.0, 0.5, 0.0)),  # rotated start 45 deg -> square, 2.0 m x, 0.5 m y
-    "L7": ((1.0, 0.0, 0.0), (-1.0, 0.3, 0.0)),  # backward 2.0 m (walk around the box first), 0.3 m y
-    "L8": ((1.6, 0.0, 0.0), (3.6, 0.0, 0.0)),  # robot starts further away (box 1.6 m ahead), 2.0 m straight
+    "L1": _open((1.0, 0.0, 0.0), (3.0, 0.0, 0.0)),  # long straight: 2.0 m along x
+    "L2": _open((1.0, 0.0, 0.0), (2.8, 1.0, 0.0)),  # long diagonal: 1.8 m x, 1.0 m y
+    "L3": _open((1.0, 0.0, 0.0), (2.8, 1.0, 30.0)),  # diagonal (1.8 m x, 1.0 m y) + rotate 30 deg
+    "L4": _open((1.0, 0.0, 0.0), (3.0, 0.0, 40.0)),  # straight 2.0 m + max rotation 45 deg
+    "L5": _open((1.0, 0.0, 0.0), (1.5, 2.0, 0.0)),  # mostly sideways: 0.5 m x, 2.0 m y
+    "L6": _open((-1.0, 0.0, 45.0), (3.0, 0.5, 0.0)),  # box behind the robot, turned 45 deg -> square: 4.0 m x, 0.5 m y
+    "L7": _open((1.0, 0.0, 0.0), (-1.0, 0.3, 0.0), timeout=60.0),  # backward 2.0 m (walk around the box first)
+    "L8": _open((1.6, 0.0, 0.0), (-1.5, 2.0, 0.0)),  # box 1.6 m ahead, goal behind the robot: 3.1 m back, 2.0 m y
 }
 
-SCENARIOS = {**PLATFORM, **OPEN}
+STUDY = {  # open-floor study scenarios, relative to OPEN_ORIGIN
+    "S1": _open((1.0, 0.0, 0.0), (1.3, 0.0, 40.0)),  # short move, big turn: 0.3 m along x + rotate 40 deg
+    "S2": _open((1.0, 0.0, 0.0), (4.0, 0.5, 0.0), timeout=60.0),  # very long push: 3.0 m x, 0.5 m y
+    "S3": _open((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), timeout=60.0),  # robot between box and goal: box 2.0 m back
+    "S4": _open((-1.0, 0.0, 0.0), (-2.5, 0.5, 0.0), timeout=60.0),  # box behind the robot: 1.5 m further back, 0.5 m y
+    "S5": _open((0.0, 1.0, 0.0), (1.5, 1.0, 0.0)),  # box to the robot's left: 1.5 m along x
+    "S6": _open((1.0, 0.0, 0.0), (1.0, 1.0, 0.0)),  # pure sideways move: 1.0 m along y
+    "S7": _open((0.70, 0.0, 0.0), (2.0, 0.0, 0.0)),  # box very close (back face 0.40 m ahead): 1.3 m along x
+    "S8": _open((1.0, 0.0, 30.0), (2.5, 0.5, -30.0)),  # rotated box and goal: 1.5 m x, 0.5 m y, 30 -> -30 deg
+}
+
+OPEN_AREA = {**OPEN, **STUDY}  # every open-floor scenario
+SCENARIOS = {**PLATFORM, **OPEN, **STUDY}
 
 # ---------------- clearance from the platform ----------------
 PLATFORM_XY = (C.PLATFORM_FRONT_X, C.PLATFORM_FRONT_X + C.PLATFORM_SIZE[0], -C.PLATFORM_SIZE[1] / 2,
@@ -60,9 +98,9 @@ def box_corners(bx, by, byaw) -> np.ndarray:
 def open_clearance(name: str, origin=OPEN_ORIGIN) -> float:
     """Closest distance from the platform to the box outline at the start and at the goal,
     and to the robot start, for an open-floor scenario placed at ``origin`` [m]."""
-    (b, g), o = OPEN[name], np.array(origin)
+    sc, o = OPEN_AREA[name], np.array(origin)
     pts = [o[None]]  # robot start
-    for x, y, yaw in (b, g):
+    for x, y, yaw in (sc.box, sc.goal):
         pts.append(box_corners(x + o[0], y + o[1], np.deg2rad(yaw)))
     return platform_distance(np.vstack(pts))
 
@@ -72,3 +110,34 @@ def check_open_clearance(names, origin=OPEN_ORIGIN) -> None:
     bad = {n: round(open_clearance(n, origin), 2) for n in names if open_clearance(n, origin) <= CLEARANCE_MIN}
     if bad:
         raise ValueError(f"Open-floor scenarios too close to the platform (m): {bad}")
+
+
+def start_overlap(name: str) -> tuple[float, float]:
+    """(head gap, body overlap) [m] of the robot at (0, 0) facing +x vs the box START of an open-floor
+    scenario: head gap = distance from the head point to the box outline (< 0: inside the box);
+    body overlap = overlap depth of the body-cost rectangle with the box (0: apart).
+    Head point and body size come from the push skill (Go2 USD + PushConfig), as in the planner."""
+    from go2_box_climb.common.robot_geometry import go2_geometry
+    from go2_box_climb.skills.push_mppi import PlanarParams, PushConfig, body_box
+    from go2_box_climb.skills.push_mppi.model import body_overlap, face_gap
+
+    cfg = PushConfig()
+    L, W, off = body_box(cfg)
+    p = PlanarParams(dt=0.1, head_x=go2_geometry().head_lower_pos[0] + cfg.contact_margin, platform=False,
+                     body_half_len=L, body_half_wid=W, body_offset_x=off)  # fmt: skip
+    bx, by, byaw = OPEN_AREA[name].box
+    x = np.array([[0.0, 0.0, 0.0, bx, by, np.deg2rad(byaw)]])
+    return float(face_gap(x, p)[0][0]), float(body_overlap(x, p)[0])
+
+
+if __name__ == "__main__":
+    print(f"Open-floor scenarios, origin {OPEN_ORIGIN} (env frame); robot at (0, 0) facing +x.")
+    print(f"{'name':4} {'box start (x, y, yaw)':>22} {'goal (x, y, yaw)':>22} {'timeout':>7} {'head gap':>9} "
+          f"{'body ovl':>8} {'platform dist':>13}  ok")
+    for n, sc in OPEN_AREA.items():
+        gap, ovl = start_overlap(n)
+        dist = open_clearance(n)
+        ok = gap > 0 and ovl == 0 and dist > CLEARANCE_MIN
+        f = lambda q: f"({q[0]:+.2f}, {q[1]:+.2f}, {q[2]:+3.0f})"  # noqa: E731
+        print(f"{n:4} {f(sc.box):>22} {f(sc.goal):>22} {sc.timeout:6.0f}s {gap:8.3f}m {ovl:7.3f}m {dist:12.2f}m  "
+              f"{'yes' if ok else 'NO'}")

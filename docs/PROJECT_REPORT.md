@@ -49,11 +49,11 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/envs/jump_from_tracking/` | Training env of the TO-guided jump policy (basic scene) _(empty for now)_ |
 | `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policy (basic scene) _(empty for now)_ |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
-| `go2_box_climb/skills/push_mppi/` | MPPI push skill (no simulator needed): planar robot-box model, cost, MPPI planner, `PushMPPISkill` |
+| `go2_box_climb/skills/push_mppi/` | MPPI push skill (no simulator needed): planar robot-box model, cost, walking-distance field, MPPI planner, Dubins box path (experimental), `PushMPPISkill` |
 | `go2_box_climb/skills/jump/` | Jump skills: `to/` (trajectory optimization + IK, run once offline → reference files), `jump_from_tracking/`, `jump_from_scratch/` (run the trained jump policies) _(empty for now)_ |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
-| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/planar_scenarios.py` (the same scenarios on the planar model, no simulator), `push_mppi/scenarios.py` (the test scenarios: box start + goal), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`) and `push_mppi/tune_push.py` (cost-weight tuning on the planar model) |
+| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`), `push_mppi/run_study.py` (parallel study of the path / heading modes) and `push_mppi/STUDY_COMMANDS.md` (its commands) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
 | `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy |
 | `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies _(empty for now)_ |
@@ -342,9 +342,9 @@ floor. The box is square (0.6 × 0.6 m), so **any of its four sides may be pushe
 box yaw errors are taken modulo 90°. The skill does not move the legs itself: it plans
 walking commands (vx, vy, ωz) and the walking policy (4.2) turns them into joint targets.
 
-**Platform switch.** `PushConfig.platform` (on by default; `--platform on|off` in the
-scripts) tells the planner whether the platform is there. Off (open floor): the planar
-model has no wall, and the cost has no platform term.
+**Platform switch.** `PushConfig.platform` (on by default) tells the planner whether the
+platform is there. Off (open floor): the planar model has no wall, and the cost has no
+platform term. In `run_push.py` each test scenario sets it (on for A–E, off for L1–L8).
 
 **Method: MPPI.** MPPI (Model Predictive Path Integral control) is a sampling-based
 form of MPC (model predictive control: plan a short future, apply only the first
@@ -423,8 +423,9 @@ hits the box face below its top) for the whole skill, from the first step.
 
 **Cost** (`cost.py`; weights in `CostWeights`, SI units). The running cost is summed over
 the 30 steps, and the terminal cost is added once for the last predicted state. Every error
-is measured from the goal pose (gx, gy, gyaw). The box is square, so every box yaw error is
-taken modulo 90° (wrap90, in ±45°).
+is measured from the goal pose (gx, gy, gyaw) (or, in the experimental `dubins` path mode,
+from the current carrot, see below). The box is square, so every box yaw error is taken
+modulo 90° (wrap90, in ±45°). This is the final cost:
 
 | Term | Formula (plain words) | Weight | When active |
 | --- | --- | --- | --- |
@@ -433,22 +434,60 @@ taken modulo 90° (wrap90, in ±45°).
 | `aim` | (1 − s)·wrap90(box yaw − angle of d)² [rad²] | 20 | mostly far from the goal: point a box side along the push direction, so pushing straight also fixes the sideways error |
 | `yaw` | s·wrap90(box yaw − goal yaw)² [rad²] | 40 | mostly close to the goal: turn to the goal yaw |
 | `line` | s·e_lat² [m²] | 50 | mostly close to the goal: get onto one of the goal's axes before arriving |
-| `approach` | distance from the head to the push point [m] | 5 | always |
-| `heading` | wrap(robot yaw − angle of d)² [rad²] | 5 | always: face the way the box must move |
+| `approach` | walk = walking distance from the head to the push point, around the box and the platform [m] (distance field, below) | 5 | always |
+| `heading` | wrap(robot yaw − angle of d)² [rad²] | 5 | always: face the way the box must move (with `heading_mode` "near": × exp(−walk / 0.5 m), see below) |
 | `box_speed` | (box speed)² [m²/s²] | 5 | box center within 3 cm of the goal: arrive gently |
 | `effort` | vx², vy², ωz² | 0.5, 0.5, 0.3 | always (turning is the cheapest, so the robot can turn freely to face the push point) |
 | `smooth` | (change of command between steps)² | 2 | always |
-| `corner` | (how far the head is inside the 0.05 m corner zone of the side it touches)² [m²] | 250 | head within 5 cm of a box side: do not push the corner |
 | `platform` | 1 if the head is at or past the platform face, else 0 | 1000 | platform on only: never walk into the platform |
 | `body` | δ² [m²], δ = how deep the body rectangle overlaps the box (0 if apart) | 1000 | always: keep the body and legs out of the box; pushing with the head costs nothing |
 | *Terminal cost (last state only)* | | | |
 | `terminal` | `box_pos` + `aim` + `yaw` + `line` of the last predicted state | × 50 | once per rollout: the plan is judged mostly by where the box ends at the end of the horizon |
 
-The running cost also returns each term separately, so it can be logged and tuned;
-`run_push.py` logs them every step.
+The running cost also returns each term separately, so it can be logged;
+`run_push.py` logs them every step. The weights were tuned on the planar model and checked
+in Isaac Sim.
 
-**Tuning.** We tried several rounds of tuning the cost weights on the planar model
-(`tune_push.py`); the weights above are the final ones.
+**Approach cost: walking-distance field** (`distance_field.py`). A straight line from the
+head to the push point goes *through* the box when the push point is on the far side. With
+a straight-line cost MPPI (3 s horizon) walks into the box and stays there (a "local
+minimum": every short move makes the cost worse first). So the approach term uses the
+**walking distance** around the obstacles instead. At every replan (0.1 s) the planner
+builds a map of it on a grid:
+
+1. A square grid, 6 × 6 m, cell 5 cm (`field_size`, `field_cell`), centered between the
+   head and the box.
+2. Blocked cells: the box and (platform on) the platform, both grown by the body
+   half-width (0.19 m) + `field_margin` (−0.07 m), so by 0.12 m. The margin is negative so
+   the route may pass close to the box: the robot's legs may brush the box corners, and the
+   `body` cost keeps the body out of the box anyway.
+3. Target: the **pre-push point** p_pre = push point − 0.15 m·d (`field_standoff`), just
+   behind the push point. A free "push lane" (half-width 0.10 m, `field_lane_half`) is cut
+   through the grown box from p_pre straight to the push point.
+4. Dijkstra's algorithm (shortest paths on a graph; `scipy`) from p_pre over the free
+   cells, 8 neighbours per cell, no cutting of blocked corners.
+5. Cells in the grown band around the box still get a value (the walk out of the band, then
+   along the free route), so a head that touches the box gets a smooth, finite cost.
+   Values between cells are read by bilinear interpolation.
+
+approach = field(head) + 0.15 m. When the head is within 0.20 m of the push point
+(`field_switch`, i.e. pushing), the straight distance is used instead: the box moves during
+the rollout, but the field was built for the box at the start of the plan. One build takes
+about 4–9 ms.
+
+**Heading mode** (`PushConfig.heading_mode`).
+
+| Mode | Heading term | Use |
+| --- | --- | --- |
+| `always` (default) | full weight everywhere | the robot faces d the whole time |
+| `near` (for experiments) | weighted by c = exp(−walk / 0.5 m) (`heading_length`): 1 at the push point, ≈ 0 far from it | the robot may walk around the box in any direction (forward, sideways, turned) and must face d only when it gets close |
+
+**Path mode** (`PushConfig.path_mode`).
+
+| Mode | What MPPI aims at | Status |
+| --- | --- | --- |
+| `direct` (default) | the goal pose itself | final |
+| `dubins` | a "carrot" 0.4 m ahead on a planned Dubins path for the box (shortest path with a smallest turning radius, here ρ = 0.59 m = 1.2 × the tightest turn the planar model can make) (`path_planner.py`) | **experimental**: in the mode study below it was not better than `direct` |
 
 **Hold mode and end of the skill** (`PushMonitor` in `push_skill.py`; all thresholds in
 `PushConfig`). Errors vs the goal: position error = distance from box center to goal
@@ -467,12 +506,11 @@ center, yaw error = wrap90(box yaw − goal yaw).
 | `stuck` | FAILURE | box outside the tolerance and still, for 3 s in a row |
 | `no_contact` | FAILURE | the head has not touched the box after 40 s |
 | `fell` | FAILURE | the robot fell (same check as the walking skill) |
-| `timeout` | FAILURE | none of the above after 40 s (45 s on open floor, `timeout_open`) |
+| `timeout` | FAILURE | none of the above after the scenario's timeout (40 s by default; `run_push.py` takes it from the scenario: 45 s on open floor, 60 s for L7) |
 
 The robot's orientation does not matter for success. The tolerance is provisional until
-the box placement study (5.1) shows what the jumps really need. The same `PushMonitor` is
-used in Isaac Sim (speeds from the simulator) and in the planar test script (speeds = the
-command applied), so both apply exactly the same rules.
+the box placement study (5.1) shows what the jumps really need. `PushMonitor` works on
+plain numbers, so its rules are unit-tested without the simulator.
 
 Logged at the end of every episode: end reason, final errors vs the goal, time spent in
 hold mode, final robot speed and yaw rate, and the robot's final pose relative to the box
@@ -483,19 +521,23 @@ error = robot yaw − push direction into that side).
 scripts (scenarios below).
 
 **Test scenarios** (`scripts/push_mppi/scenarios.py`; box start → goal, as x [m], y [m],
-yaw [°]). They are only for testing; the skill does not know about them.
+yaw [°]). They are only for testing; the skill does not know about them. Each scenario
+holds everything a run needs: box start, goal, area, platform on/off and timeout, so
+`run_push.py` only needs `--scenario NAME`.
 
-- *Platform scenarios* (`--area normal`, platform on, default goal (1.7, 0, 0°), robot at
-  its normal start): A (1.0, 0, 0°), B (1.4, 0, 60°), C (1.0, 0, 45°), D (1.3, 0.10, 0°),
-  E (1.1, 2.40, 0°).
-- *Open-floor scenarios* (`--area open`, platform off): long pushes, the box travels at
-  least 2 m. In Isaac Sim the scene loads as usual; after each reset the robot and the box
+- *Platform scenarios* (area "normal", platform on, timeout 40 s, default goal (1.7, 0, 0°),
+  robot at its normal start): A (1.0, 0, 0°), B (1.4, 0, 60°), C (1.0, 0, 45°),
+  D (1.3, 0.10, 0°), E (1.1, 2.40, 0°).
+- *Open-floor scenarios* (area "open", platform off, timeout 45 s, L7 60 s): long pushes,
+  the box travels at least 2 m. In Isaac Sim the scene loads as usual; after each reset the robot and the box
   are teleported to an empty part of the floor around the **area origin** (−5, 0) (env
   frame). Poses are relative to that origin, with the robot at (0, 0) facing +x. On
   teleport the robot gets zero velocity and the default standing joint pose, and stands
   still for 0.5 s before the push starts. Before a run, every robot start, box start and
-  goal is checked to be more than 1 m from the platform (the closest is L8's goal, 3.1 m);
+  goal is checked to be more than 1 m from the platform (the closest is S2's goal, 2.7 m);
   during the run the distance is checked every step and logged.
+  `python scripts/push_mppi/scenarios.py` prints these checks for every open-floor scenario,
+  together with the gap between the box start and the robot's head point and body box.
 
 | Name | Box start | Goal | What it tests |
 | --- | --- | --- | --- |
@@ -504,9 +546,23 @@ yaw [°]). They are only for testing; the skill does not know about them.
 | L3 | (1.0, 0, 0°) | (2.8, 1.0, 30°) | diagonal + rotate |
 | L4 | (1.0, 0, 0°) | (3.0, 0, 45°) | straight + the largest rotation (45°) |
 | L5 | (1.0, 0, 0°) | (1.5, 2.0, 0°) | mostly sideways |
-| L6 | (1.0, 0, 45°) | (3.0, 0.5, 0°) | box starts turned |
+| L6 | (−1.0, 0, 45°) | (3.0, 0.5, 0°) | box behind the robot and turned: 4 m push, straighten it |
 | L7 | (1.0, 0, 0°) | (−1.0, 0.3, 0°) | backward: walk around the box first |
-| L8 | (1.6, 0, 0°) | (3.6, 0, 0°) | robot starts further from the box |
+| L8 | (1.6, 0, 0°) | (−1.5, 2.0, 0°) | goal behind the robot and to the side: 3.1 m back, 2 m sideways |
+
+*Study scenarios S1–S8* (open floor, same frame, timeout 45 s; S2, S3, S4 60 s): shorter or
+awkward layouts used to compare the path and heading modes.
+
+| Name | Box start | Goal | What it tests |
+| --- | --- | --- | --- |
+| S1 | (1.0, 0, 0°) | (1.3, 0, 40°) | short move, big turn |
+| S2 | (1.0, 0, 0°) | (4.0, 0.5, 0°) | very long push (3 m) |
+| S3 | (1.0, 0, 0°) | (−1.0, 0, 0°) | robot between box and goal |
+| S4 | (−1.0, 0, 0°) | (−2.5, 0.5, 0°) | box behind the robot |
+| S5 | (0.0, 1.0, 0°) | (1.5, 1.0, 0°) | box beside the robot |
+| S6 | (1.0, 0, 0°) | (1.0, 1.0, 0°) | pure sideways move |
+| S7 | (0.70, 0, 0°) | (2.0, 0, 0°) | box very close: head starts 6 cm from it |
+| S8 | (1.0, 0, 30°) | (2.5, 0.5, −30°) | rotated box and rotated goal |
 
 **Body overlap** (`model.body_overlap`). The overlap depth δ of the body rectangle and the
 box square comes from the separating axis test: for each of the 4 edge normals n (the
@@ -515,102 +571,115 @@ robot center)·n\|, with ρ(n) = half-length·\|n·x′\| + half-width·\|n·y�
 half-extent along n. δ = min over the 4 normals of o(n); the shapes overlap only if δ > 0,
 and then δ is the smallest move that would separate them.
 
-**Results: open floor, planar model** (`planar_scenarios.py --scenario open --platform off
---episodes 20`; the "world" is the planner's own planar model; 20 episodes per scenario,
-planner seeds 0–19; tolerance 5 cm / 5°; errors are means over the 20 episodes):
+**Results.**
 
-| Scenario | What it does | Success | Mean time | Position error | Yaw error | Fails |
-| --- | --- | --- | --- | --- | --- | --- |
-| L1 | push 2 m straight ahead | 20/20 | 7.7 s | 3.4 cm | 1.4° | – |
-| L2 | push 1.8 m ahead and 1 m to the side | 13/20 | 23.1 s | 4.3 cm | 4.6° | 7 timeouts |
-| L3 | as L2, and turn the box 30° | 19/20 | 9.8 s | 3.4 cm | 2.6° | 1 timeout |
-| L4 | push 2 m straight and turn the box 45° | 18/20 | 14.4 s | 3.2 cm | 2.5° | 2 timeouts |
-| L5 | push mostly sideways (0.5 m ahead, 2 m to the side) | 19/20 | 10.8 s | 3.1 cm | 3.0° | 1 timeout |
-| L6 | box starts turned 45°, push 2 m and straighten it | 19/20 | 9.7 s | 3.8 cm | 2.3° | 1 timeout |
-| L7 | goal behind the robot: walk around the box, push it back 2 m | 20/20 | 20.0 s | 3.5 cm | 2.7° | – |
-| L8 | as L1, robot starts further from the box | 20/20 | 9.2 s | 3.4 cm | 2.1° | – |
+*Mode study: path mode × heading mode* (`run_study.py`; Isaac Sim, headless; 5 episodes
+per scenario, seeds 0–4, the same for every configuration; all other settings at the
+defaults). Successes, and in brackets the mean simulated time over all episodes, with failures
+counted at the scenario timeout:
+
+| Configuration | S1–S8 | L1–L8 | Total |
+| --- | --- | --- | --- |
+| direct + always (default) | 30/40 (29.1 s) | **33/40** (25.7 s) | **63/80** |
+| direct + near | 27/40 (29.6 s) | 24/40 (29.1 s) | 51/80 |
+| dubins + always | 29/40 (25.2 s) | 31/40 (26.3 s) | 60/80 |
+| dubins + near | 28/40 (25.1 s) | 24/40 (29.4 s) | 52/80 |
+
+Per scenario (successes out of 5):
+
+| Configuration | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | L1 | L2 | L3 | L4 | L5 | L6 | L7 | L8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| direct + always | 5 | 4 | 4 | 4 | 4 | 3 | 4 | 2 | 5 | 4 | 4 | 4 | 5 | 3 | 4 | 4 |
+| direct + near | 3 | 4 | 2 | 4 | 3 | 2 | 5 | 4 | 5 | 4 | 4 | 1 | 5 | 1 | 2 | 2 |
+| dubins + always | 2 | 5 | 3 | 5 | 4 | 3 | 5 | 2 | 5 | 3 | 4 | 5 | 5 | 4 | 3 | 2 |
+| dubins + near | 1 | 5 | 3 | 5 | 2 | 3 | 5 | 4 | 5 | 2 | 4 | 3 | 5 | 1 | 1 | 3 |
 
 What this means:
 
-- 148/160 runs (93%) succeed. Every failure is a timeout with the box near the goal
-  (mostly 4–6 cm off, 5–12° yaw), just outside the tolerance.
-- L2 (diagonal) is the weakest case: the box often stops about 3.5 cm short in both x and y.
-- The planar model only checks the plan. Isaac Sim adds the walking policy's tracking errors
-  and the real contact, so the success rate there is expected to be lower.
+- **Heading "always" is better than "near"**: 60–63/80 against 51–52/80. With "near", the
+  robot walks around the box without facing it and often arrives badly placed: most `stuck`
+  and `no_contact` failures (L6, L7, S3) are "near" runs. So "always" stays the default.
+- **direct and dubins are close** with heading "always" (63 vs 60 of 80; with 5 episodes per
+  cell, a few successes are within noise). dubins wins on long pushes and on a box behind the
+  robot (S2, S4, L4) and its successful pushes are a bit faster, but it fails on a short move
+  with a big turn (S1: 2/5 vs 5/5), because a Dubins path cannot turn the box on the spot. So
+  `direct` stays the default and `dubins` stays experimental.
+- Hard for every configuration: S3 (robot between the box and the goal), S6 (pure sideways
+  move), L7 and L8 (goal behind the robot). Easy for all: L1, L5, S7.
+- Most failures are timeouts with the box close to the goal but outside 5 cm / 5°.
 
-**Example episode in Isaac Sim** (scenario A, platform on, final weights): success in 5.0 s,
-box 4.7 cm short of the goal with 1.9° yaw error. Top: box error vs the goal. Middle: the
-commands sent to the walking policy. Bottom: the largest cost terms of the followed plan
-(after about 3.5 s the box is within the tolerance, hold mode starts and the robot stands still).
+Full tables (also the mean time over successful episodes): `logs/push_study/S/summary.md`
+and `logs/push_study/L/summary.md` (ignored by git; rebuild with `--tables_only`).
 
-![Scenario A: box error, commands, cost terms](figures/push_mppi_episode.png)
+**Example episode in Isaac Sim** (scenario L1, a 2 m straight push to (3.0, 0, 0°); default
+settings: heading "always", path "direct"; `run_push.py --scenario L1 --seed 0`). Top: box error
+vs the goal. Middle: the commands sent to the walking policy. Bottom: the largest cost terms of
+the followed plan (log scale).
 
-**Next steps.**
+![Scenario L1: box error, commands, cost terms](figures/push_mppi_episode.png)
 
-1. Add a higher-level planner on top of MPPI and test how it behaves, and whether it
-   improves on MPPI alone (success rate, time), especially on the long pushes (L2).
+The robot reaches the back side of the box in about 1.4 s and then pushes it 2 m at close to
+the top speed (vx 0.4 m/s), with small ωz and vy corrections that keep the sideways error under
+10 cm and the yaw within a few degrees. The cost falls with the box error. The cost is summed
+over the whole 3 s plan, so it stays at about 10–20 even when the box is only a few cm off. At
+about 7.7 s the box is within the tolerance: hold mode starts, MPPI stops and the command is zero.
+The cost lines after that are the last plan's values, not new ones. Success is declared at 9.5 s
+(final error 4.0 cm, −0.9°).
 
-**How to run.**
+**How to run.** Each scenario carries its own area, platform setting and timeout, so a run
+needs only the scenario name. Optional: `--mode headless|gui|stream` (default headless),
+`--debug_viz`, `--episodes N` (default 1), `--seed S` (MPPI noise seed of episode 0; episode
+k uses S + k), `--out_dir DIR`, `--heading_mode
+always|near` (default always), `--path_mode direct|dubins`. Everything else uses the defaults in
+`PushConfig` / `MPPIConfig` / `CostWeights`.
 ```bash
 python -m pytest -q tests/test_push_mppi.py                                  # fast tests, no simulator
 
-# Planar model, no simulator: open-floor scenarios L1-L8, 20 episodes each (seeds 0-19)
-python scripts/push_mppi/planar_scenarios.py --scenario open --platform off --episodes 20 --workers 30
+# Isaac Sim, evaluate without a window
+python scripts/push_mppi/run_push.py --scenario A --episodes 10
+python scripts/push_mppi/run_push.py --scenario L7 --episodes 10
 
-# Planar model: cost-weight tuning (writes logs/push_mppi_tune/)
-python scripts/push_mppi/tune_push.py --workers 30
+# Isaac Sim, watch over the stream (connect while it runs) or in a window, with the debug markers
+python scripts/push_mppi/run_push.py --scenario B --mode stream --episodes 5 --debug_viz
+python scripts/push_mppi/run_push.py --scenario L2 --mode gui --debug_viz
 
-# Isaac Sim, evaluate one scenario without a window (default: the normal start)
-python scripts/push_mppi/run_push.py --mode headless --scenario A --episodes 1
+# Check the open-floor scenarios (no simulator)
+python scripts/push_mppi/scenarios.py
 
-# Isaac Sim, watch the platform scenarios over the stream (connect while it runs)
-python scripts/push_mppi/run_push.py --mode stream --scenario A --episodes 7 --timeout 40
-python scripts/push_mppi/run_push.py --mode stream --scenario B --episodes 7 --timeout 40
-python scripts/push_mppi/run_push.py --mode stream --scenario C --episodes 7 --timeout 40
-python scripts/push_mppi/run_push.py --mode stream --scenario D --episodes 7 --timeout 40
-python scripts/push_mppi/run_push.py --mode stream --scenario E --episodes 7 --timeout 40
+# Mode study: 4 configurations x S1-S8 (or L1-L8), GPUs 1 and 2; see scripts/push_mppi/STUDY_COMMANDS.md
+python scripts/push_mppi/run_study.py --scenarios S1-S8 --out logs/push_study/S --episodes 5 --seed 0 --gpus 1,2 --per_gpu 2
+python scripts/push_mppi/run_study.py --scenarios S1-S8 --out logs/push_study/S --tables_only
 
-# Isaac Sim, watch the open-floor scenarios (timeout 45 s by default here)
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L1 --episodes 7
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L2 --episodes 7
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L3 --episodes 7
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L4 --episodes 7
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L5 --episodes 7
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L6 --episodes 7
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L7 --episodes 7
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L8 --episodes 7
-
-# Same, with the debug markers (any scenario)
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L2 --episodes 7 --debug_viz
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L4 --episodes 7 --debug_viz
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L5 --episodes 7 --debug_viz
-python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L7 --episodes 7 --debug_viz
+# Options
+python scripts/push_mppi/run_push.py --scenario L4 --heading_mode near --seed 3 --episodes 5
+python scripts/push_mppi/run_push.py --scenario L4 --path_mode dubins --episodes 5        # experimental
 ```
-**Debug markers** (`--debug_viz`, `scripts/push_mppi/debug_viz.py`; visual only, no physics,
-updated every planner step; they do not change the planner or the cost): the body box (flat,
-semi-transparent, the size used by the `body` cost; red when it overlaps the box, else
-purple), the head point (yellow dot), the goal pose (green box outline), and the push point
-with the push direction d (cyan dot and arrow, drawn just above the box top).
-In stream mode the app closes as soon as the last episode ends, so run several episodes
-to have time to connect the client.
+Scenario names: A, B, C, D, E (platform), L1–L8 and S1–S8 (open floor). In stream mode the app closes
+as soon as the last episode ends, so run several episodes to have time to connect the client.
 
-`run_push.py` options: `--scenario` (any name in `scenarios.py`), `--area normal|open`,
-`--area_origin X Y` (default −5 0), `--platform on|off`, `--debug_viz`, `--horizon` (planner steps of
-0.1 s), `--samples` (rollouts per replan), `--timeout` (s), `--contact_margin`, `--scene`.
-The horizon, samples and timeout default to the `MPPIConfig` / `PushConfig` values (30, 512,
-40 s, or 45 s with `--area open`); the values used are printed at the start, together with the start and goal poses
-(relative and world). Each run writes `steps.csv` (pose, errors vs the goal, command, cost
-terms and the box side the head touches, per step), `episodes.csv` (result, end reason,
-final errors vs the goal, time in hold mode, final robot speed and yaw rate, final robot pose
-relative to the box, steps per touched side, closest distance to the platform) and
-`push.png` to `logs/push_mppi/<date_time>/`. `planar_scenarios.py` writes one top-down plot
-per scenario and `summary.csv` to `logs/push_mppi_planar/`. `tune_push.py` writes every
-setting tried and its scores (`settings.csv`, `episodes.csv`, `summary.txt`) to
-`logs/push_mppi_tune/`.
+**Debug view** (`--debug_viz`, `scripts/push_mppi/debug_viz.py`; visual only, no physics,
+updated every planner step; it does not change the planner or the cost). Three markers:
 
-**Code.** `go2_box_climb/skills/push_mppi/` (`model.py`, `cost.py`, `mppi.py`,
-`push_skill.py`; no simulator needed), `scripts/push_mppi/` (`run_push.py`,
-`planar_scenarios.py`, `scenarios.py`, `debug_viz.py`, `tune_push.py`), `tests/test_push_mppi.py`.
+| Marker | Look | Meaning |
+| --- | --- | --- |
+| goal pose | green semi-transparent box outline | where the box must end |
+| push point + d | cyan dot and cyan arrow, drawn just above the box top | where the head should push, and the push direction d |
+| head point | small yellow sphere | the head contact point of the planar model (0.338 m ahead of the base) |
+
+**Output.** Each `run_push.py` run writes to `logs/push_mppi/<date_time>/` (ignored by
+git): `steps.csv` (per policy step: pose, errors vs the goal, command, cost terms, the box
+side the head touches, walking distance to the push point and heading closeness),
+`episodes.csv` (per episode: result, end reason, final errors vs the goal, time in hold
+mode, final robot speed and yaw rate, final robot pose relative to the box, steps per
+touched side, closest distance to the platform, mean field build time) and `push.png`
+(episode 0). The settings used are printed at the start, with the start and goal poses.
+
+**Code.** `go2_box_climb/skills/push_mppi/` (`model.py` planar model, `cost.py` cost,
+`distance_field.py` walking-distance field, `mppi.py` planner, `path_planner.py` Dubins
+path (experimental), `push_skill.py` `PushConfig` and the skill; no simulator needed),
+`scripts/push_mppi/` (`run_push.py`, `scenarios.py`, `debug_viz.py`, `run_study.py` mode
+study launcher, `STUDY_COMMANDS.md` the study commands),
+`tests/test_push_mppi.py`.
 
 ### 4.6 Full chain: push → jump → jump
 _Not started._

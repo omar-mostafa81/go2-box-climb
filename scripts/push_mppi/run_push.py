@@ -1,47 +1,44 @@
 """Run and evaluate the MPPI push skill in Isaac Sim.
 
-The robot starts at the origin, the box at BOX_START_POS. PushMPPISkill plans walking
-commands with MPPI and the walking policy turns them into joint targets, exactly as in
-the full task. Each episode ends on SUCCESS or FAILURE, with an end reason (success,
-stuck, no_contact, fell, timeout; see push_skill.py); then the world is reset.
+PushMPPISkill plans walking commands with MPPI and the walking policy turns them into joint
+targets, exactly as in the full task. Each episode ends on SUCCESS or FAILURE, with an end
+reason (success, stuck, no_contact, fell, timeout; see push_skill.py); then the world is reset.
 
---scenario NAME starts the box at a named pose and sets the goal (scripts/push_mppi/scenarios.py)
-by moving the box there after each reset. --horizon / --samples / --timeout override the planner
-horizon, the rollouts per replan and the episode timeout (defaults: MPPIConfig / PushConfig).
---platform on|off: the planner models the platform wall (and its cost term) or not.
---debug_viz draws visual-only markers (scripts/push_mppi/debug_viz.py): body box (red when it
-overlaps the box), head point, goal outline, push point and push direction. Use it with gui/stream.
---area open: after each reset the robot and the box are teleported to an empty region of the
-floor (origin --area_origin, default OPEN_ORIGIN = (-5, 0)); open-floor scenario poses (L1-L8) are relative to
-it. The robot gets zero velocity and the default standing joint pose, and stands still for 0.5 s
-before the push starts. The distance from the platform to the robot / box is checked every step
-(warning below 1 m); every start and goal is checked to be > 1 m from it before the run.
-Use --platform off in this mode. The timeout is then PushConfig.timeout_open (45 s).
+--scenario NAME (scripts/push_mppi/scenarios.py, default A) gives everything else: the box start
+pose and the goal, the area, whether the planner models the platform wall, and the timeout.
+Area "normal": the robot starts at the env origin and the box is moved to the scenario pose.
+Area "open" (L1-L8): after each reset the robot and the box are teleported to an empty region
+of the floor (origin OPEN_ORIGIN = (-5, 0)); the poses are relative to it. The distance from the
+platform to the robot / box is checked every step (warning below 1 m).
+The robot stands still for 0.5 s after each reset before the push starts.
+All planner and cost settings are the PushConfig / MPPIConfig / CostWeights defaults.
+
+Options: --mode headless|gui|stream (viewing mode), --episodes N, --seed S (MPPI noise seed of
+episode 0; episode k uses S + k, so every episode is different and a rerun repeats them),
+--out_dir DIR (output folder, used by run_study.py),
+--path_mode direct|dubins (dubins is experimental), --heading_mode always|near, and
+--debug_viz: visual-only markers (scripts/push_mppi/debug_viz.py): goal outline, push point with
+the push direction, head contact point. Use it with gui/stream.
 
 Output (ignored by git): logs/push_mppi/<YYYY-MM-DD_HH-MM-SS>/
     steps.csv      one row per policy step: time, robot/box pose, box errors vs the goal (pos, x, y,
-                   yaw), command, cost terms, and the box
-                   side the head touches (front/left/back/right in the box frame, or none; from
-                   geometry, for logging only)
+                   yaw), command, cost terms, the box side the head touches (front/left/back/right
+                   in the box frame, or none), walking distance to the push point, heading closeness
     episodes.csv   one row per episode: result, end reason, time, final box errors vs the goal
                    (pos, x, y, yaw), time in hold mode, final robot speed and yaw rate, final robot
                    pose relative to the box (side, offset, heading error), sides touched,
-                   closest platform distance
+                   closest platform distance, mean field build time
     push.png       box errors, commands and the largest cost terms over time (episode 0)
 
 Examples (from the repository root):
-    python scripts/push_mppi/run_push.py --mode stream                       # watch one push
-    python scripts/push_mppi/run_push.py --mode headless --episodes 10       # evaluate
-    python scripts/push_mppi/run_push.py --mode stream --scenario E --horizon 40 --episodes 30
-    python scripts/push_mppi/run_push.py --mode stream --area open --platform off --scenario L2
+    python scripts/push_mppi/run_push.py --scenario A --mode stream --debug_viz   # watch one push
+    python scripts/push_mppi/run_push.py --scenario L7 --episodes 10              # evaluate (headless)
 """
 
 import argparse
 
-from go2_box_climb.envs.scene import SCENES
 from scenarios import (  # scripts/push_mppi/scenarios.py, next to this script
     CLEARANCE_MIN,
-    OPEN,
     OPEN_ORIGIN,
     SCENARIOS,
     box_corners,
@@ -51,32 +48,30 @@ from scenarios import (  # scripts/push_mppi/scenarios.py, next to this script
 from go2_box_climb.utils.launch import add_launch_args, close_app, launch
 
 parser = argparse.ArgumentParser(description="Run / evaluate the MPPI push skill.")
-parser.add_argument("--scene", choices=SCENES, default="basic", help="World to load.")
-parser.add_argument("--episodes", type=int, default=1, help="Number of pushes to run.")
-parser.add_argument("--timeout", type=float, default=None,
-                    help="Seconds before an episode counts as failed (default: PushConfig.timeout).")  # fmt: skip
-parser.add_argument("--contact_margin", type=float, default=None,
-                    help="Head contact point beyond the head frame [m] (default: PushConfig.contact_margin).")  # fmt: skip
-parser.add_argument("--samples", type=int, default=None, help="MPPI rollouts per replan K (default: MPPIConfig).")
-parser.add_argument("--horizon", type=int, default=None, help="MPPI horizon in steps of 0.1 s (default: MPPIConfig).")
-parser.add_argument("--scenario", choices=SCENARIOS, default=None,
-                    help="Box start pose and goal from scripts/push_mppi/scenarios.py (default: the normal start).")  # fmt: skip
-parser.add_argument("--platform", choices=("on", "off"), default="on", help="Planner models the platform wall.")
-parser.add_argument("--area", choices=("normal", "open"), default="normal",
-                    help="open: teleport robot and box to an empty floor region (open-floor scenarios L1-L8).")  # fmt: skip
-parser.add_argument("--area_origin", type=float, nargs=2, default=OPEN_ORIGIN, help="Open-area origin x y [m].")
+parser.add_argument("--scenario", choices=SCENARIOS, default="A",
+                    help="Scenario from scripts/push_mppi/scenarios.py: box start, goal, area, platform, timeout.")  # fmt: skip
 parser.add_argument("--debug_viz", action="store_true",
-                    help="Draw debug markers (body box, head point, goal, push point and direction); visual only.")  # fmt: skip
+                    help="Draw debug markers (goal outline, push point and direction, head point); visual only.")
+parser.add_argument("--episodes", type=int, default=1, help="Number of pushes to run.")
+parser.add_argument("--seed", type=int, default=None,
+                    help="MPPI noise seed of episode 0; episode k uses seed + k (default: MPPIConfig.seed).")
+parser.add_argument("--out_dir", default=None, help="Output folder (default: logs/push_mppi/<date_time>).")
+parser.add_argument("--path_mode", choices=("direct", "dubins"), default=None,
+                    help="Box path: direct (default) or dubins (experimental: carrot on a Dubins path).")
+parser.add_argument("--heading_mode", choices=("always", "near"), default=None,
+                    help="Heading term: always (default) or only near the push point (experiments).")
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
-if args.area == "open" and args.scenario not in OPEN:
-    parser.error(f"--area open needs an open-floor scenario: {', '.join(OPEN)}")
-if args.area == "open":
-    check_open_clearance([args.scenario], args.area_origin)  # start and goal > 1 m from the platform
+SC = SCENARIOS[args.scenario]
+OPEN_AREA = SC.area == "open"
+if OPEN_AREA:
+    check_open_clearance([args.scenario])  # start and goal > 1 m from the platform
 simulation_app = launch(args)
 
 import csv  # noqa: E402
+from dataclasses import replace  # noqa: E402
 import time  # noqa: E402
+from pathlib import Path  # noqa: E402
 from datetime import datetime  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -97,12 +92,17 @@ from go2_box_climb.skills.push_mppi import (  # noqa: E402
     planar_state,
 )
 from go2_box_climb.skills.push_mppi import robot_vs_box  # noqa: E402
-from go2_box_climb.skills.push_mppi.cost import goal_frame  # noqa: E402
-from go2_box_climb.skills.push_mppi.model import SIDE_NAMES, nearest_side  # noqa: E402
+from go2_box_climb.skills.push_mppi.cost import (  # noqa: E402
+    approach_distance,
+    goal_frame,
+    heading_closeness,
+    push_point,
+)
+from go2_box_climb.skills.push_mppi.model import SIDE_NAMES, head_point, nearest_side  # noqa: E402
 from go2_box_climb.utils.runs import REPO_ROOT  # noqa: E402
 
-TERMS = ("box_pos", "aim", "yaw", "line", "approach", "heading", "box_speed", "effort", "smooth", "corner",
-         "platform", "body", "terminal")  # fmt: skip
+TERMS = ("box_pos", "aim", "yaw", "line", "approach", "heading", "box_speed", "effort", "smooth", "platform",
+         "body", "terminal")  # fmt: skip
 STAND_TIME = 0.5  # robot stands still after the reset / teleport before the push starts [s]
 
 
@@ -149,11 +149,13 @@ def plot_episode(steps_csv, png, episode: int = 0):
 
 
 def main():
-    out_dir = REPO_ROOT / "logs" / "push_mppi" / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    out_dir = (REPO_ROOT / args.out_dir if args.out_dir and not Path(args.out_dir).is_absolute() else
+               Path(args.out_dir) if args.out_dir else
+               REPO_ROOT / "logs" / "push_mppi" / datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))  # fmt: skip
     out_dir.mkdir(parents=True, exist_ok=True)
 
     sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(dt=C.SIM_DT, device=args.device))
-    scene = InteractiveScene(get_scene_cfg_class(args.scene)(num_envs=1))
+    scene = InteractiveScene(get_scene_cfg_class("basic")(num_envs=1))
     sim.reset()
     robot, box = scene["robot"], scene["box"]
     assert list(robot.joint_names) == list(C.JOINT_NAMES), f"Joint order mismatch: {robot.joint_names}"
@@ -161,17 +163,16 @@ def main():
     default_q = torch.tensor(C.DEFAULT_JOINT_POS, device=sim.device, dtype=torch.float32)
 
     mppi = MPPIConfig()
-    mppi.num_samples = args.samples or mppi.num_samples
-    mppi.horizon = args.horizon or mppi.horizon
+    base_seed = mppi.seed if args.seed is None else args.seed
+    mppi.seed = base_seed
     # scenario poses (yaw in rad); open area: shifted by the area origin into the env frame
-    offset = np.array([*args.area_origin, 0.0]) if args.area == "open" else np.zeros(3)
-    box_rel, goal_rel = SCENARIOS[args.scenario] if args.scenario else (None, None)
-    box_rel = None if box_rel is None else np.array([box_rel[0], box_rel[1], np.deg2rad(box_rel[2])])
-    goal_rel = np.array(DEFAULT_GOAL) if goal_rel is None else np.array([goal_rel[0], goal_rel[1], np.deg2rad(goal_rel[2])])
+    offset = np.array([*OPEN_ORIGIN, 0.0]) if OPEN_AREA else np.zeros(3)
+    box_rel = np.array([SC.box[0], SC.box[1], np.deg2rad(SC.box[2])])
+    goal_rel = np.array(DEFAULT_GOAL) if SC.goal is None else np.array([SC.goal[0], SC.goal[1], np.deg2rad(SC.goal[2])])
     goal = goal_rel + offset
-    cfg = PushConfig(mppi=mppi, platform=args.platform == "on")
-    cfg.contact_margin = cfg.contact_margin if args.contact_margin is None else args.contact_margin
-    cfg.timeout = args.timeout or (cfg.timeout_open if args.area == "open" else cfg.timeout)
+    cfg = PushConfig(mppi=mppi, platform=SC.platform, timeout=SC.timeout)
+    cfg.path_mode = args.path_mode or cfg.path_mode
+    cfg.heading_mode = args.heading_mode or cfg.heading_mode
     skill = PushMPPISkill(config=cfg)
     viz = None
     if args.debug_viz:
@@ -181,12 +182,14 @@ def main():
         viz = PushDebugViz(skill.planner, sim.device)
         head_dz = go2_geometry().head_lower_pos[2]  # head frame height above the base [m]
     skill.set_target(goal)
-    if args.area == "open" and cfg.platform:
-        print("[WARN] --area open with --platform on: the planner models a wall that is far away; use --platform off.")
-    print(f"[INFO] Area {args.area}, platform {args.platform}. Scenario {args.scenario or 'normal start'}: horizon {mppi.horizon} steps ({mppi.horizon * mppi.dt:.1f} s), "
+    print(f"[INFO] Scenario {args.scenario}: area {SC.area}, platform {'on' if SC.platform else 'off'}, seeds {base_seed}..{base_seed + args.episodes - 1}, horizon {mppi.horizon} steps ({mppi.horizon * mppi.dt:.1f} s), "
           f"samples {mppi.num_samples}, timeout {cfg.timeout:.0f} s, tolerance (hold and success) "
           f"{100 * cfg.tol_pos:.0f} cm / {np.degrees(cfg.tol_yaw):.0f} deg. Head contact point "
-          f"{skill.planner.params.head_x:.3f} m ahead of the base. Output: {out_dir}")  # fmt: skip
+          f"{skill.planner.params.head_x:.3f} m ahead of the base. Path mode {cfg.path_mode}"
+          + (f" (rho {cfg.rho} m, lookahead {cfg.lookahead} m)" if cfg.path_mode == "dubins" else "")
+          + f". Heading mode {cfg.heading_mode}" + (f" (L_h {cfg.heading_length} m)" if cfg.heading_mode == "near" else "")
+          + f". Approach: walking-distance field (cell {cfg.field_cell} m, margin {cfg.field_margin} m)"
+          + f". Output: {out_dir}")  # fmt: skip
 
     def touched_side(x) -> str:
         """Box side the head touches (box frame), from geometry; for logging only."""
@@ -218,13 +221,13 @@ def main():
         robot.write_joint_state_to_sim_index(
             position=default_q.unsqueeze(0), velocity=torch.zeros(1, C.NUM_JOINTS, device=sim.device)
         )
-        if box_rel is not None:  # move the box to the scenario pose, resting on the floor (quaternion x, y, z, w)
-            bx, by, byaw = box_rel + offset
-            half = byaw / 2
-            box_pose = torch.tensor([[bx, by, C.BOX_START_POS[2], 0.0, 0.0, np.sin(half), np.cos(half)]],
-                                    device=sim.device, dtype=torch.float32)  # fmt: skip
-            box_pose[:, :3] += scene.env_origins
-            box.write_root_pose_to_sim_index(root_pose=box_pose)
+        # move the box to the scenario pose, resting on the floor (quaternion x, y, z, w)
+        bx, by, byaw = box_rel + offset
+        half = byaw / 2
+        box_pose = torch.tensor([[bx, by, C.BOX_START_POS[2], 0.0, 0.0, np.sin(half), np.cos(half)]],
+                                device=sim.device, dtype=torch.float32)  # fmt: skip
+        box_pose[:, :3] += scene.env_origins
+        box.write_root_pose_to_sim_index(root_pose=box_pose)
         scene.reset()
         # let the robot stand still on its feet before the skill starts
         for _ in range(C.DECIMATION * round(STAND_TIME / C.POLICY_DT)):
@@ -236,7 +239,7 @@ def main():
     step_file = open(out_dir / "steps.csv", "w", newline="")
     steps = csv.writer(step_file)
     steps.writerow(["episode", "t", "rx", "ry", "ryaw", "bx", "by", "byaw", "err_pos", "err_x", "err_y", "err_yaw",
-                    "e_lat", "s", "vx", "vy", "wz", "h", *TERMS, "side"])  # fmt: skip
+                    "e_lat", "s", "vx", "vy", "wz", "h", *TERMS, "side", "walk_dist", "closeness"])  # fmt: skip
     episodes = []
 
     for ep in range(args.episodes):
@@ -244,9 +247,10 @@ def main():
             break
         reset_world()
         state = read_state(0.0)
+        mppi.seed = base_seed + ep  # episode k: seed + k (MPPIPlanner.reset re-seeds from it)
         skill.reset(state)
         x0, world = planar_state(state), origin[:2]
-        print(f"[ep {ep}] start poses (x, y, yaw), relative to the {'open-area origin' if args.area == 'open' else 'env origin'}"
+        print(f"[ep {ep}] start poses (x, y, yaw), relative to the {'open-area origin' if OPEN_AREA else 'env origin'}"
               f" / world:\n    robot {fmt_pose(x0[:3] - offset)} / {fmt_pose(x0[:3] + [*world, 0])}"
               f"\n    box   {fmt_pose(x0[3:] - offset)} / {fmt_pose(x0[3:] + [*world, 0])}"
               f"\n    goal  {fmt_pose(goal - offset)} / {fmt_pose(goal + [*world, 0])}")  # fmt: skip
@@ -275,15 +279,21 @@ def main():
             side = touched_side(x)
             touches[side] = touches.get(side, 0) + 1
             err = box_errors_planar(x, skill.goal)
-            gf = goal_frame(x[None], skill.planner.params, skill.cfg.mppi.weights)  # e_lat, blend s
+            gf = goal_frame(x[None], replace(skill.planner.params, target=None), skill.cfg.mppi.weights)  # vs the goal
             head = x[:2] + skill.planner.params.head_x * np.array([np.cos(x[2]), np.sin(x[2])])
             near = platform_distance(np.vstack([x[:2], head, box_corners(*x[3:])]))
-            if args.area == "open" and near < CLEARANCE_MIN <= clearance:
+            if OPEN_AREA and near < CLEARANCE_MIN <= clearance:
                 print(f"\n[WARN] ep {ep} t {t:.1f} s: robot or box {near:.2f} m from the platform (< {CLEARANCE_MIN} m)")
             clearance = min(clearance, near)
+            # walk_dist = the approach term's head -> push point distance; closeness = heading weight
+            P, W = skill.planner.params, skill.cfg.mppi.weights
+            pp, _ = push_point(x[None], P, W)
+            walk = approach_distance(head_point(x[None], P.head_x), pp, P.field)
+            close = float(heading_closeness(walk, W)[0])
             steps.writerow([ep, f"{t:.2f}", *np.round(x, 4), *np.round(err, 4), round(float(gf["e_lat"][0]), 4),
                             round(float(gf["s"][0]), 3), *np.round(skill.command, 3),
-                            *(round(terms.get(k, 0.0), 3) for k in TERMS), side])  # fmt: skip
+                            *(round(terms.get(k, 0.0), 3) for k in TERMS), side, round(float(walk[0]), 3),
+                            round(close, 3)])  # fmt: skip
             if round(t / C.POLICY_DT) % 25 == 0:  # status line every 0.5 s
                 pos, ex, ey, eyaw = err
                 top = sorted(terms.items(), key=lambda kv: -kv[1])[:3]
@@ -300,32 +310,35 @@ def main():
         speed, wz = float(np.linalg.norm(state.base_lin_vel[:2])), float(state.base_ang_vel[2])
         rside, roff, rhead = robot_vs_box(xf, skill.planner.params)
         hold_t = skill.monitor.hold_time
-        e_lat = float(goal_frame(xf[None], skill.planner.params, skill.cfg.mppi.weights)["e_lat"][0])
+        e_lat = float(goal_frame(xf[None], replace(skill.planner.params, target=None), skill.cfg.mppi.weights)["e_lat"][0])
+        fb = skill.planner.field_builder
+        build_ms = round(1000 * float(np.mean(fb.build_times)), 2) if fb.build_times else ""
         sides = " ".join(f"{n}:{k}" for n, k in touches.items() if k and n != "none") or "none"
-        episodes.append([ep, status.value, skill.end_reason, round(t, 2), round(100 * pos, 1), round(100 * ex, 1),
+        episodes.append([ep, base_seed + ep, status.value, skill.end_reason, round(t, 2), round(100 * pos, 1), round(100 * ex, 1),
                          round(100 * ey, 1), round(float(np.degrees(eyaw)), 1), round(100 * e_lat, 1),
                          round(hold_t, 2), round(speed, 3),
                          round(wz, 3), rside, round(100 * roff, 1), round(float(np.degrees(rhead)), 1), sides,
-                         round(clearance, 2)])  # fmt: skip
+                         round(clearance, 2), build_ms])  # fmt: skip
         print(f"\n[ep {ep}] {status.value.upper()} ({skill.end_reason}) after {t:.1f} s: box error {100 * pos:.1f} cm "
               f"(x {100 * ex:+.1f}, y {100 * ey:+.1f}), yaw {np.degrees(eyaw):+.1f} deg, e_lat {100 * e_lat:.1f} cm | "
               f"hold {hold_t:.1f} s | robot "
               f"speed {speed:.3f} m/s, yaw rate {wz:+.3f} rad/s, at box side {rside} (offset {100 * roff:+.1f} cm, "
               f"heading err {np.degrees(rhead):+.0f} deg) | sides touched (steps): {sides}"
-              f" | closest to the platform {clearance:.2f} m")  # fmt: skip
+              f" | closest to the platform {clearance:.2f} m"
+              + (f" | field build {build_ms:.1f} ms (mean of {len(fb.build_times)})" if build_ms != "" else ""))  # fmt: skip
 
     step_file.close()
-    with open(out_dir / "episodes.csv", "w", newline="") as f:
+    with open(out_dir / "episodes.csv", "w", newline="") as f:  # written last: its presence = run finished
         w = csv.writer(f)
-        w.writerow(["episode", "result", "end_reason", "time_s", "err_pos_cm", "err_x_cm", "err_y_cm", "err_yaw_deg",
+        w.writerow(["episode", "seed", "result", "end_reason", "time_s", "err_pos_cm", "err_x_cm", "err_y_cm", "err_yaw_deg",
                     "e_lat_cm", "hold_time_s", "robot_speed_mps", "yaw_rate_radps", "robot_side", "robot_offset_cm",
-                    "robot_heading_err_deg", "sides_touched", "platform_clearance_m"])  # fmt: skip
+                    "robot_heading_err_deg", "sides_touched", "platform_clearance_m", "field_build_ms"])  # fmt: skip
         w.writerows(episodes)
     if episodes:
-        ok = [e for e in episodes if e[1] == "success"]
+        ok = [e for e in episodes if e[2] == "success"]
         plot_episode(out_dir / "steps.csv", out_dir / "push.png")
         print(f"[INFO] Success {len(ok)}/{len(episodes)}"
-              + (f", mean time {np.mean([e[3] for e in ok]):.1f} s" if ok else "") + f". Logs: {out_dir}")  # fmt: skip
+              + (f", mean time {np.mean([e[4] for e in ok]):.1f} s" if ok else "") + f". Logs: {out_dir}")  # fmt: skip
 
 
 if __name__ == "__main__":

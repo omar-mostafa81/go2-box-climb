@@ -2,27 +2,25 @@
 
 Drawn and updated every planner step (0.1 s), read from the skill's planner state; they
 never change what the planner or the cost do:
-    body box      flat, semi-transparent rectangle of the body-cost size around the base,
-                  rotated with the robot's yaw; red when it overlaps the box, else purple
-    head point    small yellow dot (the contact point of the planar model)
     goal pose     semi-transparent green outline of the box at the goal pose
     push point    cyan dot, plus a short cyan arrow along the push direction d
+                  (drawn just above the box top so the box does not hide it)
+    head point    small yellow sphere: the head contact point of the planar model
+
 Markers are USD point instancers (isaaclab.markers), so they show in gui and stream mode.
 Import only after the app is launched.
 """
 
 import numpy as np
 import torch
-
 import isaaclab.sim as sim_utils
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 
 from go2_box_climb.common import constants as C
 from go2_box_climb.skills.push_mppi.cost import push_point
-from go2_box_climb.skills.push_mppi.model import body_overlap, head_point
+from go2_box_climb.skills.push_mppi.model import head_point
 
-PURPLE, RED, YELLOW, GREEN, CYAN = (0.6, 0.2, 0.9), (1.0, 0.1, 0.1), (1.0, 0.9, 0.1), (0.1, 0.9, 0.3), (0.1, 0.8, 1.0)
-BODY_Z = 0.02  # body box drawn just above the floor [m]
+YELLOW, GREEN, CYAN = (1.0, 0.9, 0.1), (0.1, 0.9, 0.3), (0.1, 0.8, 1.0)
 MARK_Z = C.BOX_SIZE[2] + 0.05  # push point and arrow drawn just above the box top, so they are not hidden [m]
 ARROW_LEN = 0.25  # [m]
 
@@ -39,15 +37,10 @@ def _quat_yaw(yaw: np.ndarray) -> np.ndarray:
 
 class PushDebugViz:
     def __init__(self, planner, device: str):
-        """planner: the skill's MPPIPlanner. Its params (body size, head point, goal) and cost
-        weights are read again at every update, so a goal set later with set_target() is drawn."""
+        """planner: the skill's MPPIPlanner. Its params (head point, goal) and cost weights are
+        read again at every update, so a goal set later with set_target() is drawn."""
         self.planner, self.device = planner, device
-        L, W = planner.params.body_half_len, planner.params.body_half_wid
         unit = (1.0, 1.0, 1.0)
-        self.body = VisualizationMarkers(VisualizationMarkersCfg(prim_path="/Visuals/push/body", markers={
-            "free": sim_utils.CuboidCfg(size=(2 * L, 2 * W, 0.01), visual_material=_mat(PURPLE, 0.45)),
-            "hit": sim_utils.CuboidCfg(size=(2 * L, 2 * W, 0.01), visual_material=_mat(RED, 0.6)),
-        }))  # fmt: skip
         self.head = VisualizationMarkers(VisualizationMarkersCfg(prim_path="/Visuals/push/head", markers={
             "dot": sim_utils.SphereCfg(radius=0.025, visual_material=_mat(YELLOW))}))  # fmt: skip
         self.goal = VisualizationMarkers(VisualizationMarkersCfg(prim_path="/Visuals/push/goal", markers={
@@ -68,15 +61,6 @@ class PushDebugViz:
         p, X = self.planner.params, x[None]  # current params: the goal may have changed
         o = np.asarray(origin, dtype=float)
 
-        # body box (red if it overlaps the box)
-        hit = body_overlap(X, p)[0] > 0
-        bc = x[:2] + p.body_offset_x * np.array([np.cos(x[2]), np.sin(x[2])])  # rectangle center
-        self._show(self.body, [[bc[0] + o[0], bc[1] + o[1], BODY_Z + o[2]]], _quat_yaw(x[2]), idx=[1 if hit else 0])
-
-        # head point
-        h = head_point(X, p.head_x)[0]
-        self._show(self.head, [[h[0] + o[0], h[1] + o[1], head_z]], _quat_yaw(0.0))
-
         # goal outline: 4 thin bars around the goal pose
         gx, gy, gyaw = p.goal
         a, t, hz = p.box_length / 2, 0.02, C.BOX_SIZE[2]
@@ -95,3 +79,7 @@ class PushDebugViz:
         self._show(self.push,
                    [[pp[0] + o[0], pp[1] + o[1], z], [mid[0] + o[0], mid[1] + o[1], z], [tip[0] + o[0], tip[1] + o[1], z]],
                    _quat_yaw(np.full(3, dyaw)), [[1, 1, 1], [ARROW_LEN, 0.015, 0.015], [1, 1, 1]], idx=[0, 1, 2])  # fmt: skip
+
+        # head contact point
+        h = head_point(X, p.head_x)[0]
+        self._show(self.head, [[h[0] + o[0], h[1] + o[1], head_z]], _quat_yaw(0.0))
