@@ -59,8 +59,9 @@ PHASES = (
 
 @dataclass(frozen=True)
 class JumpTask:
-    """One jump over flat steps. The scene is a height profile: ``start_height`` before
-    the first step, then each step ``(x, height)`` raises the surface from x onward."""
+    """One jump over flat steps. The scene is a height profile: ``floor_height`` (default:
+    ``start_height``) before the first step, then each step ``(x, height)`` raises the surface
+    from x onward."""
 
     name: str
     start_height: float  # surface the robot starts on [m]
@@ -70,6 +71,12 @@ class JumpTask:
     start_base_x: float  # base x at the start [m]
     friction_start: float  # friction of the start surface (combined with the foot by multiplying)
     friction_target: float  # friction of the landing surface
+    floor_height: float | None = None  # surface before the first step [m]; None = start_height
+    start_x: tuple[float, float] | None = None  # x range of the start surface (jump 2: the box) [m]; None = unlimited
+    start_joints: tuple[float, float, float, float] | None = None  # front thigh/calf, rear thigh/calf [rad]; None = default
+    step_names: tuple[str, ...] = ("box", "platform")  # name of each step's surface (for checks and plots)
+    head_wall_x: float | None = None  # x of the wall the head must keep away from (head_wall_clearance) [m]
+    end_base_x_guess: float | None = None  # final base x for the initial guess [m]; None = middle of the target
 
 
 def ground_to_box_task(start_distance: float = 0.45) -> JumpTask:
@@ -95,7 +102,56 @@ def ground_to_box_task(start_distance: float = 0.45) -> JumpTask:
         start_base_x=box_front - start_distance,
         friction_start=C.GROUND_FRICTION,
         friction_target=C.BOX_FRICTION,
+        head_wall_x=C.PLATFORM_FRONT_X,
     )
+
+
+def box_to_platform_task(box_gap: float, start_pose: tuple[float, float, tuple[float, float, float, float]]) -> JumpTask:
+    """Jump 2 from the box onto the platform, with the box ``box_gap`` [m] before the platform face.
+
+    The scene: ground (0 m), the box top (0.25 m) from the box's front face, the platform top
+    (0.5 m) from the platform face. The optimizer treats a gap behind the box as filled up to
+    the box top: every robot part then stays above box height there, which is never less
+    safe than the real gap. The feet may only stand on the real box (``start_x``), and the
+    checks (``physics_check``, MuJoCo) use the real gap. The robot starts standing still on
+    the box, in the pose jump 1 ends in, which moves with the box.
+
+    Args:
+        box_gap: distance from the box's back face to the platform face [m].
+        start_pose: (base x measured from the box's front face [m], base pitch
+            [rad], side-view joints (front thigh, front calf, rear thigh, rear calf) [rad]),
+            from ``jump1_end_pose``.
+    """
+    box_back = C.PLATFORM_FRONT_X - box_gap
+    box_front = box_back - C.BOX_SIZE[0]
+    from_front, _pitch, joints = start_pose
+    return JumpTask(
+        name="box_to_platform",
+        start_height=C.BOX_SIZE[2],
+        steps=((box_front, C.BOX_SIZE[2]), (C.PLATFORM_FRONT_X, C.PLATFORM_SIZE[2])),
+        target_x=(C.PLATFORM_FRONT_X, C.PLATFORM_FRONT_X + C.PLATFORM_CLEAR_DEPTH),
+        target_height=C.PLATFORM_SIZE[2],
+        start_base_x=box_front + from_front,
+        friction_start=C.BOX_FRICTION,
+        friction_target=C.GROUND_FRICTION,
+        floor_height=0.0,
+        start_x=(box_front, box_back),
+        start_joints=tuple(joints),
+        end_base_x_guess=C.PLATFORM_FRONT_X + 0.3,
+    )
+
+
+def jump1_end_pose(reference_path) -> tuple[float, float, tuple[float, float, float, float]]:
+    """Where jump 1 ends, relative to the box: (base x from the box's front face [m], pitch [rad],
+    side-view joints [rad]). Read from a jump-1 reference file (planned for the nominal box)."""
+    from go2_box_climb.common.formats import JumpReference
+
+    ref = JumpReference.load(str(reference_path))
+    qx, qy, qz, qw = ref.base_quat[-1]
+    q = ref.joint_pos[-1]
+    box_front = C.BOX_TARGET_POS[0] - C.BOX_SIZE[0] / 2
+    return float(ref.base_pos[-1, 0] - box_front), float(2 * np.arctan2(qy, qw)), (float(q[4]), float(q[8]),
+                                                                                   float(q[6]), float(q[10]))
 
 
 @dataclass(frozen=True)
@@ -193,8 +249,8 @@ def terrain_height(x, task: JumpTask, xp=ca, width=0.008, lead=0.025):
     every robot shape keeps (``body_clearance``) nothing clips a corner; ``physics_check``
     confirms this with the exact, sharp edges.
     """
-    h = task.start_height
-    prev = task.start_height
+    h = task.start_height if task.floor_height is None else task.floor_height
+    prev = h
     for x_step, height in task.steps:
         h = h + (height - prev) * 0.5 * (1.0 + xp.tanh((x - (x_step - lead)) / (2.0 * width)))
         prev = height
@@ -226,6 +282,7 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
           "target": task.friction_target * S.foot_friction * S.friction_margin}  # fmt: skip
     q_default = np.array([C.DEFAULT_JOINT_POS[4], C.DEFAULT_JOINT_POS[8], C.DEFAULT_JOINT_POS[6],
                           C.DEFAULT_JOINT_POS[10]])  # fmt: skip
+    q_start = q_default if task.start_joints is None else np.array(task.start_joints)
     swing_inertia = (robot.thigh_swing_inertia, robot.calf_swing_inertia) * 2
     tau_sat, speed_max = C.EFFORT_LIMIT, C.VELOCITY_LIMIT
     weight = m * GRAVITY
@@ -348,6 +405,8 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
             s = contact_surface(k, leg)
             if s is not None:
                 opti.subject_to(pz == surf[s] + r)
+                if s == "start" and task.start_x is not None:  # on the box, not over its edge
+                    opti.subject_to(opti.bounded(task.start_x[0] + r, px, task.start_x[1] - r))
                 if k > 0 and contact_surface(k - 1, leg) == s:
                     px_prev, _ = foot(k - 1, leg)
                     opti.subject_to(px == px_prev)  # no sliding
@@ -395,10 +454,10 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
             px, pz = foot(k, 1)
             opti.subject_to((px - task.target_x[0]) ** 2 + (pz - task.target_height) ** 2
                             >= (r + S.rear_foot_edge_clearance) ** 2)  # fmt: skip
-        if S.head_wall_clearance > 0 and len(task.steps) > 1:
+        if S.head_wall_clearance > 0 and task.head_wall_x is not None:
             for cx, cz, rad in heads:
                 wx, wz = pm.point_world(bx, bz, X[2, k], cx, cz, ca)
-                opti.subject_to(wx + rad + S.head_wall_clearance <= task.steps[1][0])
+                opti.subject_to(wx + rad + S.head_wall_clearance <= task.head_wall_x)
 
         if k == K - 1:
             continue
@@ -421,7 +480,7 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
     # --- start: standing still in the default pose ---
     opti.subject_to(base(0)[0] == task.start_base_x)
     opti.subject_to(X[3:6, 0] == 0)
-    opti.subject_to(Q[:, 0] == ca.DM(q_default))
+    opti.subject_to(Q[:, 0] == ca.DM(q_start))
     opti.subject_to(QD[:, 0] == 0)
     # --- end: standing still (no speed, no acceleration) with all feet inside the landing surface ---
     opti.subject_to(X[3:6, K - 1] == 0)
@@ -441,11 +500,11 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
 
     # --- initial guess: stand, rise along an arc, stand on the target ---
     s_lin = np.linspace(0.0, 1.0, K)
-    x_end = 0.5 * (task.target_x[0] + task.target_x[1]) - 0.08
+    x_end = 0.5 * (task.target_x[0] + task.target_x[1]) - 0.08 if task.end_base_x_guess is None else task.end_base_x_guess
     z0 = task.start_height + 0.31
     opti.set_initial(X[0, :], task.start_base_x + (x_end - task.start_base_x) * s_lin)
     opti.set_initial(X[1, :], z0 + (task.target_height - task.start_height) * s_lin + 0.12 * np.sin(np.pi * s_lin))
-    opti.set_initial(Q, np.tile(q_default[:, None], (1, K)))
+    opti.set_initial(Q, np.tile(q_start[:, None], (1, K)))
     opti.set_initial(QD, 0)
     opti.set_initial(QDD, 0)
     f_guess = np.zeros((4, K - 1))

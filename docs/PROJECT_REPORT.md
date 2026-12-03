@@ -50,7 +50,7 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policy (basic scene) _(empty for now)_ |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
 | `go2_box_climb/skills/push_mppi/` | MPPI pusher _(empty for now)_ |
-| `go2_box_climb/skills/jump/to/` | Jump trajectory optimization (side-view model, CasADi + IPOPT), an independent physics check, a MuJoCo check (Go2 built from the same USD), conversion to `JumpReference`, plots and animation; runs on a laptop, no Isaac Sim needed |
+| `go2_box_climb/skills/jump/to/` | Jump trajectory optimization (side-view model, CasADi + IPOPT), an independent physics check, a MuJoCo check (Go2 built from the same USD), conversion to `JumpReference`, plots and animation, and the box-position study for jump 2 (`box_gap.py`); runs on a laptop, no Isaac Sim needed |
 | `go2_box_climb/skills/jump/` | Jump skills: `jump_from_tracking/`, `jump_from_scratch/` (run the trained jump policies) _(empty for now)_ |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
@@ -337,7 +337,8 @@ jump policy (4.4) learns to follow. Jump 1 (ground → box) is released in two
 versions: the original, `references/jump_ground_to_box.npz`, and the edge-clearance version,
 `references/jump_ground_to_box_edge_clearance.npz`, with more room for the rear calves and
 the head (its own part below). The numbers in this section are for the original unless it
-says otherwise. Jump 2 (box → platform) is not started.
+says otherwise. Jump 2 (box → platform) is in progress: the box position it needs is
+found (below); its reference is not released yet.
 
 **Exact dimensions used.** Nothing is typed in by hand. The robot comes from the
 simulator's Go2 USD (rule 13), and the scene from `common/constants.py`, the same
@@ -745,6 +746,71 @@ What this means:
   foot friction 0.6 and below, and the rear calves touch the box when the trunk is 5–10%
   lighter. To be checked in Isaac Sim: calf touch rate, foot slip and success rate.
 
+**Jump 2: where the box should stand.** Before planning jump 2 (box → platform) its
+starting point has to be fixed: how far from the platform face the push skill (4.5) should
+leave the box. Jump 2 starts where jump 1 ends, standing on the box in jump 1's final pose,
+which moves with the box (`jump1_end_pose`, from `references/jump_ground_to_box_edge_clearance.npz`).
+The platform never moves. So the gap between box and platform sets how much room the robot has.
+
+*How it was found* (`box_gap.py`, `scripts/jump/box_gap_study.py`). For each gap from 0
+to 15 cm, jump 2 is planned again with the jump-1 methods, and then checked twice:
+- *In the plan, exactly:* the smallest distance from every robot part (trunk, head, hips,
+  thighs, calves, feet in the air) to the edges and faces of the box and the platform.
+  Top surfaces are left out, because feet stand there on purpose.
+- *In MuJoCo physics,* with the box really standing at that gap: any contact other than a
+  foot standing on a flat top counts (a calf on an edge, a foot against a face, the trunk
+  or head anywhere). This is done nominally and under four disturbances: trunk mass −5%
+  and +5%, the robot starting 2 cm closer to the platform, and foot friction 0.8.
+
+*Planner settings used for jump 2 so far:* those of jump 1's edge-clearance version, with more
+room for the rear legs at the platform edge (rear feet land 22 cm onto the platform, rear
+calves 9 cm and rear feet 15 cm from its edge in flight) and the head 3.5 cm from every
+surface. With jump 1's own values, the rear calves brushed the platform edge in MuJoCo at
+every gap. *In the planner the gap is treated as filled up to the box top:* every robot part
+then stays above box height there, which can only be more careful. The feet may stand only on
+the real box, and both checks use the real gap.
+
+![Jump 2: clearances and MuJoCo results for each box gap](figures/jump_box_to_platform_box_gap_study.png)
+
+*Left: the smallest distance to an edge or face in the plan (solid), and between the head
+and the platform in MuJoCo (dashed: nominal; dotted: the worst of the 5 cases). Right: each
+MuJoCo case. The shaded band is the recommended gap.*
+
+| Gap | Head to platform: plan / MuJoCo / worst case | Front feet to box back edge (plan) | MuJoCo: cases that land (of 5) | Unplanned contacts in MuJoCo |
+| --- | --- | --- | --- | --- |
+| 0 cm (flush) | 3.7 / 3.7 / 1.8 cm | 15.4 cm | 4 | rear calves on the platform edge in all 4 that land (30–155 ms) |
+| 2.5 cm | 2.6 / 2.8 / 1.2 cm | 14.1 cm | 4 | calves on the platform edge in 3 |
+| 5 cm | 2.3 / 2.3 / 2.1 cm | 12.2 cm | 4 | head hits the platform (trunk −5%); calves in 2 |
+| 7.5 cm | 2.6 / 2.4 / 2.2 cm | 13.8 cm | 4 | head hits the platform (trunk −5%); calves in 2 |
+| **8.75 cm** | **3.5 / 3.3 / 0.3 cm** | 13.6 cm | **5** | rear calves 15 ms (nominal) |
+| **10 cm** | **4.4 / 4.2 / 1.3 cm** | 13.4 cm | **5** | calves 50–55 ms (trunk −5%); none in the other 4 |
+| **11.25 cm** | **5.4 / 5.1 / 2.2 cm** | 13.5 cm | **5** | rear calves 25 ms (nominal) |
+| 12.5 cm | 6.3 / 6.3 / 3.2 cm | 13.3 cm | 4 | none when it lands; fails at foot friction 0.8 |
+| 15 cm | 8.2 / 8.2 / 8.2 cm | 12.8 cm | 3 | fails at trunk −5% and foot friction 0.8 |
+
+(Worst case: the smallest head distance among the cases that land.)
+
+What this means:
+- *Too close (0–7.5 cm):* the head is beside the platform face while the robot crouches on
+  the box. There it has only 2–4 cm. In MuJoCo a slightly lighter trunk lets the head hit the
+  platform (5 and 7.5 cm), and the rear calves brush the platform edge in most runs.
+- *Too far (12.5 cm and more):* the head has plenty of room, but the jump gets longer and
+  faster (take-off 1.70–1.74 m/s forward, against 1.67 m/s at 10 cm). The simulated robot follows it
+  less well: with less friction or a lighter trunk it lands short and falls back against the
+  platform.
+- *Recommended: the box's back face 10 cm in front of the platform face* (box center at
+  x = 1.60 m instead of 1.70 m), with a tolerance of about ±1.25 cm. In that band every
+  disturbance case lands, the head stays clear, and the front feet stay more than 13 cm
+  from the box's back edge. Short calf touches on the platform edge (15–55 ms) remain in some
+  runs; the jump-2 plan itself is the next step.
+- *Not decided here:* where the box should stand is a shared contract (`BOX_TARGET_POS` and
+  `BOX_GAP_RANGE` in `common/constants.py`, now flush and 0–15 cm). Changing it needs the
+  team leader's approval, the push skill (4.5) to aim for it, and the jump policies (4.4)
+  to train around it. Jump 1 is not affected: it moves with the box, and a gap only gives its
+  head more room.
+- *Limits:* MuJoCo with a simple controller, not Isaac Sim, and one plan per gap. A
+  trained policy may tolerate other gaps.
+
 **How to run.** It needs CasADi, matplotlib and the USD library, plus MuJoCo and a
 video encoder for the MuJoCo check (`pip install casadi matplotlib usd-core mujoco
 imageio-ffmpeg`), but not Isaac Sim. It runs on any computer.
@@ -760,7 +826,8 @@ python scripts/jump/replay_mujoco.py --viewer            # also loop it in MuJoC
 python scripts/jump/simulate_mujoco.py                   # run the plan in MuJoCo (3 controllers, box 0.075 m from the platform) + figure + MP4 videos
 python scripts/jump/simulate_mujoco.py --gap 0           # another box-platform gap [m]; --version original for the old plan
 python scripts/jump/simulate_mujoco.py --viewer          # also watch it in MuJoCo's 3D window
-python -m pytest -q tests/test_jump_to.py                # leg math, scene, physics check, full solves, MuJoCo (~65 s)
+python scripts/jump/box_gap_study.py --figures           # jump 2: plan + MuJoCo check for every box gap (~10 min, all cores)
+python -m pytest -q tests/test_jump_to.py                # leg math, scene, physics check, full solves, MuJoCo (~4 min)
 ```
 Every planning run prints the physics check. Without Isaac Lab, `robot_params.py`
 reads the Go2 USD from the Isaac Sim 6.0 asset server address that Isaac Lab itself
@@ -779,9 +846,10 @@ uses.
   `constants.py`, plus the export of the real visual meshes.
 - `mujoco_replay.py`: kinematic replay with the real meshes, the 3D check, and the videos.
 - `mujoco_sim.py`: the motor contract, the three controllers, the jump rules and the video.
+- `box_gap.py`: the jump-2 box-position study (edge clearances in the plan, contacts in MuJoCo).
 
 Also `scripts/jump/plan_jump.py`, `scripts/jump/replay_mujoco.py`,
-`scripts/jump/simulate_mujoco.py` and `tests/test_jump_to.py`.
+`scripts/jump/simulate_mujoco.py`, `scripts/jump/box_gap_study.py` and `tests/test_jump_to.py`.
 
 ### 4.4 Jump policies (TO-guided RL and RL from scratch)
 _Not started._

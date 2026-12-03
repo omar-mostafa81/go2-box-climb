@@ -259,3 +259,53 @@ def test_reference_has_the_shared_format(solution):
     np.testing.assert_allclose(np.diff(ref.t)[:-1], C.POLICY_DT)
     assert ref.foot_contact[0].all() and ref.foot_contact[-1].all()
     np.testing.assert_allclose(ref.joint_pos[0], C.DEFAULT_JOINT_POS, atol=1e-9)  # starts in the default pose
+
+
+# ---------------------------------------------------------------------------------------
+# Jump 2 (box -> platform): scene with a gap behind the box, start where jump 1 ends
+# ---------------------------------------------------------------------------------------
+
+JUMP1_FILE = "references/jump_ground_to_box_edge_clearance.npz"
+
+
+def test_jump2_starts_where_jump1_ends():
+    from go2_box_climb.common.formats import JumpReference
+    from go2_box_climb.skills.jump.to.optimizer import box_to_platform_task, jump1_end_pose
+
+    pose = jump1_end_pose(JUMP1_FILE)
+    ref = JumpReference.load(JUMP1_FILE)
+    for gap in (0.0, 0.10):
+        task = box_to_platform_task(gap, pose)
+        box_front = C.PLATFORM_FRONT_X - gap - C.BOX_SIZE[0]
+        assert task.start_x == pytest.approx((box_front, box_front + C.BOX_SIZE[0]))
+        # the robot stands on the box where jump 1 left it, carried along with the box
+        assert task.start_base_x == pytest.approx(ref.base_pos[-1, 0] - gap)
+        np.testing.assert_allclose(task.start_joints, ref.joint_pos[-1, [4, 8, 6, 10]])
+
+
+def test_jump2_checks_use_the_real_gap():
+    """The optimizer may fill the gap (it only makes it more careful), the exact check must not."""
+    from go2_box_climb.skills.jump.to.optimizer import box_to_platform_task, jump1_end_pose
+    from go2_box_climb.skills.jump.to.physics_check import _rectangles
+
+    task = box_to_platform_task(0.10, jump1_end_pose(JUMP1_FILE))
+    rects = {name: (x0, x1, top) for name, x0, x1, top in _rectangles(type("Sol", (), {"task": task})())}
+    assert rects["box"] == pytest.approx((1.30, 1.90, C.BOX_SIZE[2]))  # ends at its back face: a 10 cm gap follows
+    assert rects["platform"][0] == C.PLATFORM_FRONT_X and rects["ground"][2] == 0.0
+
+
+def test_jump2_plan_keeps_its_room(robot):
+    """Jump 2 at the recommended 10 cm gap: physical, and nothing near the box's or platform's edges."""
+    pytest.importorskip("casadi")
+    from go2_box_climb.skills.jump.to.box_gap import JUMP2_STUDY_SETTINGS, edge_clearances
+    from go2_box_climb.skills.jump.to.optimizer import box_to_platform_task, jump1_end_pose, solve_jump
+    from go2_box_climb.skills.jump.to.physics_check import check_jump
+
+    sol = solve_jump(box_to_platform_task(0.10, jump1_end_pose(JUMP1_FILE)), robot, JUMP2_STUDY_SETTINGS)
+    assert sol.status == "solved"
+    report = check_jump(sol, robot, JUMP2_STUDY_SETTINGS)
+    assert report.worst_overlap <= 0.0, report.worst_overlap_part
+    assert report.torque_curve_use <= 0.9 + 1e-3 and report.friction_use <= 0.8 + 1e-3
+    room = edge_clearances(sol, robot)
+    assert room[("head/trunk", "platform")] >= 0.03
+    assert min(room[("front legs", "box back")], room[("rear legs", "platform")], room[("front legs", "platform")]) >= 0.05

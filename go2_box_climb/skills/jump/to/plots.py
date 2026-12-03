@@ -96,8 +96,8 @@ def _x_range(sol: JumpSolution) -> tuple[float, float]:
 def _draw_scene(ax, sol: JumpSolution, x_max: float):
     """Ground and the steps (for jump 1: the box and the platform behind it), side view."""
     task = sol.task
-    ax.axhline(task.start_height, color=AXIS, linewidth=1.2, zorder=1)
-    names = ("box", "platform") if task.name == "ground_to_box" else ("",) * len(task.steps)
+    ax.axhline(task.start_height if task.floor_height is None else task.floor_height, color=AXIS, linewidth=1.2, zorder=1)
+    names = task.step_names
     fills = (BOX_FILL, PLATFORM_FILL)
     for i, (x0, top) in enumerate(task.steps):
         x1 = task.steps[i + 1][0] if i + 1 < len(task.steps) else x_max

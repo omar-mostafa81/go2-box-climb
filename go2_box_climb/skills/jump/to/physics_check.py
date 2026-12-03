@@ -30,6 +30,7 @@ class PhysicsReport:
     torque_curve_where: str
     max_joint_speed: float  # [rad/s]
     friction_use: float  # largest |forward force| / (friction coefficient x vertical force)
+    closest: dict = None  # {(robot part, object): (smallest gap [m], time [s])}; feet touching on purpose left out
 
     def lines(self) -> list[str]:
         return [
@@ -41,15 +42,15 @@ class PhysicsReport:
 
 
 def _rectangles(sol: JumpSolution):
-    """The scene as rectangles (name, x0, x1, top): the ground, then one per step.
-
-    Each step reaches from its front face to +inf (the next, higher step covers the rest),
-    which is the same solid as box + platform side by side.
-    """
+    """The scene as rectangles (name, x0, x1, top): the ground, then the box and the platform."""
     task = sol.task
-    names = ("box", "platform") if task.name == "ground_to_box" else tuple(f"step {i}" for i in range(len(task.steps)))
-    rects = [("ground", -np.inf, np.inf, task.start_height)]
-    rects += [(names[i], x0, np.inf, top) for i, (x0, top) in enumerate(task.steps)]
+    floor = task.start_height if task.floor_height is None else task.floor_height
+    rects = [("ground", -np.inf, np.inf, floor)]
+    for name, (x0, top) in zip(task.step_names, task.steps):
+        # each step reaches to +inf (the higher one behind covers the rest), except a box the
+        # robot starts on (jump 2): it ends at its back face, and a gap may follow
+        x1 = task.start_x[1] if (name == "box" and task.start_x is not None) else np.inf
+        rects.append((name, x0, x1, top))
     return rects
 
 
@@ -70,6 +71,7 @@ def check_jump(sol: JumpSolution, robot: JumpRobotParams, settings: JumpSettings
     hx, hz = robot.trunk_half_size
     outline = [(x, z) for x in np.linspace(-hx, hx, 9) for z in (-hz, hz)] + [(-hx, 0.0), (hx, 0.0)]
     worst, where = -np.inf, ""
+    closest = {}
 
     def test(cx, cz, radius, part, t):
         nonlocal worst, where
@@ -77,6 +79,9 @@ def check_jump(sol: JumpSolution, robot: JumpRobotParams, settings: JumpSettings
             d = _circle_overlap(cx, cz, radius, x0, x1, top)
             if d > worst:
                 worst, where = d, f"{part} into {name} at t={t:.2f} s"
+            key = (part, name)
+            if key not in closest or -d < closest[key][0]:
+                closest[key] = (-d, t)
 
     K = len(sol.t)
     for k in range(K - 1):
@@ -126,6 +131,7 @@ def check_jump(sol: JumpSolution, robot: JumpRobotParams, settings: JumpSettings
         torque_curve_where=f"{joint}, {sol.torques[k, j]:.1f} N m at {speed[k, j]:.1f} rad/s, t={sol.t[k]:.2f} s",
         max_joint_speed=float(np.abs(speed).max()),
         friction_use=float(friction),
+        closest=closest,
     )
 
 

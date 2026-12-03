@@ -282,17 +282,24 @@ def _judge(r: SimResult, sol: JumpSolution):
         r.success, r.reason = False, f"fell over (tilt {np.degrees(r.tilt.max()):.0f} deg) at t = {r.t[k]:.2f} s"
     else:
         window = r.t >= r.t[-1] - C.JUMP_SUCCESS_SETTLE_S
-        box_top = r.box_pos[window, 2] + C.BOX_SIZE[2] / 2
-        on_top = np.abs(r.feet[window, :, 2] - (box_top[:, None] + _foot_radius())) < C.JUMP_FOOT_ON_SURFACE_TOL
-        inside = np.abs(r.feet[window, :, 0] - r.box_pos[window, None, 0]) < box_half
+        if sol.task.name == "ground_to_box":  # the target is the box, which can move
+            top = r.box_pos[window, 2] + C.BOX_SIZE[2] / 2
+            inside = np.abs(r.feet[window, :, 0] - r.box_pos[window, None, 0]) < box_half
+            target = "box"
+        else:  # the platform: fixed, its usable top is target_x
+            top = np.full(int(window.sum()), sol.task.target_height)
+            x = r.feet[window, :, 0]
+            inside = (x > sol.task.target_x[0]) & (x < sol.task.target_x[1])
+            target = "platform"
+        on_top = np.abs(r.feet[window, :, 2] - (top[:, None] + _foot_radius())) < C.JUMP_FOOT_ON_SURFACE_TOL
         checks = {
-            "all feet on the box top": bool((on_top & inside).all()),
+            f"all feet on the {target} top": bool((on_top & inside).all()),
             "upright (tilt < 20 deg)": bool((r.tilt[window] < C.JUMP_SUCCESS_MAX_TILT).all()),
             "still (speed < 0.2 m/s)": bool((r.base_speed[window] < C.JUMP_SUCCESS_MAX_SPEED).all()),
         }
         r.info["checks"] = checks
         r.success = all(checks.values())
-        r.reason = "landed and settled on the box" if r.success else "not settled: " + ", ".join(
+        r.reason = f"landed and settled on the {target}" if r.success else "not settled: " + ", ".join(
             k for k, ok in checks.items() if not ok)  # fmt: skip
     r.info.update(
         max_tilt_deg=float(np.degrees(r.tilt.max())),
