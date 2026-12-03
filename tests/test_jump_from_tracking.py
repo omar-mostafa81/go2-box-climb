@@ -72,10 +72,13 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (
     LEG_BODIES,
     REAR_FEET,
     MotionLog,
+    TakeOffLog,
     calf_edge_clearance,
     forward_of,
     inside_near_edge,
     motion_summary,
+    reference_take_off,
+    take_off_summary,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.observation import OBS_DIM, OBS_SLICES, jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import (
@@ -702,6 +705,69 @@ def test_motion_log():
     assert slid == pytest.approx([0.03, 0.0, 0.0, 0.0], abs=1e-6)
     assert moved == pytest.approx([0.03, 0.0, 0.04, 0.0], abs=1e-6)
     assert all(math.isnan(r[f"{f}_slide_m"][1]) for f in ("fl", "fr", "rl", "rr"))  # robot 1 never landed
+
+
+def test_take_off_log():
+    log = TakeOffLog(torch.tensor([0.0, math.pi / 2]), until=0.32)  # robot 0 faces +x, robot 1 faces +y
+
+    def step(time, active, z, vel, lift):
+        log.update(torch.tensor(active), torch.full((2,), time), torch.tensor(z), torch.tensor(vel), torch.tensor(lift))
+
+    step(0.1, [True, True], [0.30, 0.30], [[0.5, 0.0, 1.0], [0.0, 0.5, 0.5]], [[-0.3, -0.3], [-0.3, -0.3]])
+    step(0.2, [True, True], [0.45, 0.40], [[1.5, 0.0, 2.0], [0.0, 1.0, 0.4]], [[0.05, -0.02], [-0.1, -0.1]])
+    # robot 1 finished: not counted
+    step(0.3, [True, False], [0.50, 0.90], [[1.4, 0.0, 1.0], [0.0, 9.0, 9.0]], [[0.08, 0.03], [0.5, 0.5]])
+    # after `until`: not counted
+    step(0.35, [True, True], [0.90, 0.90], [[0.0, 0.0, 5.0], [0.0, 0.0, 5.0]], [[0.5, 0.5], [0.5, 0.5]])
+    r = {k: v.tolist() for k, v in log.results().items()}
+    assert r["take_off_up_mps"] == pytest.approx([2.0, 0.5])
+    assert r["take_off_forward_mps"] == pytest.approx([1.5, 0.5], abs=1e-6)  # along each start heading
+    assert r["take_off_t_s"] == pytest.approx([0.2, 0.1])
+    assert r["base_peak_m"] == pytest.approx([0.5, 0.4])
+    assert r["rear_feet_peak_m"] == pytest.approx([0.03, -0.1])  # the lower rear foot counts
+    never = TakeOffLog(torch.zeros(1), until=0.3).results()
+    assert all(math.isnan(v.item()) for v in never.values())
+
+
+def test_reference_take_off():
+    t = np.round(np.arange(0.0, 1.0 + 1e-9, 0.02), 6)
+    z = np.where(t <= 0.5, 0.3 + t, 0.8)  # up at 1 m/s until 0.5 s, then level at 0.8 m
+    contact = np.ones((len(t), 4), dtype=bool)
+    contact[(t > 0.2) & (t < 0.6)] = False  # flight 0.2-0.6 s: landing at 0.6 s, counted up to 0.7 s
+    ref = JumpReference(
+        t=t,
+        base_pos=np.stack([2.0 * t, np.zeros_like(t), z], axis=1),  # forward at 2 m/s
+        base_quat=np.tile([0.0, 0.0, 0.0, 1.0], (len(t), 1)),
+        joint_pos=np.tile(C.DEFAULT_JOINT_POS, (len(t), 1)),
+        foot_contact=contact,
+    )
+    r = reference_take_off(ReferenceTrack(ref, jump="ground_to_box"), "ground_to_box", foot_radius=0.02)
+    assert r["take_off_up_mps"] == pytest.approx(1.0, abs=1e-4)
+    assert r["take_off_forward_mps"] == pytest.approx(2.0, abs=1e-4)
+    assert 0.0 <= r["take_off_t_s"] < 0.5
+    assert r["base_peak_m"] == pytest.approx(0.8, abs=1e-6)
+    # level body at the default pose: the lower rear foot is a fixed distance below the base
+    q = torch.as_tensor(C.DEFAULT_JOINT_POS, dtype=torch.float64).unsqueeze(0)
+    below = foot_positions_base(q)[0, list(REAR_FEET), 2].min().item()
+    top = C.BOX_TARGET_POS[2] + C.BOX_SIZE[2] / 2
+    assert r["rear_feet_peak_m"] == pytest.approx(0.8 + below - top - 0.02, abs=1e-5)
+
+
+def test_take_off_summary():
+    rows = [
+        {"take_off_up_mps": up, "take_off_forward_mps": 1.0, "take_off_t_s": 0.5, "base_peak_m": 0.6,
+         "rear_feet_peak_m": lift}
+        for up, lift in ((1.5, -0.02), (1.7, 0.04), (math.nan, math.nan))
+    ]  # fmt: skip
+    plan = {"take_off_up_mps": 1.87, "take_off_forward_mps": 1.4, "take_off_t_s": 0.54, "base_peak_m": 0.65,
+            "rear_feet_peak_m": 0.08}  # fmt: skip
+    lines = take_off_summary(rows, plan)
+    assert len(lines) == 2
+    assert "(2 attempts" in lines[0]  # the nan row is skipped
+    assert "largest upward base speed 1.60 m/s (1.50 to 1.70; plan 1.87)" in lines[0]
+    assert "above the target top 1.00 cm (-2.00 to 4.00; plan 8.00)" in lines[1]
+    assert lines[1].endswith("both rear feet above the top at once in 1/2")
+    assert take_off_summary(rows[2:]) == []
 
 
 def test_knee_positions():

@@ -39,7 +39,17 @@
    horizontal path between consecutive steps with the foot down) [m], and how far it ended up
    from where it first touched (straight line) [m]. Moving more in all than it slid means the
    foot was lifted and set down again (a step), not that it slipped.
+
+7. Take-off and flight height (TakeOffLog). Is the jump as strong as the plan's? Measured up
+   to TAKE_OFF_MARGIN_S after the reference's landing: the largest upward base speed [m/s]
+   (a jump's upward speed is largest at take-off), the forward base speed at that moment
+   along the start heading [m/s] and when it happened [s], the highest base height [m], and
+   the highest point of the LOWER rear foot's bottom above the target top [m] (above 0: both
+   rear feet were above the top at the same moment, which a landing on the top needs).
+   ``reference_take_off`` measures the same for the plan itself, so the two can be compared.
 """
+
+import math
 
 import numpy as np
 import torch
@@ -48,7 +58,8 @@ from go2_box_climb.common import constants as C
 from go2_box_climb.common.formats import FEET
 
 from .jump_math import quat_rotate_inverse
-from .reference import check_jump
+from .kinematics import foot_positions
+from .reference import ReferenceTrack, check_jump
 
 #: Indices of the rear feet (RL, RR) in FEET order.
 REAR_FEET = (FEET.index("RL"), FEET.index("RR"))
@@ -60,6 +71,10 @@ SHIFT_GROUPS = (-0.05, 0.05)
 #: Between the calm leg (about 0.4 rad, mostly the touch-down itself) and the kicking leg (about
 #: 1.2 rad) of the policy that showed the one-sided kick.
 KICK_THRESHOLD = 0.8
+
+#: Take-off and flight height count up to this long after the reference's landing [s], so a
+#: jump that comes a little late still counts, but later climbing moves do not.
+TAKE_OFF_MARGIN_S = 0.1
 
 #: The legs above the feet (Go2 body names): (front pair, rear pair), thigh and calf of each leg.
 LEG_BODIES = (("FL_thigh", "FL_calf", "FR_thigh", "FR_calf"), ("RL_thigh", "RL_calf", "RR_thigh", "RR_calf"))
@@ -225,6 +240,98 @@ class MotionLog:
             "rr_calf_clear_m": clear[:, 1],
             **feet,
         }
+
+
+class TakeOffLog:
+    """7. Take-off and flight height for N robots, one attempt each, up to ``until`` (reference time).
+
+    Only new tensors are made (no in-place changes), like MotionLog.
+    """
+
+    def __init__(self, start_yaw: torch.Tensor, until: float):
+        """start_yaw: (N,) robot heading at the start [rad]; until: last reference time that counts [s]."""
+        low = torch.full_like(start_yaw, -math.inf)
+        nan = torch.full_like(start_yaw, math.nan)
+        self.start_yaw, self.until = start_yaw, until
+        self.up_speed, self.height, self.rear_lift = low, low, low
+        self.forward_speed, self.when = nan, nan
+
+    def update(
+        self,
+        active: torch.Tensor,
+        time: torch.Tensor,
+        base_z: torch.Tensor,
+        base_vel: torch.Tensor,
+        rear_lift: torch.Tensor,
+    ) -> None:
+        """One control step. active: (N,) bool, the robot is still in its counted attempt; time: (N,)
+        reference time [s]; base_z: (N,) base height [m]; base_vel: (N, 3) base velocity [m/s], z up;
+        rear_lift: (N, 2) bottom of each rear foot (RL, RR) above the target top [m]."""
+        now = active & (time <= self.until)
+        up = base_vel[:, 2]
+        faster = now & (up > self.up_speed)
+        self.up_speed = torch.where(faster, up, self.up_speed)
+        self.forward_speed = torch.where(faster, forward_of(base_vel[:, :2], self.start_yaw), self.forward_speed)
+        self.when = torch.where(faster, time, self.when)
+        self.height = torch.where(now, torch.maximum(self.height, base_z), self.height)
+        lower = rear_lift.min(dim=-1).values  # both rear feet are at least this high
+        self.rear_lift = torch.where(now, torch.maximum(self.rear_lift, lower), self.rear_lift)
+
+    def results(self) -> dict[str, torch.Tensor]:
+        """(N,) per-robot values, named like the columns of the motion log (nan: never counted)."""
+
+        def finite(x: torch.Tensor) -> torch.Tensor:
+            return torch.where(torch.isinf(x), torch.full_like(x, math.nan), x)
+
+        return {
+            "take_off_up_mps": finite(self.up_speed),
+            "take_off_forward_mps": self.forward_speed,
+            "take_off_t_s": self.when,
+            "base_peak_m": finite(self.height),
+            "rear_feet_peak_m": finite(self.rear_lift),
+        }
+
+
+def reference_take_off(track: ReferenceTrack, jump: str, foot_radius: float) -> dict[str, float]:
+    """The TakeOffLog measures of the plan itself, in the nominal scene it is planned for (box flush,
+    centered, square). The plan has no velocities: its base velocity is the time derivative of its
+    path (numpy.gradient); the rear feet come from forward kinematics (kinematics.py)."""
+
+    def cpu(x: torch.Tensor) -> torch.Tensor:
+        return x.detach().cpu().double()
+
+    t, pos = cpu(track.t), cpu(track.base_pos)
+    vel = torch.as_tensor(np.gradient(pos.numpy(), t.numpy(), axis=0))
+    feet = foot_positions(pos, cpu(track.base_quat), cpu(track.joint_pos))
+    box = torch.tensor([C.BOX_TARGET_POS], dtype=torch.float64).expand(len(t), 3)
+    lift = feet[:, list(REAR_FEET), 2] - target_top(jump, box) - foot_radius
+    log = TakeOffLog(cpu(track.start_yaw).reshape(1), until=track.landing_time + TAKE_OFF_MARGIN_S)
+    on = torch.ones(1, dtype=torch.bool)
+    for k in range(len(t)):
+        log.update(on, t[k : k + 1], pos[k : k + 1, 2], vel[k : k + 1], lift[k : k + 1])
+    return {key: float(v[0]) for key, v in log.results().items()}
+
+
+def take_off_summary(rows: list[dict], reference: dict[str, float] | None = None) -> list[str]:
+    """Printable lines from the TakeOffLog columns of the motion-log rows; reference: ``reference_take_off``."""
+    rows = [r for r in rows if not np.isnan(r["take_off_up_mps"])]
+    if not rows:
+        return []
+
+    def stat(key: str, unit: str, scale: float = 1.0) -> str:
+        v = np.array([r[key] for r in rows], dtype=float) * scale
+        plan = f"; plan {reference[key] * scale:.2f}" if reference else ""
+        return f"{v.mean():.2f} {unit} ({v.min():.2f} to {v.max():.2f}{plan})"
+
+    above = sum(r["rear_feet_peak_m"] > 0 for r in rows)
+    return [
+        f"Take-off ({len(rows)} attempts, up to {TAKE_OFF_MARGIN_S} s after the planned landing), mean (lowest "
+        f"to highest; plan): largest upward base speed {stat('take_off_up_mps', 'm/s')}, forward speed then "
+        f"{stat('take_off_forward_mps', 'm/s')}, at {stat('take_off_t_s', 's')}",
+        f"Flight height, mean (lowest to highest; plan): highest base {stat('base_peak_m', 'm')}, highest "
+        f"point of the lower rear foot above the target top {stat('rear_feet_peak_m', 'cm', 100.0)}; "
+        f"both rear feet above the top at once in {above}/{len(rows)}",
+    ]
 
 
 def motion_summary(rows: list[dict]) -> list[str]:

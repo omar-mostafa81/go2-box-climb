@@ -14,8 +14,9 @@ so the box-placement study and the sequencer can read it.
     --motion                          also measure, per attempt, the front legs after landing,
                                       the rear feet before take-off, thigh/calf contacts,
                                       where the rear feet land, how close the rear calves
-                                      come to the box edge, and how far the feet slide after
-                                      landing (motion_check.py)
+                                      come to the box edge, how far the feet slide after
+                                      landing, and the take-off speed and flight height next
+                                      to the plan's (motion_check.py)
     --train_box_friction              a check: keep the training's box friction randomization,
                                       print the friction each box really got (read back from
                                       PhysX) and the success per friction band
@@ -120,10 +121,15 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (  # noqa: E402
     LEG_BODIES,
     REAR_FEET,
+    TAKE_OFF_MARGIN_S,
     MotionLog,
+    TakeOffLog,
     calf_edge_clearance,
     inside_near_edge,
     motion_summary,
+    reference_take_off,
+    take_off_summary,
+    target_top,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.reference import PLACEHOLDER_DIR  # noqa: E402
 
@@ -227,6 +233,17 @@ def main():
                 "rear_on_top": feet_on_target(args.jump, feet, box_pos, box_quat, FOOT_RADIUS)[:, rear],
             }
 
+        def take_off_inputs():  # this step's measurements for TakeOffLog.update (env frame)
+            feet_z = _t(robot.data.body_pos_w)[:, feet_bodies, 2] - origins[:, 2:3]
+            box_pos = _t(cmd.box.data.root_pos_w) - origins
+            return {
+                "base_z": _t(robot.data.root_pos_w)[:, 2] - origins[:, 2],
+                "base_vel": _t(robot.data.root_lin_vel_w),
+                "rear_lift": feet_z[:, rear] - target_top(args.jump, box_pos) - FOOT_RADIUS,
+            }
+
+        ref_take_off = reference_take_off(cmd.track, args.jump, FOOT_RADIUS)
+
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if args.checkpoint:
         agent_cfg = JumpTrackPPORunnerCfg().for_jump(args.jump)
@@ -319,12 +336,14 @@ def main():
                     if motion is None:  # after the first step: where the rear feet stand at the start
                         xy0 = m["rear_feet_xy"]
                         motion = MotionLog(xy0, cmd.start_yaw.clone(), cmd.track.front_liftoff_time, u.step_dt)
+                        take_off = TakeOffLog(cmd.start_yaw.clone(), cmd.track.landing_time + TAKE_OFF_MARGIN_S)
                     err = front_leg_errors(_t(robot.data.joint_pos), cmd.final_joint_pos)
                     motion.update(~finished, cmd.time(), landed=cmd.front_landed(), front_err=err, **m)
+                    take_off.update(~finished, cmd.time(), **take_off_inputs())
             if finished.all():
                 break
         if args.motion:
-            res = {**motion_start, **motion.results()}
+            res = {**motion_start, **motion.results(), **take_off.results()}
         for e in range(n):
             o = int(outcome[e])
             name = OUTCOMES[o] if o >= 0 else "not_finished"
@@ -407,7 +426,8 @@ def main():
             writer.writeheader()
             writer.writerows(motion_rows)
         summary["motion_csv"] = str(motion_path)
-        summary["motion"] = motion_summary(motion_rows)
+        summary["reference_take_off"] = ref_take_off
+        summary["motion"] = motion_summary(motion_rows) + take_off_summary(motion_rows, ref_take_off)
     with open(out_dir / f"{prefix}_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     print(f"\n[INFO] {attempts} attempts: " + ", ".join(f"{k} {v:.1%}" for k, v in summary["outcomes"].items()))
