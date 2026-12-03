@@ -25,6 +25,7 @@ conditions (see mdp.JumpReferenceCommand).
 Training aids (switched off by ``eval_mode()``, which play.py and eval.py use, so the
 policy is judged with the shared jump rules only):
     * early stop when the base is more than FAR_FROM_REFERENCE_M from the reference
+    * early stop when the attempt breaks the jump rule (landing.py; mdp.jump_rule_broken)
     * RSI_PROB of the attempts start part-way through the jump (reference state initialization)
     * curriculum: the start/box ranges grow from nominal to the full shared ranges between
       RANDOMIZATION_RAMP_ITERATIONS
@@ -251,6 +252,7 @@ class TerminationsCfg:
     far_from_reference = DoneTerm(
         func=mdp.far_from_reference, params={"command_name": COMMAND, "max_distance": FAR_FROM_REFERENCE_M}
     )
+    jump_rule_broken = DoneTerm(func=mdp.jump_rule_broken, params={"command_name": COMMAND})
 
 
 @configclass
@@ -299,6 +301,7 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
         """Judge with the shared jump rules only (eval.py, play.py): no early stop on drifting from the
         reference, every attempt from the start, full start/box ranges."""
         self.terminations.far_from_reference = None
+        self.terminations.jump_rule_broken = None  # eval.py reports the jump rule per attempt instead
         self.commands.jump_reference.rsi_prob = 0.0
         self.commands.jump_reference.randomization_ramp_steps = None
         self.events.box_material = None  # the shared box friction (stress box_friction checks others)

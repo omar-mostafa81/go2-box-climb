@@ -21,6 +21,7 @@ JUMP_PANELS = [
             "Episode_Termination/fall_tilt",
             "Episode_Termination/time_out",
             "Episode_Termination/far_from_reference",
+            "Episode_Termination/jump_rule_broken",
         ],
     ),
     ("Start/box randomization in use (0 = nominal, 1 = full)", ["Metrics/jump_reference/randomization"]),

@@ -159,6 +159,11 @@ class JumpReferenceCommand(CommandTerm):
         self._update_jump()
         return self.jump.landed
 
+    def jump_broken(self) -> torch.Tensor:
+        """(N,) True once the attempt has broken the jump rule (landing.py)."""
+        self._update_jump()
+        return self.jump.void
+
     def jump_ok(self) -> torch.Tensor:
         """(N,) True once the attempt has made a real jump: all four feet came down on the target top (landing.py)."""
         self._update_jump()
@@ -440,6 +445,19 @@ def far_from_reference(env: ManagerBasedRLEnv, command_name: str, max_distance: 
     ref = reference_term(env, command_name).targets()
     p = _t(env.scene["robot"].data.root_pos_w) - env.scene.env_origins
     return torch.linalg.norm(p - ref.base_pos, dim=-1) > max_distance
+
+
+def jump_rule_broken(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
+    """Training only: the attempt broke the jump rule (landing.py): a step-up or crawl, a hop
+    before the jump, a first touch after the flight off the target top, a leg touching, or the
+    feet not all down within the landing window.
+
+    Such an attempt has lost the success bonus and the landing rewards already; ending it
+    also takes away the tracking rewards it would still collect every step, so breaking the
+    rule stops paying at once. Not used in evaluation, which judges with the shared jump
+    rules only (and reports the jump rule separately).
+    """
+    return reference_term(env, command_name).jump_broken()
 
 
 # =============================================================================

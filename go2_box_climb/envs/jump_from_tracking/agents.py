@@ -27,16 +27,16 @@ class JumpTrackPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         hidden_dims=[512, 256, 128],
         activation="elu",
         obs_normalization=False,  # the skill's exporter (walking_policy.export_checkpoint) needs plain MLPs
-        # Exploration noise (action std) starts at 0.5, not 1.0: with more noise the training robot
-        # behaves unlike the final noise-free policy and almost never earns the success bonus.
-        distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.5),
+        # Exploration noise (action std) starts at 1.0: with less (0.5, and entropy 0.001) the policy
+        # settled on a jump without the rear-leg tuck and never got its rear feet onto the box.
+        distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=1.0),
     )
     critic = RslRlMLPModelCfg(hidden_dims=[512, 256, 128], activation="elu", obs_normalization=False)
     algorithm = RslRlPpoAlgorithmCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,
-        entropy_coef=0.001,  # small, so the noise can keep shrinking as the policy learns
+        entropy_coef=0.01,  # keeps the noise up, so training keeps trying new motions
         num_learning_epochs=5,
         num_mini_batches=4,
         learning_rate=1.0e-3,
