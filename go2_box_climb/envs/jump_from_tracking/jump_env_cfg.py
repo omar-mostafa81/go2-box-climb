@@ -16,7 +16,8 @@ conditions (see mdp.JumpReferenceCommand).
                   the success bonus and the landing rewards need ONE real jump: a flight from
                   the start surface, every foot first down on the target top
                   (skills/jump/jump_from_tracking/landing.py); feet that touch something do
-                  not slide (feet_planted)
+                  not slide (feet_planted). ``set_rules("landing")`` (train.py --rules) uses
+                  the landing-only rules instead (landing.RULES)
     training      PPO with left-right mirrored copies of every sample (agents.py,
                   skills/jump/jump_from_tracking/mirror.py)
     episode end   success (held JUMP_SUCCESS_SETTLE_S), fall (trunk/head contact or tilt
@@ -25,7 +26,8 @@ conditions (see mdp.JumpReferenceCommand).
 Training aids (switched off by ``eval_mode()``, which play.py and eval.py use, so the
 policy is judged with the shared jump rules only):
     * early stop when the base is more than FAR_FROM_REFERENCE_M from the reference
-    * early stop when the attempt breaks the jump rule (landing.py; mdp.jump_rule_broken)
+    * early stop when the attempt breaks the jump rule (landing.py; mdp.jump_rule_broken;
+      training rules "jump" only)
     * RSI_PROB of the attempts start part-way through the jump (reference state initialization)
     * curriculum: the start/box ranges grow from nominal to the full shared ranges between
       RANDOMIZATION_RAMP_ITERATIONS
@@ -50,6 +52,7 @@ from isaaclab_physx.physics import PhysxCfg
 
 from go2_box_climb.common import constants as C
 from go2_box_climb.envs.scene.box_climb_scene import BoxClimbSceneCfg
+from go2_box_climb.skills.jump.jump_from_tracking.landing import check_rules
 from go2_box_climb.skills.jump.jump_from_tracking.reference import check_jump
 
 from . import mdp
@@ -295,6 +298,19 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
         self.commands.jump_reference.jump = jump
         self.commands.jump_reference.reference_path = str(reference_path) if reference_path else None
         self.terminations.success.params["jump"] = jump
+        return self
+
+    def set_rules(self, rules: str) -> "JumpTrackEnvCfg":
+        """Training rules (landing.RULES, train.py --rules). "jump" (the default): the success bonus and the
+        landing rewards need one real jump, and breaking the jump rule ends the attempt. "landing": the
+        landing rewards need a flight whose every first touch is on the target top; the success bonus is
+        paid for any success and no attempt ends for breaking a rule. Evaluation is the same for both."""
+        self.commands.jump_reference.rules = check_rules(rules)
+        if rules == "landing":
+            self.rewards.success = RewTerm(
+                func=base_mdp.is_terminated_term, weight=WEIGHTS["success"], params={"term_keys": "success"}
+            )
+            self.terminations.jump_rule_broken = None
         return self
 
     def eval_mode(self) -> "JumpTrackEnvCfg":

@@ -2,7 +2,8 @@
 
 No simulator. From the reference's base path and joint angles (forward kinematics,
 kinematics.py, with the Go2 geometry from the USD), in the nominal scene the reference is
-planned for (box flush against the platform, centered, square), it prints for the rear legs:
+planned for (box centered and square; flush against the platform for jump 1, JUMP2_BOX_GAP
+in front of it for jump 2: reference.planned_box_pos), it prints for the rear legs:
     * how far the foot center is inside the near edge [cm] (negative: short of it),
     * where the knee is: inside the near edge [cm] and above the target top [cm],
     * the calf clearance: shortest side-view distance from the near top edge to the calf's
@@ -27,7 +28,12 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (
     inside_near_edge,
     target_top,
 )
-from go2_box_climb.skills.jump.jump_from_tracking.reference import JUMPS, landing_time, reference_file
+from go2_box_climb.skills.jump.jump_from_tracking.reference import (
+    JUMPS,
+    landing_time,
+    planned_box_pos,
+    reference_file,
+)
 
 parser = argparse.ArgumentParser(description="Rear feet, knees and calves of the reference at the target's edge.")
 parser.add_argument("--jump", choices=JUMPS, required=True)
@@ -45,8 +51,8 @@ def main():
     quat = torch.as_tensor(np.asarray(ref.base_quat), dtype=torch.float64)
     q = torch.as_tensor(np.asarray(ref.joint_pos), dtype=torch.float64)
     n = len(t)
-    # the nominal scene: box at the push target, square (env frame)
-    box_pos = torch.tensor([C.BOX_TARGET_POS], dtype=torch.float64).expand(n, 3)
+    # the nominal scene the reference is planned for: box centered, square (env frame)
+    box_pos = torch.tensor([planned_box_pos(args.jump)], dtype=torch.float64).expand(n, 3)
     box_quat = torch.tensor([[0.0, 0.0, 0.0, 1.0]], dtype=torch.float64).expand(n, 4)
     rear = list(REAR_FEET)
     feet = foot_positions(pos, quat, q)[:, rear]
@@ -63,7 +69,8 @@ def main():
     t_air = float(t[np.argmax(airborne)]) if airborne.any() else float(t[-1])
     t_land = landing_time(t, contact)
     k_land = int(np.argmin(np.abs(t - t_land)))
-    print(f"Reference: {path} ({args.jump}; nominal scene: box flush, centered, square)")
+    gap = C.PLATFORM_FRONT_X - C.BOX_SIZE[0] / 2 - box_pos[0, 0].item()
+    print(f"Reference: {path} ({args.jump}; nominal scene: box {gap * 100:.1f} cm from the platform, centered, square)")
     print(f"All feet in the air from {t_air:.2f} s, planned landing (all feet down) at {t_land:.2f} s")
     for j, name in enumerate(names):
         print(

@@ -11,7 +11,8 @@ it returns the first sample, after the end the last one (the robot should stand
 still in the final pose).
 
 Anchoring. The reference is planned for the nominal scene: robot at the nominal start,
-box flush against the platform. In every attempt the robot starts somewhere else and
+box centered and square, flush against the platform for jump 1 and JUMP2_BOX_GAP in
+front of it for jump 2 (``planned_box_pos``). In every attempt the robot starts somewhere else and
 the box is somewhere else (random ranges in common/constants.py), so the reference's
 horizontal path is moved onto the actual scene (``Anchor``):
     * at the start it begins where the robot actually stands (shifted and turned about z
@@ -109,6 +110,19 @@ def nominal_target(jump: str) -> tuple[float, float]:
     if jump == "ground_to_box":
         return (C.BOX_TARGET_POS[0], C.BOX_TARGET_POS[1])
     return (C.PLATFORM_FRONT_X, C.PLATFORM_POS[1])
+
+
+def planned_box_pos(jump: str) -> tuple[float, float, float]:
+    """Center of the box (env frame) [m] in the scene the jump's reference is planned for; centered, square.
+
+    ground_to_box: at the push target BOX_TARGET_POS (flush against the platform).
+    box_to_platform: JUMP2_BOX_GAP in front of the platform face (the agreed start of jump 2).
+    """
+    check_jump(jump)
+    if jump == "ground_to_box":
+        return (float(C.BOX_TARGET_POS[0]), float(C.BOX_TARGET_POS[1]), float(C.BOX_TARGET_POS[2]))
+    x = C.PLATFORM_FRONT_X - C.JUMP2_BOX_GAP - C.BOX_SIZE[0] / 2
+    return (float(x), float(C.BOX_TARGET_POS[1]), float(C.BOX_TARGET_POS[2]))
 
 
 def target_anchor(jump: str, box_pos: torch.Tensor, box_quat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -249,12 +263,40 @@ def jump_surfaces(jump: str) -> tuple[float, float]:
     return C.BOX_SIZE[2], C.PLATFORM_SIZE[2]
 
 
+def jump2_from_jump1(ref: JumpReference) -> JumpReference:
+    """A jump-2 reference (box -> platform) made from a jump-1 plan (ground -> box): the same motion,
+    moved up by the box height and forward from the box face to the platform face.
+
+    Both jumps rise by the box height (ground -> box top, box top -> platform top), so the robot
+    starts as far from the platform face as the jump-1 plan starts from the box face, and lands as
+    far past it. Timing, joint angles, body orientation and foot contacts are unchanged. Whether
+    the feet fit on the box top before take-off (box at planned_box_pos) is checked by
+    scripts/jump_from_tracking/jump2_from_jump1.py.
+    """
+    (g0, g1), (b0, b1) = jump_surfaces("ground_to_box"), jump_surfaces("box_to_platform")
+    if not np.isclose(g1 - g0, b1 - b0):
+        raise ValueError("jump2_from_jump1 needs both jumps to rise by the same height")
+    box_face_x = planned_box_pos("ground_to_box")[0] - C.BOX_SIZE[0] / 2  # jump 1's target edge
+    base_pos = np.array(ref.base_pos, dtype=float, copy=True)
+    base_pos[:, 0] += C.PLATFORM_FRONT_X - box_face_x  # jump 2's target edge: the platform face
+    base_pos[:, 2] += b0 - g0
+    return JumpReference(
+        t=np.array(ref.t, copy=True),
+        base_pos=base_pos,
+        base_quat=np.array(ref.base_quat, copy=True),
+        joint_pos=np.array(ref.joint_pos, copy=True),
+        foot_contact=np.array(ref.foot_contact, copy=True),
+    )
+
+
 def placeholder_reference(jump: str, dt: float = C.POLICY_DT) -> JumpReference:
     """A smooth fake jump in the JumpReference format (NOT physically planned; see module docstring).
 
-    Nominal start (box flush against the platform, centered, square):
+    Nominal start (the box where the jump is planned, planned_box_pos: centered, square):
         ground_to_box:   base JUMP1_START_DISTANCE[0] behind the box face -> above the box center
-        box_to_platform: above the box center -> middle of the platform's clear landing zone
+                         (box flush against the platform)
+        box_to_platform: above the box center (box JUMP2_BOX_GAP from the platform) -> middle of
+                         the platform's clear landing zone
     Feet touch the start surface at the start and the target surface at the end (via
     forward kinematics), the body stays level and faces +x.
     """
@@ -268,7 +310,7 @@ def placeholder_reference(jump: str, dt: float = C.POLICY_DT) -> JumpReference:
         x0 = C.BOX_TARGET_POS[0] - C.BOX_SIZE[0] / 2 - C.JUMP1_START_DISTANCE[0]
         x1 = C.BOX_TARGET_POS[0]
     else:
-        x0 = C.BOX_TARGET_POS[0]
+        x0 = planned_box_pos(jump)[0]
         x1 = C.PLATFORM_FRONT_X + C.PLATFORM_CLEAR_DEPTH / 2
 
     def pose(h: float | None) -> torch.Tensor:  # standing pose for body height h (None = default pose)

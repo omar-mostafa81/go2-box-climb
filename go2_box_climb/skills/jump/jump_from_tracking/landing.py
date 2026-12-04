@@ -24,6 +24,15 @@ surface straight onto the target top:
 evaluation can report crawls, hops and touches separately. Time in the air is never
 rewarded by itself: that would pay for extra hops.
 
+Two training rule sets (RULES; train.py --rules) decide what the landing rewards and the
+success bonus need. "jump" (the default) is the jump rule above: it gates both, and in
+training an attempt that breaks it ends at once (envs/jump_from_tracking: jump_rule_broken).
+"landing" checks the landing only (``update_front_landing``): a moment with all four feet
+off every surface after the reference's front lift-off, then every foot first down on the
+target top. Hops before it, leg touches and a slow landing are not checked, the success
+bonus is paid for any success, and no attempt ends early for breaking a rule. The
+evaluation judges both the same way (the shared success rule) and reports the jump rule.
+
 Attempts that start part-way through the jump (training only) are placed 2 cm up and drop
 a little at the start; that drop is no flight. An attempt that starts inside the
 reference's flight starts in its flight, and one that starts after the reference's
@@ -78,6 +87,19 @@ NO_JUMP_REASONS = {
     4: "a leg or body part touched something before all four feet were down",
     5: f"the four feet were not all down on the target top within {LANDING_WINDOW_S} s",
 }
+
+#: Training rule sets (see the module docstring; train.py --rules): what the landing rewards and the success bonus need.
+RULES = {
+    "jump": "one real jump (the jump rule); breaking it ends the attempt",
+    "landing": "a landing after a flight, every foot first on the target top; success bonus for any success",
+}
+
+
+def check_rules(rules: str) -> str:
+    """``rules`` if it names a training rule set (RULES), else ValueError."""
+    if rules not in RULES:
+        raise ValueError(f"Unknown training rules {rules!r}; known: {list(RULES)}")
+    return rules
 
 
 def front_leg_errors(joint_pos: torch.Tensor, final_joint_pos: torch.Tensor) -> torch.Tensor:
@@ -227,6 +249,44 @@ def update_jump(
     s.landed.logical_or_(s.jumped & fresh & (foot_contact & on_top)[:, list(FRONT_FEET)].any(dim=-1))
     s.landed.logical_and_(~s.void)
     return s.landed
+
+
+def update_front_landing(
+    in_flight: torch.Tensor,
+    jumped: torch.Tensor,
+    landed: torch.Tensor,
+    touched: torch.Tensor,
+    time: torch.Tensor,
+    liftoff_time: float,
+    feet_contact: torch.Tensor,
+    on_top: torch.Tensor,
+    fresh: torch.Tensor,
+) -> torch.Tensor:
+    """Training rules "landing" (RULES): update the per-robot landing flags IN PLACE and return ``landed`` (N,) bool.
+
+    Flags, kept from step to step and False at a reset:
+        in_flight  (N,)    all four feet are off every surface now, after the reference's front lift-off
+        jumped     (N,)    a flight has ended, and every foot that touched since then touched the target top
+        landed     (N,)    jumped, and a front foot is down on the target top
+        touched    (N, 4)  the foot has touched something since the flight ended
+    A foot whose FIRST touch after the flight is anywhere else (the ground, the box's side) cancels
+    jumped and landed: that was no jump onto the target. A foot that later slips off the top
+    after its first touch on it cancels nothing (the robot landed; success judges the rest).
+    time: (N,) reference time [s]; feet_contact: (N, 4) bool, the feet touching a surface;
+    on_top: (N, 4) bool, the foot is on the target's top surface (checks.feet_on_target), both
+    FEET order; fresh: (N,) bool, False where the contact data is not from this attempt yet.
+    """
+    down = feet_contact.any(dim=-1)
+    jumped.logical_or_(in_flight & fresh & down)  # a flight ended: a jump, if every foot comes down on the top
+    first = (jumped & fresh).unsqueeze(-1) & feet_contact & ~touched  # feet touching for the first time since
+    bad = (first & ~on_top).any(dim=-1)  # ... anywhere but the target top
+    touched.logical_or_(first)
+    jumped.logical_and_(~bad)
+    landed.logical_and_(~bad)
+    touched.logical_and_(~bad.unsqueeze(-1))
+    landed.logical_or_(jumped & fresh & (feet_contact & on_top)[:, list(FRONT_FEET)].any(dim=-1))
+    in_flight.copy_((in_flight & ~down) | (fresh & (time > liftoff_time) & ~down))
+    return landed
 
 
 #: Short names of an attempt's jump outcome, as the evaluation reports them (jump_category).

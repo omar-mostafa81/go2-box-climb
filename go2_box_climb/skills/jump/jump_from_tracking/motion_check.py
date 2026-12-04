@@ -47,6 +47,16 @@
    the highest point of the LOWER rear foot's bottom above the target top [m] (above 0: both
    rear feet were above the top at the same moment, which a landing on the top needs).
    ``reference_take_off`` measures the same for the plan itself, so the two can be compared.
+
+8. Where the attempt ends (``end_pose``; every evaluation, not only --motion). Jump 2 starts
+   wherever jump 1 leaves the robot, so jump 2 must be trained for the spread of jump 1's end
+   poses. Measured in the robot's last step before the attempt finished (a success has stood
+   still for JUMP_SUCCESS_SETTLE_S by then), in the target's frame (``target_frame``: the box
+   center and heading for jump 1, as the box stands then; the middle of the platform's front
+   edge, +x, for jump 2), at the target top: the base position along and across the target's
+   heading and its height above the top [m], the heading relative to the target's, roll and
+   pitch [deg], and the 12 joint angles [rad]. ``end_pose_summary`` gives the spread over the
+   successes after a real jump.
 """
 
 import math
@@ -57,9 +67,9 @@ import torch
 from go2_box_climb.common import constants as C
 from go2_box_climb.common.formats import FEET
 
-from .jump_math import quat_rotate_inverse
+from .jump_math import quat_from_yaw, quat_rotate_inverse, roll_pitch_of, wrap_angle, yaw_of
 from .kinematics import foot_positions
-from .reference import ReferenceTrack, check_jump
+from .reference import ReferenceTrack, check_jump, planned_box_pos
 
 #: Indices of the rear feet (RL, RR) in FEET order.
 REAR_FEET = (FEET.index("RL"), FEET.index("RR"))
@@ -293,8 +303,8 @@ class TakeOffLog:
 
 
 def reference_take_off(track: ReferenceTrack, jump: str, foot_radius: float) -> dict[str, float]:
-    """The TakeOffLog measures of the plan itself, in the nominal scene it is planned for (box flush,
-    centered, square). The plan has no velocities: its base velocity is the time derivative of its
+    """The TakeOffLog measures of the plan itself, in the nominal scene it is planned for (box at
+    reference.planned_box_pos, centered, square). The plan has no velocities: its base velocity is the time derivative of its
     path (numpy.gradient); the rear feet come from forward kinematics (kinematics.py)."""
 
     def cpu(x: torch.Tensor) -> torch.Tensor:
@@ -303,7 +313,7 @@ def reference_take_off(track: ReferenceTrack, jump: str, foot_radius: float) -> 
     t, pos = cpu(track.t), cpu(track.base_pos)
     vel = torch.as_tensor(np.gradient(pos.numpy(), t.numpy(), axis=0))
     feet = foot_positions(pos, cpu(track.base_quat), cpu(track.joint_pos))
-    box = torch.tensor([C.BOX_TARGET_POS], dtype=torch.float64).expand(len(t), 3)
+    box = torch.tensor([planned_box_pos(jump)], dtype=torch.float64).expand(len(t), 3)
     lift = feet[:, list(REAR_FEET), 2] - target_top(jump, box) - foot_radius
     log = TakeOffLog(cpu(track.start_yaw).reshape(1), until=track.landing_time + TAKE_OFF_MARGIN_S)
     on = torch.ones(1, dtype=torch.bool)
@@ -422,3 +432,88 @@ def motion_summary(rows: list[dict]) -> list[str]:
     if len(rows) > 1 and shift.std() > 0 and travel.std() > 0:
         lines.append(f"Correlation of path shift and rear-feet travel: {np.corrcoef(shift, travel)[0, 1]:.2f}")
     return lines
+
+
+# =============================================================================
+# 8. Where the attempt ends (end_pose)
+# =============================================================================
+
+#: The end-pose values besides the joint angles, in the order end_pose returns them.
+END_POSE_KEYS = ("end_x_m", "end_y_m", "end_z_m", "end_yaw_deg", "end_roll_deg", "end_pitch_deg")
+
+
+def target_frame(jump: str, box_pos: torch.Tensor, box_quat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Origin (N, 3) and heading (N,) [rad] of the frame the end pose is measured in (env frame).
+
+    ground_to_box: the box center at the box top, the box's heading (box_pos, box_quat as the box stands now).
+    box_to_platform: the middle of the platform's front edge at the platform top, +x.
+    """
+    origin = torch.zeros_like(box_pos)
+    if check_jump(jump) == "ground_to_box":
+        origin[:, :2] = box_pos[:, :2]
+        heading = yaw_of(box_quat)
+    else:
+        origin[:, 0], origin[:, 1] = C.PLATFORM_FRONT_X, C.PLATFORM_POS[1]
+        heading = torch.zeros_like(box_pos[:, 0])
+    origin[:, 2:3] = target_top(jump, box_pos)
+    return origin, heading
+
+
+def end_pose(
+    jump: str,
+    base_pos: torch.Tensor,
+    base_quat: torch.Tensor,
+    joint_pos: torch.Tensor,
+    box_pos: torch.Tensor,
+    box_quat: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """Where the robot stands, in the target's frame (target_frame), per env: (N,) each.
+
+    end_x_m, end_y_m: base position along / across the target's heading (+y = left) [m]; end_z_m: base
+    height above the target top [m]; end_yaw_deg: heading relative to the target's; end_roll_deg,
+    end_pitch_deg: body tilt (jump_math.roll_pitch_of, pitch > 0 = nose down); q_<joint>: joint angles
+    [rad]. Inputs in env frame; joint_pos (N, 12) in JOINT_NAMES order.
+    """
+    origin, heading = target_frame(jump, box_pos, box_quat)
+    rel = quat_rotate_inverse(quat_from_yaw(heading), base_pos - origin)
+    roll, pitch = roll_pitch_of(base_quat)
+    values = (rel[:, 0], rel[:, 1], rel[:, 2], wrap_angle(yaw_of(base_quat) - heading), roll, pitch)
+    out = {key: v if key.endswith("_m") else torch.rad2deg(v) for key, v in zip(END_POSE_KEYS, values)}
+    for i, name in enumerate(C.JOINT_NAMES):
+        out[f"q_{name}"] = joint_pos[:, i]
+    return out
+
+
+def end_pose_summary(rows: list[dict]) -> tuple[dict[str, dict[str, float]], list[str]]:
+    """Spread of the end pose over the successes after a real jump: ({key: {min, p5, mean, p95, max}}, printable lines).
+
+    rows: one dict per attempt with "outcome", "jump" and the end_pose keys (eval.py's end-pose rows).
+    """
+    ok = [r for r in rows if r["outcome"] == "success" and r["jump"] == "real_jump"]
+    if not ok:
+        return {}, ["End pose: no success after a real jump"]
+    keys = [k for k in ok[0] if k in END_POSE_KEYS or k.startswith("q_")]
+    stats = {}
+    for key in keys:
+        v = np.array([r[key] for r in ok], dtype=float)
+        p5, p95 = np.percentile(v, [5, 95])
+        stats[key] = {"min": v.min(), "p5": p5, "mean": v.mean(), "p95": p95, "max": v.max()}
+        stats[key] = {k: round(float(x), 4) for k, x in stats[key].items()}
+
+    def span(key: str, scale: float = 1.0, unit: str = "") -> str:
+        s = stats[key]
+        return (f"{s['mean'] * scale:.1f}{unit} (5-95%: {s['p5'] * scale:.1f} to {s['p95'] * scale:.1f}; "
+                f"all: {s['min'] * scale:.1f} to {s['max'] * scale:.1f})")
+
+    lines = [
+        f"End pose of the {len(ok)} successes after a real jump, in the target's frame, mean (5-95%; all):",
+        f"  base along the target {span('end_x_m', 100, ' cm')}, across {span('end_y_m', 100, ' cm')}, "
+        f"height above its top {span('end_z_m', 100, ' cm')}",
+        f"  heading vs the target {span('end_yaw_deg', unit=' deg')}, roll {span('end_roll_deg', unit=' deg')}, "
+        f"pitch {span('end_pitch_deg', unit=' deg')} (> 0: nose down)",
+    ]
+    joints = [k for k in keys if k.startswith("q_")]
+    lines.append("  joints [rad], mean (all): " + ", ".join(
+        f"{k[2:]} {stats[k]['mean']:.2f} ({stats[k]['min']:.2f} to {stats[k]['max']:.2f})" for k in joints
+    ))
+    return stats, lines

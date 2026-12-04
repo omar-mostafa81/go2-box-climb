@@ -26,12 +26,15 @@ so the box-placement study and the sequencer can read it.
 
 Every evaluation also reports, per attempt, whether the robot made one real jump or which
 jump rule it broke first (a step-up or crawl, a hop back, a leg touching, ...; landing.py),
-when it broke it, when the one flight started and ended, and which feet touched where.
+when it broke it, when the one flight started and ended, and which feet touched where; and
+where it ended, in the target's frame (base position, heading, tilt, joint angles;
+motion_check.end_pose), with the spread over the successes after a real jump (jump 2 must
+start from any of jump 1's end poses).
 "Success" stays the shared rule, so it compares with the from-scratch policy; "success after
 a real jump" is the share that also jumped.
 
 Output (never overwritten, a new time stamp per run):
-    checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv, _jumps.csv and _summary.json
+    checkpoint:  <run>/eval/<model_N>_<jump>_<date_time>_trials.csv, _jumps.csv, _end_pose.csv and _summary.json
     open loop:   outputs/jump_from_tracking/eval/open_loop_<jump>_<date_time>_... (the same files)
     stress:      the same folder + stress/, the setting in the file name and in the summary
                  (scripts/jump_from_tracking/stress_report.py turns a sweep into a table and plot);
@@ -101,6 +104,7 @@ from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg 
 from isaaclab_tasks.utils.hydra import resolve_presets  # noqa: E402
 from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
+from go2_box_climb.common import constants as C  # noqa: E402
 from go2_box_climb.common.formats import append_trial_log  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.agents import JumpTrackPPORunnerCfg  # noqa: E402
 from go2_box_climb.envs.jump_from_tracking.jump_env_cfg import (  # noqa: E402
@@ -125,6 +129,8 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (  # noqa:
     MotionLog,
     TakeOffLog,
     calf_edge_clearance,
+    end_pose,
+    end_pose_summary,
     inside_near_edge,
     motion_summary,
     reference_take_off,
@@ -198,6 +204,20 @@ def main():
     cmd = u.command_manager.get_term(COMMAND)
     tm = u.termination_manager
     box_mu = box_friction_per_env(u.scene["box"]) if args.train_box_friction else None
+    # where each attempt ends (motion_check.end_pose): joints looked up by name, in JOINT_NAMES order
+    joint_ids = u.scene["robot"].find_joints(list(C.JOINT_NAMES), preserve_order=True)[0]
+
+    def end_now() -> dict[str, torch.Tensor]:
+        robot, origins = u.scene["robot"], u.scene.env_origins
+        return end_pose(
+            args.jump,
+            _t(robot.data.root_pos_w) - origins,
+            _t(robot.data.root_quat_w),
+            _t(robot.data.joint_pos)[:, joint_ids],
+            _t(cmd.box.data.root_pos_w) - origins,
+            _t(cmd.box.data.root_quat_w),
+        )
+
     if box_mu is not None:
         print(
             f"[INFO] Box friction as PhysX holds it (static, one value per box): min {box_mu.min():.3f}, "
@@ -289,6 +309,7 @@ def main():
     success_durations = []
     motion_rows = []
     jump_rows = []
+    end_rows = []
     for r in range(args.rounds):
         u.reset()
         obs = env.get_observations()
@@ -314,6 +335,7 @@ def main():
         duration = torch.zeros(n, device=dev)
         # each attempt's jump state (landing.py) as it was in its last step before it finished
         jump = {key: v.clone() for key, v in jump_now(cmd.jump).items()}
+        end = {key: v.clone() for key, v in end_now().items()}  # ... and its pose then (motion_check.end_pose)
         for k in range(u.max_episode_length + 1):
             with torch.inference_mode():
                 obs, _, dones, _ = env.step(policy(obs))
@@ -330,6 +352,8 @@ def main():
             live = ~finished
             for key, value in jump_now(cmd.jump).items():
                 jump[key][live] = value[live]
+            for key, value in end_now().items():
+                end[key][live] = value[live]
             if args.motion:  # robots that just finished are already reset: only the others count
                 with torch.inference_mode():
                     m = motion_inputs()
@@ -383,6 +407,14 @@ def main():
             if box_mu is not None:
                 jump_row["box_friction"] = round(float(box_mu[e]), 4)
             jump_rows.append(jump_row)
+            end_rows.append(
+                {
+                    "trial_id": trial_id,
+                    "outcome": name,
+                    "jump": jump_row["jump"],
+                    **{key: round(float(v[e]), 4) for key, v in end.items()},
+                }
+            )
             trial_id += 1
         real = jump["ok"] & (outcome == 0)
         print(
@@ -396,7 +428,13 @@ def main():
         writer = csv.DictWriter(f, fieldnames=list(jump_rows[0]))
         writer.writeheader()
         writer.writerows(jump_rows)
-    real_success = sum(1 for row in jump_rows if row["outcome"] == "success" and row["jump"] == "real_jump")
+    end_pose_path = out_dir / f"{prefix}_end_pose.csv"
+    with open(end_pose_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(end_rows[0]))
+        writer.writeheader()
+        writer.writerows(end_rows)
+    end_stats, end_lines = end_pose_summary(end_rows)
+    real_success =sum(1 for row in jump_rows if row["outcome"] == "success" and row["jump"] == "real_jump")
     kinds = sorted({row["jump"] for row in jump_rows})
     ref_times = (cmd.track.front_liftoff_time, cmd.track.flight_start_time, cmd.track.landing_time)
     summary = {
@@ -414,8 +452,11 @@ def main():
         "jumps": {kind: sum(1 for row in jump_rows if row["jump"] == kind) for kind in kinds},
         "jump_lines": jump_summary(jump_rows, ref_times),
         "mean_success_duration_s": round(sum(success_durations) / len(success_durations), 3) if success_durations else None,
+        "end_pose": end_stats,  # spread over the successes after a real jump (motion_check.end_pose_summary)
+        "end_pose_lines": end_lines,
         "trials_csv": str(csv_path),
         "jumps_csv": str(jumps_path),
+        "end_pose_csv": str(end_pose_path),
     }
     if box_mu is not None:
         summary["box_friction"] = {"min": float(box_mu.min()), "mean": float(box_mu.mean()), "max": float(box_mu.max())}
@@ -431,9 +472,10 @@ def main():
     with open(out_dir / f"{prefix}_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     print(f"\n[INFO] {attempts} attempts: " + ", ".join(f"{k} {v:.1%}" for k, v in summary["outcomes"].items()))
-    for line in summary["jump_lines"] + summary.get("motion", []):
+    for line in summary["jump_lines"] + summary.get("motion", []) + end_lines:
         print(f"[INFO] {line}")
-    print(f"[INFO] Saved: {csv_path}\n[INFO] Saved: {jumps_path}\n[INFO] Saved: {out_dir / f'{prefix}_summary.json'}")
+    print(f"[INFO] Saved: {csv_path}\n[INFO] Saved: {jumps_path}\n[INFO] Saved: {end_pose_path}")
+    print(f"[INFO] Saved: {out_dir / f'{prefix}_summary.json'}")
     if args.motion:
         print(f"[INFO] Saved: {motion_path}")
     env.close()

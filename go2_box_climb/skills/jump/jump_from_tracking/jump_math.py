@@ -69,6 +69,17 @@ def tilt_of(q: torch.Tensor) -> torch.Tensor:
     return torch.acos((1.0 - 2.0 * (x * x + y * y)).clamp(-1.0, 1.0))
 
 
+def roll_pitch_of(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Roll (about the body x axis) and pitch (about y) of q [rad], as in yaw-pitch-roll angles.
+
+    Pitch > 0 is nose DOWN (a rotation about +y turns +x downward); roll > 0 lowers the right side.
+    """
+    x, y, z, w = q.unbind(-1)
+    roll = torch.atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
+    pitch = torch.asin((2.0 * (w * y - z * x)).clamp(-1.0, 1.0))
+    return roll, pitch
+
+
 def wrap_angle(a: torch.Tensor) -> torch.Tensor:
     """Wrap angles to (-pi, pi]."""
     return torch.atan2(torch.sin(a), torch.cos(a))

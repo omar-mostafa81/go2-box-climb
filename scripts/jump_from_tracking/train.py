@@ -12,6 +12,8 @@ Real training (no window), with the final reference in references/:
     python scripts/jump_from_tracking/train.py --jump ground_to_box
     python scripts/jump_from_tracking/train.py --jump box_to_platform
 
+--rules picks the training rules (landing.py): "jump" (default) or "landing" (landing only).
+
 Output: logs/rsl_rl/go2_jump_track_<jump>/<date_time>[_<run_name>]/: checkpoints
 model_<iteration>.pt every 50 iterations, TensorBoard files, params/ (the exact settings
 used, plus a copy of the reference as params/reference.npz) and plots/training.png,
@@ -21,6 +23,7 @@ a checkpoint.
 
 import argparse
 
+from go2_box_climb.skills.jump.jump_from_tracking.landing import RULES
 from go2_box_climb.skills.jump.jump_from_tracking.reference import JUMPS, reference_file
 from go2_box_climb.utils.launch import add_launch_args, close_app, launch
 
@@ -34,6 +37,14 @@ parser.add_argument("--max_iterations", type=int, default=None, help="PPO iterat
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--load", type=str, default=None, help="Checkpoint (.pt) to continue from.")
 parser.add_argument("--run_name", type=str, default="", help="Optional suffix for the run folder name.")
+parser.add_argument(
+    "--rules",
+    choices=list(RULES),
+    default="jump",
+    help="Training rules (landing.py): 'jump' = success and landing rewards need one real jump, breaking the "
+    "jump rule ends the attempt; 'landing' = landing rewards need a clean landing after a flight, success "
+    "bonus for any success, no early stop.",
+)
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
@@ -62,7 +73,7 @@ from go2_box_climb.utils.runs import RSL_RL_LOGS  # noqa: E402
 
 
 def main():
-    env_cfg = resolve_presets(JumpTrackEnvCfg().configure(args.jump, str(reference)))
+    env_cfg = resolve_presets(JumpTrackEnvCfg().configure(args.jump, str(reference)).set_rules(args.rules))
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.sim.device = args.device
     env_cfg.seed = args.seed
@@ -83,6 +94,7 @@ def main():
     if args.run_name:
         log_dir = log_dir.with_name(f"{log_dir.name}_{args.run_name}")
     print(f"[INFO] Jump {args.jump}: {args.num_envs} robots, {agent_cfg.max_iterations} iterations")
+    print(f"[INFO] Training rules: {args.rules} ({RULES[args.rules]})")
     print(f"[INFO] Reference: {reference}")
     print(f"[INFO] Logging to: {log_dir}")
 

@@ -52,14 +52,17 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     FRONT_RIGHT_JOINTS,
     LANDING_WINDOW_S,
     MIN_FLIGHT_STEPS,
+    RULES,
     JumpState,
     broke_feet_of,
+    check_rules,
     flight_start_time,
     front_leg_errors,
     front_liftoff_time,
     jump_category,
     jump_summary,
     landing_joint_targets,
+    update_front_landing,
     update_jump,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.mirror import (
@@ -74,6 +77,8 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (
     MotionLog,
     TakeOffLog,
     calf_edge_clearance,
+    end_pose,
+    end_pose_summary,
     forward_of,
     inside_near_edge,
     motion_summary,
@@ -85,9 +90,11 @@ from go2_box_climb.skills.jump.jump_from_tracking.reference import (
     JUMPS,
     Anchor,
     ReferenceTrack,
+    jump2_from_jump1,
     jump_surfaces,
     nominal_target,
     placeholder_reference,
+    planned_box_pos,
     target_anchor,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.start import (
@@ -227,8 +234,8 @@ def test_placeholder_reference(jump):
     bottom = _feet_bottom(ends.base_pos, ends.base_quat, ends.joint_pos)
     assert bottom[0].min().item() == pytest.approx(s0, abs=1e-4)  # lowest foot exactly on the start surface
     assert bottom[1].min().item() == pytest.approx(s1, abs=1e-4)  # ... and on the target surface at the end
-    # the end pose counts as landed on the target (nominal box), the start pose as standing on the start surface
-    box_pos, box_quat = torch.tensor([C.BOX_TARGET_POS] * 2), IDENTITY.repeat(2, 1)
+    # the end pose counts as landed on the target (planned box), the start pose as standing on the start surface
+    box_pos, box_quat = torch.tensor([planned_box_pos(jump)] * 2), IDENTITY.repeat(2, 1)
     feet = foot_positions(ends.base_pos, ends.base_quat, ends.joint_pos)
     r = go2_geometry().foot_radius
     assert feet_on_target(jump, feet, box_pos, box_quat, r)[1].all()
@@ -247,7 +254,11 @@ def test_start_conditions(jump):
     # the box never overlaps the platform: its nearest corner is exactly `gap` in front of the face
     front = s.box_pos[:, 0] + box_half_extent_x(s.box_yaw)
     assert torch.allclose(C.PLATFORM_FRONT_X - front, s.box_gap, atol=1e-5)
-    assert (s.box_gap >= C.BOX_GAP_RANGE[0]).all() and (s.box_gap <= C.BOX_GAP_RANGE[1]).all()
+    if jump == "ground_to_box":
+        assert (s.box_gap >= C.BOX_GAP_RANGE[0]).all() and (s.box_gap <= C.BOX_GAP_RANGE[1]).all()
+    else:  # jump 2: the agreed, fixed gap, box square to the platform
+        assert torch.allclose(s.box_gap, torch.full((512,), C.JUMP2_BOX_GAP))
+        assert (s.box_yaw == 0).all() and s.box_offset_y.abs().max() > 0.05  # sideways offset still drawn
     assert (s.box_yaw.abs() <= C.BOX_YAW_RANGE[1] + 1e-6).all()
     heading = s.robot_yaw if jump == "ground_to_box" else s.robot_yaw - s.box_yaw  # jump 2: relative to the box
     assert (heading.abs() <= C.JUMP_START_YAW[1] + 1e-6).all()
@@ -276,6 +287,40 @@ def test_start_conditions_curriculum():
     assert torch.allclose(s.robot_pos[:, :2], track.base_pos[0, :2].expand(64, 2), atol=1e-5)  # the planned start
     half = sample_start("ground_to_box", track, 512, scale=0.5)
     assert (half.box_gap <= C.BOX_GAP_RANGE[1] / 2 + 1e-6).all()
+
+
+def test_jump2_start_at_planned_box():
+    """Jump 2 is planned with the box JUMP2_BOX_GAP from the platform, square to it; jump 1 with the box flush."""
+    assert planned_box_pos("ground_to_box") == pytest.approx(C.BOX_TARGET_POS)
+    x, y, z = planned_box_pos("box_to_platform")
+    assert C.PLATFORM_FRONT_X - (x + C.BOX_SIZE[0] / 2) == pytest.approx(C.JUMP2_BOX_GAP)
+    assert (y, z) == pytest.approx(C.BOX_TARGET_POS[1:])
+    track = ReferenceTrack(placeholder_reference("box_to_platform"), jump="box_to_platform")
+    # nominal start (box centered, square): the box is where the plan has it, the robot at the plan's own start
+    s = sample_start("box_to_platform", track, 64, scale=0.0)
+    assert torch.allclose(s.box_pos, torch.tensor([planned_box_pos("box_to_platform")]).expand(64, 3), atol=1e-6)
+    assert torch.allclose(s.robot_pos[:, :2], track.base_pos[0, :2].expand(64, 2), atol=1e-5)
+    # gap and rotation stay fixed also in wider (stress) ranges
+    wide = sample_start("box_to_platform", track, 256, scale=2.0)
+    assert torch.allclose(wide.box_gap, torch.full((256,), C.JUMP2_BOX_GAP)) and (wide.box_yaw == 0).all()
+
+
+def test_jump2_from_jump1():
+    """Jump 2 from a jump-1 plan: the same motion, up by the box height, forward from the box face to the platform face."""
+    src = placeholder_reference("ground_to_box")
+    ref = jump2_from_jump1(src)
+    shift = ref.base_pos - src.base_pos
+    assert np.allclose(shift[:, 0], C.PLATFORM_FRONT_X - (C.BOX_TARGET_POS[0] - C.BOX_SIZE[0] / 2))
+    assert np.allclose(shift[:, 1], 0.0) and np.allclose(shift[:, 2], C.BOX_SIZE[2])
+    for name in ("t", "base_quat", "joint_pos", "foot_contact"):
+        assert np.array_equal(getattr(ref, name), getattr(src, name))
+    # the jump-1 placeholder starts 0.35 m from the box face: now standing on the jump-2 box, ending on the platform
+    track = ReferenceTrack(ref, jump="box_to_platform")
+    ends = track.at(torch.tensor([0.0, track.duration]))
+    feet = foot_positions(ends.base_pos, ends.base_quat, ends.joint_pos)
+    box, r = torch.tensor([planned_box_pos("box_to_platform")] * 2), go2_geometry().foot_radius
+    assert feet_on_target("ground_to_box", feet, box, IDENTITY.repeat(2, 1), r)[0].all()
+    assert feet_on_target("box_to_platform", feet, box, IDENTITY.repeat(2, 1), r)[1].all()
 
 
 def test_start_conditions_stress():
@@ -609,6 +654,49 @@ def test_jump_category_and_summary():
     assert jump_summary([]) == []
 
 
+def _landing(steps, liftoff=0.3):
+    """Rules "landing": ``landed`` after each step of one robot: steps of (time, feet down, feet on the target
+    top[, fresh])."""
+    flags = [torch.zeros(1, dtype=torch.bool) for _ in range(3)] + [torch.zeros(1, 4, dtype=torch.bool)]
+    out = []
+    for time, down, top, *fresh in steps:
+        f = torch.tensor([fresh[0] if fresh else True])
+        r = update_front_landing(*flags, torch.tensor([time]), liftoff, torch.tensor([down]), torch.tensor([top]), f)
+        out.append(bool(r[0]))
+    return out
+
+
+def test_front_landing_flags():
+    up = none = (False,) * 4
+    every = (True,) * 4
+    front, rear = (True, True, False, False), (False, False, True, True)
+    rl, fl_rl = (False, False, True, False), (True, False, True, False)
+    # a real jump: all four feet in the air, then every foot first on the top (RL first, then FL: landed);
+    # RR slipping off onto the ground later cancels nothing
+    jump = [(0.2, every, none), (0.35, rear, none), (0.5, up, none), (0.6, rl, rl), (0.62, fl_rl, fl_rl),
+            (0.64, every, every), (0.8, every, (True, True, True, False))]  # fmt: skip
+    assert _landing(jump) == [False, False, False, False, True, True, True]
+    # tricks that are no jump onto the box: never landed
+    assert not any(_landing([(0.1, up, none), (0.2, every, front)]))  # in the air before the planned lift-off
+    assert not any(_landing([(0.35, rear, none), (0.38, every, front)]))  # a step-up: no flight
+    assert not any(_landing([(0.4, up, none), (0.42, every, none), (0.44, every, front)]))  # ground hop, step-up
+    assert not any(_landing([(0.5, up, none), (0.6, rl, none), (0.62, fl_rl, (True, False, False, False))]))  # side
+    assert not any(_landing([(0.5, up, none, False), (0.6, front, front)]))  # contact data of the previous attempt
+    # a lunge: the front feet reach the top (landed), then the rear feet come down on the ground (cancelled)
+    assert _landing([(0.5, up, none), (0.6, front, front), (0.65, every, front)]) == [False, True, False]
+    # not checked by these rules (the jump rule voids it): a hop back onto the ground, then a jump onto the top
+    hop = [(0.2, every, none), (0.35, up, none), (0.4, up, none), (0.45, every, none),
+           (0.55, up, none), (0.6, up, none), (0.7, every, every)]  # fmt: skip
+    assert _landing(hop) == [False] * 6 + [True]
+
+
+def test_training_rules():
+    assert list(RULES) == ["jump", "landing"]
+    assert check_rules("landing") == "landing"
+    with pytest.raises(ValueError):
+        check_rules("v7b")
+
+
 def test_landing_joint_targets():
     ref = torch.zeros(2, 12)
     final = torch.arange(12, dtype=torch.float32)
@@ -768,6 +856,45 @@ def test_take_off_summary():
     assert "above the target top 1.00 cm (-2.00 to 4.00; plan 8.00)" in lines[1]
     assert lines[1].endswith("both rear feet above the top at once in 1/2")
     assert take_off_summary(rows[2:]) == []
+
+
+def test_roll_pitch_of():
+    roll, pitch = M.roll_pitch_of(torch.tensor([[0.0, math.sin(0.15), 0.0, math.cos(0.15)]]))  # 0.3 rad about +y
+    assert pitch.item() == pytest.approx(0.3) and roll.item() == pytest.approx(0.0, abs=1e-7)
+    roll, pitch = M.roll_pitch_of(torch.tensor([[math.sin(0.1), 0.0, 0.0, math.cos(0.1)]]))  # 0.2 rad about +x
+    assert roll.item() == pytest.approx(0.2) and pitch.item() == pytest.approx(0.0, abs=1e-7)
+
+
+def test_end_pose():
+    # jump 1: box turned 30 deg; the robot 5 cm behind and 2 cm left of its center (box frame), turned 5 deg more
+    yaw = torch.tensor([math.radians(30.0)])
+    box_pos, box_quat = torch.tensor([[1.6, 0.1, C.BOX_SIZE[2] / 2]]), M.quat_from_yaw(yaw)
+    base = box_pos + M.quat_rotate(box_quat, torch.tensor([[-0.05, 0.02, 0.0]]))
+    base[:, 2] = C.BOX_SIZE[2] + 0.30
+    q = torch.arange(12, dtype=torch.float32).unsqueeze(0)
+    e = end_pose("ground_to_box", base, M.quat_from_yaw(yaw + math.radians(5.0)), q, box_pos, box_quat)
+    assert e["end_x_m"].item() == pytest.approx(-0.05, abs=1e-5) and e["end_y_m"].item() == pytest.approx(0.02, abs=1e-5)
+    assert e["end_z_m"].item() == pytest.approx(0.30, abs=1e-5) and e["end_yaw_deg"].item() == pytest.approx(5.0, abs=1e-3)
+    assert e["end_pitch_deg"].item() == pytest.approx(0.0, abs=1e-4)
+    assert [e[f"q_{n}"].item() for n in C.JOINT_NAMES] == list(range(12))
+    # jump 2: measured from the middle of the platform's front edge, at its top, +x
+    e = end_pose("box_to_platform", torch.tensor([[2.3, -0.1, 0.8]]), IDENTITY, q, box_pos, box_quat)
+    assert e["end_x_m"].item() == pytest.approx(0.3, abs=1e-5) and e["end_y_m"].item() == pytest.approx(-0.1, abs=1e-5)
+    assert e["end_z_m"].item() == pytest.approx(0.8 - C.PLATFORM_SIZE[2], abs=1e-5)
+
+
+def test_end_pose_summary():
+    def row(outcome, jump, x):
+        return {"trial_id": 0, "outcome": outcome, "jump": jump, "end_x_m": x, "end_y_m": 0.0, "end_z_m": 0.3,
+                "end_yaw_deg": 0.0, "end_roll_deg": 0.0, "end_pitch_deg": 0.0, "q_FL_hip_joint": 0.1}  # fmt: skip
+
+    rows = [row("success", "real_jump", x) for x in (-0.1, 0.0, 0.1)]
+    rows += [row("success", "no_jump_1", 0.5), row("fall_contact", "real_jump", 0.9)]  # not counted
+    stats, lines = end_pose_summary(rows)
+    assert stats["end_x_m"]["min"] == pytest.approx(-0.1) and stats["end_x_m"]["max"] == pytest.approx(0.1)
+    assert stats["end_x_m"]["mean"] == pytest.approx(0.0) and stats["q_FL_hip_joint"]["mean"] == pytest.approx(0.1)
+    assert "3 successes" in lines[0] and len(lines) == 4
+    assert end_pose_summary(rows[3:]) == ({}, ["End pose: no success after a real jump"])
 
 
 def test_knee_positions():

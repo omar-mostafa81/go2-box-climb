@@ -6,7 +6,8 @@
                            and the state of its one jump (real jump, landing; landing.py)
     jump_obs               the policy observation (built by the Isaac-free observation.py)
     track_* rewards        closeness to the reference at the current time
-    success_after_jump     the success bonus, paid only after a real jump (landing.py)
+    success_after_jump     the success bonus, paid only after a real jump (landing.py;
+                           training rules "jump", the default)
     JumpSuccess            success termination (conditions held for JUMP_SUCCESS_SETTLE_S)
     open_loop_actions      actions that just replay the reference's joint angles (checks)
 
@@ -36,8 +37,10 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (
 from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     JumpState,
+    check_rules,
     front_leg_errors,
     landing_joint_targets,
+    update_front_landing,
     update_jump,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observation
@@ -96,6 +99,10 @@ class JumpReferenceCommand(CommandTerm):
         # the attempt's one jump (landing.py), per env; updated once per policy step (_update_jump)
         self.jump = JumpState(n, self.device)
         self._jump_step = -1  # common_step_counter of the last update
+        # training rules "landing" only (landing.update_front_landing): in_flight, jumped, landed (N,), touched (N, 4)
+        self.rules = check_rules(cfg.rules)
+        self.landing_flags = [torch.zeros(n, dtype=torch.bool, device=self.device) for _ in range(3)]
+        self.landing_flags.append(torch.zeros(n, 4, dtype=torch.bool, device=self.device))
         self.feet_sensor = SceneEntityCfg(cfg.contact_sensor_name, body_names=list(FEET), preserve_order=True)
         self.feet_sensor.resolve(env.scene)
         sensor = env.scene.sensors[cfg.contact_sensor_name]
@@ -153,11 +160,15 @@ class JumpReferenceCommand(CommandTerm):
         on_top = feet_on_target(self.cfg.jump, feet, box_pos, box_quat, FOOT_RADIUS)
         fresh = self._env.episode_length_buf > 0  # right after a reset the sensor still shows the previous attempt
         update_jump(self.jump, self.time(), foot_contact, other_contact, on_start, on_top, fresh)
+        if self.rules == "landing":
+            liftoff = self.track.front_liftoff_time
+            update_front_landing(*self.landing_flags, self.time(), liftoff, foot_contact, on_top, fresh)
 
     def front_landed(self) -> torch.Tensor:
-        """(N,) True once a front foot is down on the target top after a real jump (landing.py)."""
+        """(N,) True once a front foot is down on the target top after a real jump (training rules "jump"),
+        or after a flight whose every first touch was on the target top (rules "landing"; landing.py)."""
         self._update_jump()
-        return self.jump.landed
+        return self.landing_flags[2] if self.rules == "landing" else self.jump.landed
 
     def jump_broken(self) -> torch.Tensor:
         """(N,) True once the attempt has broken the jump rule (landing.py)."""
@@ -236,6 +247,8 @@ class JumpReferenceCommand(CommandTerm):
         self.box_gap[ids], self.box_offset_y[ids], self.box_yaw[ids] = s.box_gap, s.box_offset_y, s.box_yaw
         self.start_distance[ids] = s.start_distance
         self.jump.reset(ids, t0, self.track.flight_start_time, self.track.landing_time)
+        for flag in self.landing_flags:  # rules "landing": False at every reset, also part-way starts
+            flag[ids] = False
         if self.cfg.push_speed > 0:  # stress test: one push at a random time before the planned landing
             self.push_time[ids] = t0 + torch.rand(n, device=self.device) * (self.track.landing_time - t0).clamp(min=0.0)
             self.pushed[ids] = False
@@ -299,6 +312,7 @@ class JumpReferenceCommandCfg(CommandTermCfg):
     push_speed: float = 0.0  # one push of this size [m/s], random direction, before the planned landing
     # calm landing (landing.py): once the front feet are down again, front legs -> final pose
     calm_front_landing: bool = True
+    rules: str = "jump"  # training rules (landing.RULES): what the landing rewards need; set by env cfg set_rules()
     contact_sensor_name: str = "contact_forces"
     foot_contact_force: float = 1.0  # [N] a foot counts as touching above this force
 
