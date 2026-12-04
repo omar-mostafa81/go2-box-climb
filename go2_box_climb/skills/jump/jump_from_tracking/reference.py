@@ -263,59 +263,30 @@ def jump_surfaces(jump: str) -> tuple[float, float]:
     return C.BOX_SIZE[2], C.PLATFORM_SIZE[2]
 
 
-def jump2_from_jump1(ref: JumpReference, start_distance: float | None = None) -> JumpReference:
-    """A jump-2 reference (box -> platform) made from a jump-1 plan (ground -> box): the same motion,
-    moved up by the box height and forward from the box face to the platform face.
-
-    Both jumps rise by the box height (ground -> box top, box top -> platform top), so the robot
-    starts as far from the platform face as the jump-1 plan starts from the box face, and lands as
-    far past it. With ``start_distance`` [m] the whole motion is then moved along x so that the base
-    starts that far behind the platform face (the box is too short for jump 1's start distance).
-    Timing, joint angles, body orientation and foot contacts are unchanged. Whether the feet fit on
-    the box top before take-off (box at planned_box_pos) is checked by
-    scripts/jump_from_tracking/jump2_from_jump1.py.
-    """
-    (g0, g1), (b0, b1) = jump_surfaces("ground_to_box"), jump_surfaces("box_to_platform")
-    if not np.isclose(g1 - g0, b1 - b0):
-        raise ValueError("jump2_from_jump1 needs both jumps to rise by the same height")
-    box_face_x = planned_box_pos("ground_to_box")[0] - C.BOX_SIZE[0] / 2  # jump 1's target edge
-    base_pos = np.array(ref.base_pos, dtype=float, copy=True)
-    base_pos[:, 0] += C.PLATFORM_FRONT_X - box_face_x  # jump 2's target edge: the platform face
-    base_pos[:, 2] += b0 - g0
-    if start_distance is not None:
-        base_pos[:, 0] += (C.PLATFORM_FRONT_X - start_distance) - base_pos[0, 0]
-    return JumpReference(
-        t=np.array(ref.t, copy=True),
-        base_pos=base_pos,
-        base_quat=np.array(ref.base_quat, copy=True),
-        joint_pos=np.array(ref.joint_pos, copy=True),
-        foot_contact=np.array(ref.foot_contact, copy=True),
-    )
-
-
 def placeholder_reference(jump: str, dt: float = C.POLICY_DT) -> JumpReference:
     """A smooth fake jump in the JumpReference format (NOT physically planned; see module docstring).
 
     Nominal start (the box where the jump is planned, planned_box_pos: centered, square):
         ground_to_box:   base JUMP1_START_DISTANCE[0] behind the box face -> above the box center
                          (box flush against the platform)
-        box_to_platform: on the box (JUMP2_BOX_GAP from the platform), base in the middle of
-                         JUMP2_START_DISTANCE behind the platform face -> middle of the
-                         platform's clear landing zone
+        box_to_platform: on the box (JUMP2_BOX_GAP from the platform), the default stance
+                         centered on it front to back -> middle of the platform's clear
+                         landing zone (the real jump 2 starts in jump 1's final pose instead)
     Feet touch the start surface at the start and the target surface at the end (via
     forward kinematics), the body stays level and faces +x.
     """
     # Imported here: standing_pose belongs to the walking part; we only use its function.
     from go2_box_climb.envs.locomotion.standing_pose import standing_joint_pos
 
-    from .kinematics import stance_height
+    from .kinematics import foot_positions_base, stance_height
 
     s0, s1 = jump_surfaces(jump)
     if jump == "ground_to_box":
         x0 = C.BOX_TARGET_POS[0] - C.BOX_SIZE[0] / 2 - C.JUMP1_START_DISTANCE[0]
         x1 = C.BOX_TARGET_POS[0]
-    else:
-        x0 = C.PLATFORM_FRONT_X - sum(C.JUMP2_START_DISTANCE) / 2
+    else:  # the default stance's feet (about 48 cm apart, front to back) centered on the box
+        feet_x = foot_positions_base(torch.as_tensor(C.DEFAULT_JOINT_POS, dtype=torch.float64).unsqueeze(0))[0, :, 0]
+        x0 = planned_box_pos(jump)[0] - float(feet_x.max() + feet_x.min()) / 2
         x1 = C.PLATFORM_FRONT_X + C.PLATFORM_CLEAR_DEPTH / 2
 
     def pose(h: float | None) -> torch.Tensor:  # standing pose for body height h (None = default pose)

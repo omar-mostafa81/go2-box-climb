@@ -119,10 +119,12 @@ BOX_GAP_RANGE = (0.0, 0.15)  # gap between the box and the platform face [m]
 BOX_LATERAL_RANGE = (-0.15, 0.15)  # sideways offset of the box [m]
 BOX_YAW_RANGE = (-np.deg2rad(15.0), np.deg2rad(15.0))  # box rotation [rad]
 # Jump 2 (box -> platform) starts with the box this far from the platform face, square to it (no rotation); fixed.
-# Jump 1 is not affected.
-JUMP2_BOX_GAP = 0.10  # [m]
-# Jump 2 starts in the default pose (the orchestrator brings the robot back to it after jump 1), centered on
-# the box sideways, heading within JUMP_START_YAW, with its base this far behind the platform face. Narrow on
-# purpose: the default stance (feet about 48 cm apart, front to back) only just fits on the 60 cm box top
-# (every foot fully on it, also turned by JUMP_START_YAW: 36.2-38.8 cm, scripts/jump_from_tracking/jump2_from_jump1.py).
-JUMP2_START_DISTANCE = (0.365, 0.385)  # [m]
+# 6 cm: from the TO box-position study (report 4.3), the only gap where every checked case lands without a
+# bounce. Jump 1 is not affected (it trains over BOX_GAP_RANGE, which contains 6 cm).
+JUMP2_BOX_GAP = 0.06  # [m]
+# Jump 2 starts where jump 1 ends: in jump 1's final pose, at jump 1's planned landing spot on the box (the
+# jump-2 reference starts there). Training and evaluation move that start along x by up to this much
+# (+ = farther from the platform); sideways it moves with the box, its heading is within JUMP_START_YAW.
+# Small on purpose (report 4.3): closer, the head meets the platform face while crouching; farther, the jump
+# is longer than the motors can push for.
+JUMP2_START_SHIFT = (-0.01, 0.01)  # [m]
