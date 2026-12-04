@@ -38,8 +38,10 @@ from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     JumpState,
     check_rules,
+    feet_moved_cost,
     front_leg_errors,
     landing_joint_targets,
+    update_feet_down,
     update_front_landing,
     update_jump,
 )
@@ -103,6 +105,9 @@ class JumpReferenceCommand(CommandTerm):
         self.rules = check_rules(cfg.rules)
         self.landing_flags = [torch.zeros(n, dtype=torch.bool, device=self.device) for _ in range(3)]
         self.landing_flags.append(torch.zeros(n, 4, dtype=torch.bool, device=self.device))
+        # feet stay where they land (landing.update_feet_down): recorded since the reference's landing time, and where
+        self.foot_down = torch.zeros(n, 4, dtype=torch.bool, device=self.device)
+        self.foot_down_xy = torch.zeros(n, 4, 2, device=self.device)
         self.feet_sensor = SceneEntityCfg(cfg.contact_sensor_name, body_names=list(FEET), preserve_order=True)
         self.feet_sensor.resolve(env.scene)
         sensor = env.scene.sensors[cfg.contact_sensor_name]
@@ -160,6 +165,8 @@ class JumpReferenceCommand(CommandTerm):
         on_top = feet_on_target(self.cfg.jump, feet, box_pos, box_quat, FOOT_RADIUS)
         fresh = self._env.episode_length_buf > 0  # right after a reset the sensor still shows the previous attempt
         update_jump(self.jump, self.time(), foot_contact, other_contact, on_start, on_top, fresh)
+        landing_time = self.track.landing_time
+        update_feet_down(self.foot_down, self.foot_down_xy, feet[..., :2], foot_contact, self.time(), landing_time, fresh)
         if self.rules == "landing":
             liftoff = self.track.front_liftoff_time
             update_front_landing(*self.landing_flags, self.time(), liftoff, foot_contact, on_top, fresh)
@@ -169,6 +176,12 @@ class JumpReferenceCommand(CommandTerm):
         or after a flight whose every first touch was on the target top (rules "landing"; landing.py)."""
         self._update_jump()
         return self.landing_flags[2] if self.rules == "landing" else self.jump.landed
+
+    def feet_down(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """(N, 4) bool and (N, 4, 2) [m, env frame]: the feet recorded since the reference's landing time,
+        and where each first touched down (landing.update_feet_down)."""
+        self._update_jump()
+        return self.foot_down, self.foot_down_xy
 
     def jump_broken(self) -> torch.Tensor:
         """(N,) True once the attempt has broken the jump rule (landing.py)."""
@@ -249,6 +262,7 @@ class JumpReferenceCommand(CommandTerm):
         self.jump.reset(ids, t0, self.track.flight_start_time, self.track.landing_time)
         for flag in self.landing_flags:  # rules "landing": False at every reset, also part-way starts
             flag[ids] = False
+        self.foot_down[ids] = False
         if self.cfg.push_speed > 0:  # stress test: one push at a random time before the planned landing
             self.push_time[ids] = t0 + torch.rand(n, device=self.device) * (self.track.landing_time - t0).clamp(min=0.0)
             self.pushed[ids] = False
@@ -424,6 +438,16 @@ def feet_planted(
     n = contact.float().sum(dim=-1)
     mean = torch.where(contact, score, torch.zeros_like(score)).sum(dim=-1) / n.clamp(min=1.0)
     return torch.where(n > 0, mean, torch.ones_like(mean))
+
+
+def feet_moved_after_landing(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:
+    """(N,) cost in [0, 1], use with a negative weight (landing.feet_moved_cost): from the reference's
+    landing time on, how far the feet have moved horizontally from where they first touched down then;
+    a step and a slide both count, a foot that stays where it came down costs nothing."""
+    cmd = reference_term(env, command_name)
+    down, down_xy = cmd.feet_down()
+    feet = _t(cmd.robot.data.body_pos_w)[:, cmd.feet_bodies, :2] - env.scene.env_origins[:, :2].unsqueeze(1)
+    return feet_moved_cost(down, down_xy, feet, std)
 
 
 def success_after_jump(env: ManagerBasedRLEnv, command_name: str, term_key: str = "success") -> torch.Tensor:

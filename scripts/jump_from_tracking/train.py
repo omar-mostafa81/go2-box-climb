@@ -14,6 +14,10 @@ Real training (no window), with the final reference in references/:
 
 --rules picks the training rules (landing.py): "jump" (default) or "landing" (landing only).
 
+--load <checkpoint> continues training from a trained policy (fine-tuning, e.g. after a reward
+change), with the full start ranges from the first iteration (no curriculum); --max_iterations
+then counts the extra iterations.
+
 Output: logs/rsl_rl/go2_jump_track_<jump>/<date_time>[_<run_name>]/: checkpoints
 model_<iteration>.pt every 50 iterations, TensorBoard files, params/ (the exact settings
 used, plus a copy of the reference as params/reference.npz) and plots/training.png,
@@ -74,6 +78,8 @@ from go2_box_climb.utils.runs import RSL_RL_LOGS  # noqa: E402
 
 def main():
     env_cfg = resolve_presets(JumpTrackEnvCfg().configure(args.jump, str(reference)).set_rules(args.rules))
+    if args.load:  # the loaded policy already handles the full start ranges: no curriculum from nominal again
+        env_cfg.commands.jump_reference.randomization_ramp_steps = None
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.sim.device = args.device
     env_cfg.seed = args.seed

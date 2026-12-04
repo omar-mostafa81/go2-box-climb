@@ -62,7 +62,9 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     front_liftoff_time,
     jump_category,
     jump_summary,
+    feet_moved_cost,
     landing_joint_targets,
+    update_feet_down,
     update_front_landing,
     update_jump,
 )
@@ -715,6 +717,36 @@ def test_landing_joint_targets():
     assert torch.equal(out[1, front], final[front])  # landed: front legs -> final pose
     assert torch.equal(out[1, rear], ref[1, rear])  # ... rear legs keep the reference
     assert torch.equal(ref, torch.zeros(2, 12))  # the input is not changed
+
+
+def test_feet_stay_after_landing():
+    """Feet are recorded where they first touch from the reference's landing time on; moving away costs."""
+    down, down_xy = torch.zeros(1, 4, dtype=torch.bool), torch.zeros(1, 4, 2)
+    fresh, landing = torch.tensor([True]), 0.6
+    xy = torch.tensor([[[0.5, 0.1], [0.5, -0.1], [0.1, 0.1], [0.1, -0.1]]])
+    front_only = torch.tensor([[True, True, False, False]])
+    # before the landing time nothing is recorded, even for feet that touch: no cost
+    update_feet_down(down, down_xy, xy, front_only, torch.tensor([0.5]), landing, fresh)
+    assert not down.any() and feet_moved_cost(down, down_xy, xy, 0.1).item() == 0.0
+    # not fresh (contact data from the previous attempt): nothing either
+    update_feet_down(down, down_xy, xy, front_only, torch.tensor([0.7]), landing, torch.tensor([False]))
+    assert not down.any()
+    # the front feet touch: recorded where they are; standing still costs nothing
+    update_feet_down(down, down_xy, xy, front_only, torch.tensor([0.7]), landing, fresh)
+    assert down.tolist() == [[True, True, False, False]] and torch.equal(down_xy[0, :2], xy[0, :2])
+    assert feet_moved_cost(down, down_xy, xy, 0.1).item() == 0.0
+    # the rear feet come down later, the front feet already moved: their first spots stay recorded
+    moved = xy.clone()
+    moved[0, :2, 0] += 0.18  # both front feet stepped 18 cm forward
+    update_feet_down(down, down_xy, moved, torch.ones(1, 4, dtype=torch.bool), torch.tensor([0.8]), landing, fresh)
+    assert down.all() and torch.equal(down_xy[0, :2], xy[0, :2]) and torch.equal(down_xy[0, 2:], moved[0, 2:])
+    step = 1.0 - math.exp(-(0.18**2) / 0.1**2)
+    assert feet_moved_cost(down, down_xy, moved, 0.1).item() == pytest.approx(2 * step / 4, rel=1e-5)
+    # a small slip costs little; the cost never goes above 1
+    slip = xy.clone()
+    slip[0, :, 0] += 0.03
+    assert feet_moved_cost(down, down_xy, slip, 0.1).item() < 0.1
+    assert feet_moved_cost(down, down_xy, xy + 10.0, 0.1).item() == pytest.approx(1.0)
 
 
 # --- motion measures (eval.py --motion) ------------------------------------------------------

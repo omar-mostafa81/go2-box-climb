@@ -16,7 +16,9 @@ conditions (see mdp.JumpReferenceCommand).
                   the success bonus and the landing rewards need ONE real jump: a flight from
                   the start surface, every foot first down on the target top
                   (skills/jump/jump_from_tracking/landing.py); feet that touch something do
-                  not slide (feet_planted). ``set_rules("landing")`` (train.py --rules) uses
+                  not slide (feet_planted); from the planned landing on, feet stay where they
+                  came down: no step forward to reach the planned final position
+                  (feet_moved, landing.py). ``set_rules("landing")`` (train.py --rules) uses
                   the landing-only rules instead (landing.RULES)
     training      PPO with left-right mirrored copies of every sample (agents.py,
                   skills/jump/jump_from_tracking/mirror.py)
@@ -76,6 +78,10 @@ WEIGHTS = {
     "feet_on_target": 1.0,  # per step, from the planned landing on
     "front_legs_hold": 1.0,  # per step, once the front feet are down (calm landing, per leg)
     "feet_planted": 1.0,  # per step: the feet that touch something do not slide (1 when none touches)
+    # per step, from the planned landing on: feet moved from where they came down (a step or a slide). It must
+    # outweigh the base-position reward's pull to the planned final position: landing 20 cm short loses
+    # 2 x 0.36 of track_base_xy per step, stepping both front feet 18 cm forward costs 3 x 0.48
+    "feet_moved": -3.0,
     "success": 250.0,
     "fall": -250.0,
     "action_rate": -0.01,
@@ -94,6 +100,8 @@ TRACK_STD = {
     # one (~1.2 rad) ~0
     "front_legs_hold": 0.5,
     "feet_planted": 0.2,  # [m/s] horizontal speed of a touching foot: 0.2 m/s scores 0.37
+    # [m] how far a foot is from where it came down: a step of 18 cm costs 0.96, a 3 cm slip 0.09
+    "feet_moved": 0.1,
 }
 FOOT_CONTACT_FORCE = 1.0  # [N] a foot counts as touching above this force
 FEET_SENSOR = SceneEntityCfg("contact_forces", body_names=list(mdp.FEET), preserve_order=True)
@@ -228,6 +236,11 @@ class RewardsCfg:
         func=mdp.feet_on_target_after_landing,
         weight=WEIGHTS["feet_on_target"],
         params={"command_name": COMMAND, "asset_cfg": FEET_BODIES},
+    )
+    feet_moved = RewTerm(
+        func=mdp.feet_moved_after_landing,
+        weight=WEIGHTS["feet_moved"],
+        params={"command_name": COMMAND, "std": TRACK_STD["feet_moved"]},
     )
     success = RewTerm(func=mdp.success_after_jump, weight=WEIGHTS["success"], params={"command_name": COMMAND})
     fall = RewTerm(
