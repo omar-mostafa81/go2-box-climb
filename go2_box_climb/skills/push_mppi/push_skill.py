@@ -39,13 +39,17 @@ from go2_box_climb.common.state import TaskState
 from go2_box_climb.skills.locomotion import PUSH_BODY_HEIGHT, WalkSkill, has_fallen
 
 from .model import DEFAULT_GOAL, SIDE_NAMES, face_gap, nearest_side, side_direction, wrap_angle, wrap_yaw90
+from .cost import CostWeights
 from .mppi import MPPIConfig, MPPIPlanner
-from .distance_field import FieldBuilder
+from .distance_field import BoxFieldBuilder, FieldBuilder, StraightGuideBuilder
 from .path_planner import PathTracker
 
 
 @dataclass
 class PushConfig:
+    """Push skill settings. The defaults are the preset "mppi_planner" (see PRESETS below): walking-distance
+    field + Dubins box path, gated push with near-goal relax, route heading, strong approach weights."""
+
     mppi: MPPIConfig = field(default_factory=MPPIConfig)
     goal: tuple[float, float, float] = DEFAULT_GOAL  # goal box pose (x [m], y [m], yaw [rad]), env frame
     platform: bool = True  # planner models the platform wall (False on open floor)
@@ -77,9 +81,9 @@ class PushConfig:
     contact_gap: float = 0.01  # head within this of the nearest box side counts as contact [m]
     contact_timeout: float = 40.0  # no contact by then -> no_contact [s]
     timeout: float = 40.0  # [s]
-    # Box path. "direct" (default): MPPI aims at the goal. "dubins" (EXPERIMENTAL, path_planner.py):
-    # a Dubins path for the box is planned and MPPI aims at a carrot on it; settings below.
-    path_mode: str = "direct"
+    # Box path. "dubins" (default, path_planner.py): a Dubins path for the box is planned and MPPI aims
+    # at a carrot on it; settings below. "direct": MPPI aims at the goal.
+    path_mode: str = "dubins"
     rho: float = 0.59  # box turning radius = 1.2 x 0.49 m (tightest turn measured on the planar model) [m]
     lookahead: float = 0.4  # carrot this far along the path ahead of the box's closest point [m]
     waypoint_spacing: float = 0.2  # [m]
@@ -87,11 +91,53 @@ class PushConfig:
     beta: float = 1.0  # candidate score = path length + beta * head distance to the first push point [-]
     hysteresis: float = 0.2  # switch candidate only if its score is >= 20 % lower [-]
     final_zone: float = 0.5  # box within this of the goal: aim at the goal, no replanning [m]
-    # Heading term (cost.py). "always" (default): the robot must face the push direction everywhere;
-    # "near" (for experiments): only near the push point, weight exp(-walk / heading_length).
-    heading_mode: str = "always"
+    # Heading term (cost.py). "route" (default): face the walking route while walking, d once ready;
+    # "always": the robot must face the push direction everywhere; "near" (for experiments): only near
+    # the push point, weight exp(-walk / heading_length).
+    heading_mode: str = "route"
     heading_length: float = 0.5  # L_h [m]
-    # Approach cost: walking distance around the box (and the platform) on a grid (distance_field.py)
+    # Route settings (cost.py). Readiness g = clip((gate_far - walk) / (gate_far - gate_near), 0, 1),
+    # walk = the approach term's head -> push point distance.
+    # push_mode "gated" (default): no reward for moving the box closer while not ready; "blended": no gate.
+    push_mode: str = "gated"
+    gate_near: float = 0.20  # [m]
+    gate_far: float = 0.40  # [m]
+    # Approach weight [1/m] (copied into mppi.weights.approach by the skill; CostWeights.approach = 5 is the
+    # plain-cost value that relax_weights fades back to).
+    approach_weight: float = 15.0
+    walk_terminal_mult: float = 50.0  # terminal += this x approach term at the last state (0 = off) [-]
+    route_min_grad: float = 0.1  # route direction: |field gradient| below this -> straight to p_pre [-]
+    # route(): where the bilinear average of the 4 cell directions is shorter than this (they point
+    # very differently, a ridge between two routes), use the nearest cell's direction [-]
+    route_cancel: float = 0.5
+    # Body clearance while walking (0 = off): the body cost uses the box grown by
+    # walk_clearance x (1 - g), so the body keeps this much extra room until the robot is ready.
+    walk_clearance: float = 0.10  # [m]
+    # Heading weight in heading_mode "route" (None = CostWeights.heading, the same as the other modes).
+    route_heading_weight: float | None = 15.0
+    # Near-goal relax (False = off): n = clip((relax_far - e_box) / (relax_far - relax_near), 0, 1),
+    # e_box = box distance to the target; the gate term is x (1 - n) and the route heading blend uses
+    # max(g, n). The route weights stay; relax_weights (below) fades them too.
+    near_goal_relax: bool = True
+    relax_near: float = 0.15  # [m]
+    relax_far: float = 0.40  # [m]
+    # With near_goal_relax: also fade the route weights back to the plain cost (CostWeights defaults) as n -> 1 (approach weight
+    # to relax_approach_base, walk_terminal_mult to 0, route heading weight to the heading weight,
+    # walk_clearance to 0), so at the goal the cost is the plain cost (False = off).
+    relax_weights: bool = True
+    relax_approach_base: float = CostWeights.approach  # the plain-cost (CostWeights default) approach weight [1/m]
+    # Box path (EXPERIMENTAL; cost.py). "direct" (default): box distance and push direction straight to the
+    # goal. "field": from a distance field for the box center to the pre-goal point goal - pre_goal_dist *
+    # lane, around the platform grown by the box half-size + box_field_margin (distance_field.build_box_field).
+    box_path_mode: str = "direct"
+    pre_goal_dist: float = 0.5  # [m]
+    box_field_margin: float = 0.10  # [m]
+    box_field_pad: float = 1.0  # box field grid: box-goal rectangle + this on every side [m]
+    # Approach cost: walking distance around the box (and the platform) on a grid (distance_field.py).
+    # approach_mode "straight" (preset mppi_only): straight distance head -> push point instead, and
+    # the route direction is the unit vector head -> p_pre (cost.py); no field is built then
+    # (distance_field.StraightGuide). Default "field".
+    approach_mode: str = "field"
     field_size: float = 6.0  # square grid side, centered between the head and the box [m]
     field_cell: float = 0.05  # [m]
     # Obstacles grown by the body half-width + this [m]. Negative: grown by less than the body
@@ -105,6 +151,27 @@ class PushConfig:
     def replan_every(self) -> int:
         """Policy steps between replans (MPPI dt / POLICY_DT, e.g. 0.1 / 0.02 = 5)."""
         return max(1, round(self.mppi.dt / C.POLICY_DT))
+
+
+# Named settings (run_push.py --preset). Every preset lists all the settings it sets, so a preset does
+# not depend on the PushConfig defaults; "mppi_planner" is also the default.
+PRESETS: dict[str, dict] = {
+    # walking-distance field + Dubins box path, strong pull along the route (the default)
+    "mppi_planner": dict(approach_mode="field", path_mode="dubins", box_path_mode="direct", push_mode="gated",
+                         near_goal_relax=True, heading_mode="route", approach_weight=15.0, walk_terminal_mult=50.0,
+                         walk_clearance=0.10, route_heading_weight=15.0, relax_weights=True, field_margin=-0.07),
+    # no planner: straight distance to the push point, box pushed straight at the goal, weak pull
+    "mppi_only": dict(approach_mode="straight", path_mode="direct", box_path_mode="direct", push_mode="gated",
+                      near_goal_relax=True, heading_mode="route", approach_weight=5.0, walk_terminal_mult=0.0,
+                      walk_clearance=0.08, route_heading_weight=None, relax_weights=False, field_margin=-0.07),
+}
+
+
+def preset_config(name: str, **kw) -> PushConfig:
+    """PushConfig with the settings of preset ``name`` (PRESETS); keyword arguments override them."""
+    if name not in PRESETS:
+        raise ValueError(f"unknown preset {name!r} ({' | '.join(PRESETS)})")
+    return PushConfig(**{**PRESETS[name], **kw})
 
 
 def yaw_of(q_xyzw: np.ndarray) -> float:
@@ -154,11 +221,29 @@ def make_tracker(cfg: PushConfig, head_x: float):
                        head_x, C.BOX_SIZE[0] / 2, cfg.goal, final_zone=cfg.final_zone)  # fmt: skip
 
 
-def make_field_builder(cfg: PushConfig) -> FieldBuilder:
-    """FieldBuilder for the approach cost, from the PushConfig field settings and the body width."""
+def make_field_builder(cfg: PushConfig) -> FieldBuilder | StraightGuideBuilder:
+    """Builder of the approach guide the planner makes each replan: the walking-distance field
+    (approach_mode "field"), or for "straight" (preset mppi_only) only the straight line to p_pre
+    (StraightGuideBuilder: no grid, no Dijkstra)."""
+    if cfg.approach_mode == "straight":
+        return StraightGuideBuilder(standoff=cfg.field_standoff, switch=cfg.field_switch)
+    if cfg.approach_mode != "field":
+        raise ValueError(f"unknown approach_mode {cfg.approach_mode!r} (field | straight)")
     return FieldBuilder(half_len=C.BOX_SIZE[0] / 2, half_wid=C.BOX_SIZE[1] / 2, inflate=body_box(cfg)[1] + cfg.field_margin,
                         standoff=cfg.field_standoff, lane_half=cfg.field_lane_half, size=cfg.field_size,
-                        cell=cfg.field_cell, switch=cfg.field_switch)  # fmt: skip
+                        cell=cfg.field_cell, switch=cfg.field_switch, route_min_grad=cfg.route_min_grad,
+                        route_cancel=cfg.route_cancel)  # fmt: skip
+
+
+def make_box_field_builder(cfg: PushConfig) -> BoxFieldBuilder | None:
+    """BoxFieldBuilder for box_path_mode="field", None for "direct"."""
+    if cfg.box_path_mode == "direct":
+        return None
+    if cfg.box_path_mode != "field":
+        raise ValueError(f"unknown box_path_mode {cfg.box_path_mode!r} (direct | field)")
+    return BoxFieldBuilder(pre_goal_dist=cfg.pre_goal_dist, inflate=C.BOX_SIZE[0] / 2 + cfg.box_field_margin,
+                           cell=cfg.field_cell, pad=cfg.box_field_pad, route_min_grad=cfg.route_min_grad,
+                           route_cancel=cfg.route_cancel)  # fmt: skip
 
 
 def body_box(cfg: PushConfig) -> tuple[float, float, float]:
@@ -228,15 +313,22 @@ class PushMPPISkill(Skill):
         """``walk``: the walking skill to drive (default: the released walking policy).
         ``head_x``: head contact point ahead of the base [m]; default from the Go2 USD (rule 13)."""
         self.cfg = config or PushConfig()
-        # the cost reads the heading settings from its weights
-        self.cfg.mppi.weights = replace(self.cfg.mppi.weights, heading_mode=self.cfg.heading_mode,
-                                        heading_length=self.cfg.heading_length)  # fmt: skip
+        # the cost reads the heading and route settings from its weights
+        c = self.cfg
+        self.cfg.mppi.weights = replace(c.mppi.weights, approach=c.approach_weight, heading_mode=c.heading_mode, heading_length=c.heading_length,
+                                        push_mode=c.push_mode, gate_near=c.gate_near, gate_far=c.gate_far,
+                                        walk_terminal_mult=c.walk_terminal_mult, walk_clearance=c.walk_clearance,
+                                        route_heading=c.route_heading_weight, near_goal_relax=c.near_goal_relax,
+                                        relax_near=c.relax_near, relax_far=c.relax_far,
+                                        relax_weights=c.relax_weights, approach_base=c.relax_approach_base,
+                                        box_path_mode=c.box_path_mode, approach_mode=c.approach_mode)  # fmt: skip
         self.walk = walk or WalkSkill()
         if head_x is None:
             head_x = go2_geometry().head_lower_pos[0] + self.cfg.contact_margin
         self.planner = MPPIPlanner(head_x, make_field_builder(self.cfg), self.cfg.mppi, goal=self.cfg.goal,
                                    platform=self.cfg.platform, body=body_box(self.cfg),
-                                   tracker=make_tracker(self.cfg, head_x), wall_half_y=self.cfg.wall_half_y)  # fmt: skip
+                                   tracker=make_tracker(self.cfg, head_x), wall_half_y=self.cfg.wall_half_y,
+                                   box_field_builder=make_box_field_builder(self.cfg))  # fmt: skip
         self.command = np.zeros(4)  # last (vx, vy, wz, h) sent to the walking policy
         self.monitor = PushMonitor(self.cfg, self.planner.params)  # hold mode and end rules
         self._steps = 0

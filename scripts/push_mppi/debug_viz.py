@@ -5,7 +5,11 @@ never change what the planner or the cost do:
     goal pose     semi-transparent green outline of the box at the goal pose
     push point    cyan dot, plus a short cyan arrow along the push direction d
                   (drawn just above the box top so the box does not hide it)
-    head point    small yellow sphere: the head contact point of the planar model
+    head point    small sphere: the head contact point of the planar model, colored by the
+                  readiness g (cost.readiness): yellow = walking (g = 0) -> green = ready (g = 1)
+    route         thin magenta polyline: the walking route from the head to the pre-push point
+                  p_pre, as the route heading follows it: the field's route (mppi_planner), or the
+                  straight line (mppi_only, which builds no field)
 
 Markers are USD point instancers (isaaclab.markers), so they show in gui and stream mode.
 Import only after the app is launched.
@@ -17,10 +21,13 @@ import isaaclab.sim as sim_utils
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 
 from go2_box_climb.common import constants as C
-from go2_box_climb.skills.push_mppi.cost import push_point
+from go2_box_climb.skills.push_mppi.cost import push_point, readiness, walk_distance
 from go2_box_climb.skills.push_mppi.model import head_point
 
-YELLOW, GREEN, CYAN = (1.0, 0.9, 0.1), (0.1, 0.9, 0.3), (0.1, 0.8, 1.0)
+YELLOW, GREEN, CYAN, MAGENTA = (1.0, 0.9, 0.1), (0.1, 0.9, 0.3), (0.1, 0.8, 1.0), (0.9, 0.2, 0.9)
+G_LEVELS = 5  # head colors from yellow (g = 0) to green (g = 1)
+ROUTE_STEP = 0.1  # route polyline: one segment per this length [m]
+ROUTE_Z = 0.03  # route drawn just above the floor [m]
 MARK_Z = C.BOX_SIZE[2] + 0.05  # push point and arrow drawn just above the box top, so they are not hidden [m]
 ARROW_LEN = 0.25  # [m]
 
@@ -41,8 +48,11 @@ class PushDebugViz:
         read again at every update, so a goal set later with set_target() is drawn."""
         self.planner, self.device = planner, device
         unit = (1.0, 1.0, 1.0)
+        shades = [tuple(float(a + (b - a) * k / (G_LEVELS - 1)) for a, b in zip(YELLOW, GREEN)) for k in range(G_LEVELS)]
         self.head = VisualizationMarkers(VisualizationMarkersCfg(prim_path="/Visuals/push/head", markers={
-            "dot": sim_utils.SphereCfg(radius=0.025, visual_material=_mat(YELLOW))}))  # fmt: skip
+            f"g{k}": sim_utils.SphereCfg(radius=0.025, visual_material=_mat(c)) for k, c in enumerate(shades)}))  # fmt: skip
+        self.route = VisualizationMarkers(VisualizationMarkersCfg(prim_path="/Visuals/push/route", markers={
+            "seg": sim_utils.CuboidCfg(size=unit, visual_material=_mat(MAGENTA))}))  # fmt: skip
         self.goal = VisualizationMarkers(VisualizationMarkersCfg(prim_path="/Visuals/push/goal", markers={
             "bar": sim_utils.CuboidCfg(size=unit, visual_material=_mat(GREEN, 0.5))}))  # fmt: skip
         self.push = VisualizationMarkers(VisualizationMarkersCfg(prim_path="/Visuals/push/push_point", markers={
@@ -80,6 +90,18 @@ class PushDebugViz:
                    [[pp[0] + o[0], pp[1] + o[1], z], [mid[0] + o[0], mid[1] + o[1], z], [tip[0] + o[0], tip[1] + o[1], z]],
                    _quat_yaw(np.full(3, dyaw)), [[1, 1, 1], [ARROW_LEN, 0.015, 0.015], [1, 1, 1]], idx=[0, 1, 2])  # fmt: skip
 
-        # head contact point
+        # head contact point, colored by the readiness g; route from the head to p_pre
         h = head_point(X, p.head_x)[0]
-        self._show(self.head, [[h[0] + o[0], h[1] + o[1], head_z]], _quat_yaw(0.0))
+        if p.field is None:  # no field yet (before the first replan)
+            return
+        g = float(readiness(walk_distance(X, p, self.planner.cfg.weights), self.planner.cfg.weights)[0])
+        self._show(self.head, [[h[0] + o[0], h[1] + o[1], head_z]], _quat_yaw(0.0), idx=[round(g * (G_LEVELS - 1))])
+        pts = p.field.trace(h, step=ROUTE_STEP)
+        if len(pts) < 2:
+            pts = np.array([h, h + 1e-3])
+        a, b = pts[:-1], pts[1:]
+        mid, seg = (a + b) / 2, b - a
+        n = len(seg)
+        self._show(self.route, np.c_[mid + o[:2], np.full(n, ROUTE_Z + o[2])],
+                   _quat_yaw(np.arctan2(seg[:, 1], seg[:, 0])),
+                   np.c_[np.linalg.norm(seg, axis=1), np.full(n, 0.015), np.full(n, 0.01)])

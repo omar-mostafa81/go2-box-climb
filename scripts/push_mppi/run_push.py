@@ -11,27 +11,60 @@ Area "open" (L1-L8): after each reset the robot and the box are teleported to an
 of the floor (origin OPEN_ORIGIN = (-5, 0)); the poses are relative to it. The distance from the
 platform to the robot / box is checked every step (warning below 1 m).
 The robot stands still for 0.5 s after each reset before the push starts.
-All planner and cost settings are the PushConfig / MPPIConfig / CostWeights defaults.
+Settings: --preset (push_skill.PRESETS) picks a named set; default mppi_planner (= the PushConfig
+defaults: walking-distance field + Dubins box path, gated push, route heading, approach 15). The other
+preset: mppi_only (the baseline without a planner: straight distance, direct box path, approach 5).
+Any single option below overrides the preset. Everything else is the PushConfig /
+MPPIConfig / CostWeights defaults.
 
 Options: --mode headless|gui|stream (viewing mode), --episodes N, --seed S (MPPI noise seed of
 episode 0; episode k uses S + k, so every episode is different and a rerun repeats them),
 --out_dir DIR (output folder, used by run_study.py),
---path_mode direct|dubins (dubins is experimental), --heading_mode always|near, and
+--preset mppi_planner|mppi_only, and overrides: --path_mode direct|dubins,
+--heading_mode always|near|route, --push_mode blended|gated, --approach_weight W,
+--walk_terminal_mult M, --walk_clearance C, --route_heading_weight W, --[no-]near_goal_relax,
+--[no-]relax_weights, --field_margin M, --box_path_mode direct|field, --approach_mode field|straight; metric thresholds --poke_min, --touch_dist, --correction_dist; and
 --debug_viz: visual-only markers (scripts/push_mppi/debug_viz.py): goal outline, push point with
-the push direction, head contact point. Use it with gui/stream.
+the push direction, head contact point colored by readiness g (yellow walking -> green ready),
+and the walking route from the head to the pre-push point. Use it with gui/stream.
+
+Route metrics (every mode, from the real robot each control step; g_real = readiness from the
+real head position, same formula as the cost, from the mode's own approach distance and route: the
+walking-distance field for mppi_planner, the straight line to p_pre for mppi_only, which builds no
+field):
+    time_to_ready         sim time until g_real >= 1 the first time [s]
+    path_ratio            head path length while g_real < 0.5 / approach distance at the start
+                          (1.0 = followed the route exactly; empty if the start walk <= gate_far)
+    route_heading_err     mean |robot yaw - route direction at the head| while g_real < 0.5 [deg]
+    pokes                 separate windows with g_real < 0.5 in which the box moved > --poke_min
+    box_moved_not_ready   total box travel in those windows [m]
+    body_touches          control steps with g_real < 0.5 and the real body rectangle within
+                          --touch_dist of the box (separating-axis gap; overlap counts too)
+    ess_median            median effective sample size of the MPPI updates (control steps outside
+                          hold mode), out of the number of samples
+    correction_time       sim time from the box first within --correction_dist of the goal until
+                          the end of the episode (success or failure) [s]
+    arrival_lat, arrival_yaw  the box's lateral offset from the goal lane (e_lat) [cm] and |yaw
+                          error| (mod 90 deg) [deg] at that same moment (box first within
+                          --correction_dist of the goal); empty if it never got there
+    hesitation_windows    number of hesitation windows (scripts/push_mppi/hesitation.py); each is
+                          diagnosed once in hesitation.csv (cost of the plan vs scripted pushes, ESS)
 
 Output (ignored by git): logs/push_mppi/<YYYY-MM-DD_HH-MM-SS>/
     steps.csv      one row per policy step: time, robot/box pose, box errors vs the goal (pos, x, y,
                    yaw), command, cost terms, the box side the head touches (front/left/back/right
-                   in the box frame, or none), walking distance to the push point, heading closeness
+                   in the box frame, or none), walking distance to the push point, heading closeness,
+                   readiness g
     episodes.csv   one row per episode: result, end reason, time, final box errors vs the goal
                    (pos, x, y, yaw), time in hold mode, final robot speed and yaw rate, final robot
                    pose relative to the box (side, offset, heading error), sides touched,
-                   closest platform distance, mean field build time
+                   closest platform distance, mean field build time, route metrics (above)
+    hesitation.csv one row per hesitation window x candidate (see hesitation.py)
     push.png       box errors, commands and the largest cost terms over time (episode 0)
 
 Examples (from the repository root):
     python scripts/push_mppi/run_push.py --scenario A --mode stream --debug_viz   # watch one push
+    python scripts/push_mppi/run_push.py --scenario S3 --mode stream --debug_viz --preset mppi_only
     python scripts/push_mppi/run_push.py --scenario L7 --episodes 10              # evaluate (headless)
 """
 
@@ -56,10 +89,37 @@ parser.add_argument("--episodes", type=int, default=1, help="Number of pushes to
 parser.add_argument("--seed", type=int, default=None,
                     help="MPPI noise seed of episode 0; episode k uses seed + k (default: MPPIConfig.seed).")
 parser.add_argument("--out_dir", default=None, help="Output folder (default: logs/push_mppi/<date_time>).")
+parser.add_argument("--preset", choices=("mppi_planner", "mppi_only"), default="mppi_planner",  # push_skill.PRESETS
+                    help="Named settings (push_skill.PRESETS): mppi_planner (default) or mppi_only (the baseline). "
+                         "The options below override single settings of the preset.")
 parser.add_argument("--path_mode", choices=("direct", "dubins"), default=None,
-                    help="Box path: direct (default) or dubins (experimental: carrot on a Dubins path).")
-parser.add_argument("--heading_mode", choices=("always", "near"), default=None,
-                    help="Heading term: always (default) or only near the push point (experiments).")
+                    help="Box path: dubins (carrot on a Dubins path) or direct.")
+parser.add_argument("--heading_mode", choices=("always", "near", "route"), default=None,
+                    help="Heading term: route (face the walking route, then d), always, or near (only near the push point).")
+parser.add_argument("--push_mode", choices=("blended", "gated"), default=None,
+                    help="Box reward: gated (no reward for moving the box while not ready) or blended.")
+parser.add_argument("--approach_weight", type=float, default=None, help="Approach weight [1/m].")
+parser.add_argument("--walk_terminal_mult", type=float, default=None,
+                    help="Terminal += this x approach term at the last state (0 = off).")
+parser.add_argument("--walk_clearance", type=float, default=None,
+                    help="Body cost uses the box grown by this x (1 - g) [m] (0 = off).")
+parser.add_argument("--route_heading_weight", type=float, default=None,
+                    help="Heading weight in heading_mode route.")
+parser.add_argument("--near_goal_relax", action=argparse.BooleanOptionalAction, default=None,
+                    help="Near-goal relax of the gate and route heading.")
+parser.add_argument("--relax_weights", action=argparse.BooleanOptionalAction, default=None,
+                    help="With near_goal_relax: also fade the route weights back to the plain cost near the goal.")
+parser.add_argument("--field_margin", type=float, default=None, help="PushConfig.field_margin [m].")
+parser.add_argument("--box_path_mode", choices=("direct", "field"), default=None,
+                    help="Box path: direct or field (box distance field around the platform; experimental).")
+parser.add_argument("--approach_mode", choices=("field", "straight"), default=None,
+                    help="Approach distance and route direction: field (walking distance) or straight.")
+parser.add_argument("--poke_min", type=float, default=0.02,
+                    help="Metric: a not-ready window is a poke if the box moved more than this [m].")
+parser.add_argument("--touch_dist", type=float, default=0.02,
+                    help="Metric: body within this of the box (while not ready) is a body touch [m].")
+parser.add_argument("--correction_dist", type=float, default=0.30,
+                    help="Metric: correction time starts when the box is first within this of the goal [m].")
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 SC = SCENARIOS[args.scenario]
@@ -90,6 +150,7 @@ from go2_box_climb.skills.push_mppi import (  # noqa: E402
     PushMPPISkill,
     box_errors_planar,
     planar_state,
+    preset_config,
 )
 from go2_box_climb.skills.push_mppi import robot_vs_box  # noqa: E402
 from go2_box_climb.skills.push_mppi.cost import (  # noqa: E402
@@ -97,12 +158,15 @@ from go2_box_climb.skills.push_mppi.cost import (  # noqa: E402
     goal_frame,
     heading_closeness,
     push_point,
+    readiness,
 )
+from go2_box_climb.skills.push_mppi.model import body_separation, wrap_angle  # noqa: E402
+from hesitation import CANDIDATES, HesitationDetector, diagnose, worse_terms  # noqa: E402  (next to this script)
 from go2_box_climb.skills.push_mppi.model import SIDE_NAMES, head_point, nearest_side  # noqa: E402
 from go2_box_climb.utils.runs import REPO_ROOT  # noqa: E402
 
 TERMS = ("box_pos", "aim", "yaw", "line", "approach", "heading", "box_speed", "effort", "smooth", "platform",
-         "body", "terminal")  # fmt: skip
+         "body", "gate", "terminal")  # fmt: skip
 STAND_TIME = 0.5  # robot stands still after the reset / teleport before the push starts [s]
 
 
@@ -170,9 +234,11 @@ def main():
     box_rel = np.array([SC.box[0], SC.box[1], np.deg2rad(SC.box[2])])
     goal_rel = np.array(DEFAULT_GOAL) if SC.goal is None else np.array([SC.goal[0], SC.goal[1], np.deg2rad(SC.goal[2])])
     goal = goal_rel + offset
-    cfg = PushConfig(mppi=mppi, platform=SC.platform, timeout=SC.timeout)
-    cfg.path_mode = args.path_mode or cfg.path_mode
-    cfg.heading_mode = args.heading_mode or cfg.heading_mode
+    overrides = {k: getattr(args, k) for k in ("path_mode", "heading_mode", "push_mode", "approach_weight",
+                                               "walk_terminal_mult", "walk_clearance", "route_heading_weight",
+                                               "near_goal_relax", "relax_weights", "field_margin", "box_path_mode",
+                                               "approach_mode") if getattr(args, k) is not None}  # fmt: skip
+    cfg = preset_config(args.preset, mppi=mppi, platform=SC.platform, timeout=SC.timeout, **overrides)
     skill = PushMPPISkill(config=cfg)
     viz = None
     if args.debug_viz:
@@ -182,13 +248,20 @@ def main():
         viz = PushDebugViz(skill.planner, sim.device)
         head_dz = go2_geometry().head_lower_pos[2]  # head frame height above the base [m]
     skill.set_target(goal)
+    print(f"[INFO] Preset {args.preset}" + (f" with overrides {overrides}" if overrides else "") + ".")
     print(f"[INFO] Scenario {args.scenario}: area {SC.area}, platform {'on' if SC.platform else 'off'}, seeds {base_seed}..{base_seed + args.episodes - 1}, horizon {mppi.horizon} steps ({mppi.horizon * mppi.dt:.1f} s), "
           f"samples {mppi.num_samples}, timeout {cfg.timeout:.0f} s, tolerance (hold and success) "
           f"{100 * cfg.tol_pos:.0f} cm / {np.degrees(cfg.tol_yaw):.0f} deg. Head contact point "
           f"{skill.planner.params.head_x:.3f} m ahead of the base. Path mode {cfg.path_mode}"
           + (f" (rho {cfg.rho} m, lookahead {cfg.lookahead} m)" if cfg.path_mode == "dubins" else "")
           + f". Heading mode {cfg.heading_mode}" + (f" (L_h {cfg.heading_length} m)" if cfg.heading_mode == "near" else "")
-          + f". Approach: walking-distance field (cell {cfg.field_cell} m, margin {cfg.field_margin} m)"
+          + f". Box path mode {cfg.box_path_mode}"
+          + (f" (pre-goal {cfg.pre_goal_dist} m, margin {cfg.box_field_margin} m)" if cfg.box_path_mode == "field" else "")
+          + f". Push mode {cfg.push_mode}" + (f" (gate {cfg.gate_near}-{cfg.gate_far} m)" if cfg.push_mode == "gated" else "")
+          + f". Walk terminal mult {cfg.walk_terminal_mult}, walk clearance {cfg.walk_clearance} m, route heading "
+            f"weight {cfg.route_heading_weight}, near-goal relax {cfg.near_goal_relax} (weights {cfg.relax_weights})"
+          + f". Approach: {'walking-distance field' if cfg.approach_mode == 'field' else 'straight distance'} (weight {skill.cfg.mppi.weights.approach}, cell {cfg.field_cell} m, "
+            f"margin {cfg.field_margin} m)"
           + f". Output: {out_dir}")  # fmt: skip
 
     def touched_side(x) -> str:
@@ -239,8 +312,12 @@ def main():
     step_file = open(out_dir / "steps.csv", "w", newline="")
     steps = csv.writer(step_file)
     steps.writerow(["episode", "t", "rx", "ry", "ryaw", "bx", "by", "byaw", "err_pos", "err_x", "err_y", "err_yaw",
-                    "e_lat", "s", "vx", "vy", "wz", "h", *TERMS, "side", "walk_dist", "closeness"])  # fmt: skip
+                    "e_lat", "s", "vx", "vy", "wz", "h", *TERMS, "side", "walk_dist", "closeness", "g"])  # fmt: skip
     episodes = []
+    hes_file = open(out_dir / "hesitation.csv", "w", newline="")
+    hes = csv.writer(hes_file)
+    hes.writerow(["episode", "window", "t_start", "duration_s", "trigger", "ess_start", "ess_mean", "num_samples",
+                  "candidate", "total", "diff_vs_plan", "cheaper_than_plan", "worse_terms", *TERMS])  # fmt: skip
 
     for ep in range(args.episodes):
         if not simulation_app.is_running():
@@ -257,6 +334,31 @@ def main():
         status, t = SkillStatus.RUNNING, 0.0
         clearance = np.inf  # closest the robot (base, head) or the box came to the platform [m]
         touches = {n: 0 for n in SIDE_NAMES}  # policy steps with the head on each box side
+        # route metrics (see the module docstring)
+        rm = dict(start_walk=None, ready_t=None, path=0.0, head_err=[], pokes=0, moved=0.0, win=None,
+                  prev_head=None, prev_box=None, touches=0, corr_t=None, ess=[], arr_lat="", arr_yaw="")  # win: box travel in the open not-ready window
+        det, hw = HesitationDetector(C.POLICY_DT), None  # hesitation detector; hw: the open window (dict) or None
+        n_windows = 0
+
+        def close_hesitation(t_end):
+            nonlocal hw
+            if hw is None:
+                return
+            res = hw["res"]
+            for cand in CANDIDATES:
+                r = res[cand]
+                hes.writerow([ep, hw["n"], round(hw["t"], 2), round(t_end - hw["t"], 2), hw["trigger"], round(hw["ess"][0], 1),
+                              round(float(np.mean(hw["ess"])), 1), mppi.num_samples, cand, round(r["total"], 2),
+                              round(r["total"] - res["plan"]["total"], 2), int(r["total"] < res["plan"]["total"]),
+                              worse_terms(res, cand) if cand != "plan" else "",
+                              *(round(r.get(k, 0.0), 3) for k in TERMS)])  # fmt: skip
+            hw = None
+
+        def close_window():
+            if rm["win"] is not None and rm["win"] > args.poke_min:
+                rm["pokes"] += 1
+                rm["moved"] += rm["win"]
+            rm["win"] = None
         while simulation_app.is_running():
             t0 = time.time()
             state = read_state(t)
@@ -287,13 +389,51 @@ def main():
             clearance = min(clearance, near)
             # walk_dist = the approach term's head -> push point distance; closeness = heading weight
             P, W = skill.planner.params, skill.cfg.mppi.weights
-            pp, _ = push_point(x[None], P, W)
-            walk = approach_distance(head_point(x[None], P.head_x), pp, P.field)
+            pp, dd = push_point(x[None], P, W)
+            walk = approach_distance(head_point(x[None], P.head_x), pp, P.field, W.approach_mode)  # the cost's own
             close = float(heading_closeness(walk, W)[0])
+            g = float(readiness(walk, W)[0])
+            hd, bx = head_point(x[None], P.head_x)[0], x[3:5]
+            rm["start_walk"] = float(walk[0]) if rm["start_walk"] is None else rm["start_walk"]
+            if rm["ready_t"] is None and g >= 1.0:
+                rm["ready_t"] = t
+            if not skill.hold and np.isfinite(skill.planner.last_ess):
+                rm["ess"].append(skill.planner.last_ess)
+            if rm["corr_t"] is None and err[0] <= args.correction_dist:
+                rm["corr_t"] = t
+                rm["arr_lat"] = round(100 * float(gf["e_lat"][0]), 1)
+                rm["arr_yaw"] = round(abs(float(np.degrees(err[3]))), 1)
+            if g < 0.5 and float(body_separation(x[None], P)[0]) > -args.touch_dist:
+                rm["touches"] += 1
+            trig = det.update(skill.hold, float(np.linalg.norm(hd - pp[0])), float(np.linalg.norm(state.box_lin_vel[:2])),
+                              float(np.linalg.norm(state.base_lin_vel[:2])), float(skill.command[0]))  # fmt: skip
+            if trig is not None and hw is None and P.field is not None:  # a window opens: diagnose once
+                n_windows += 1
+                res = diagnose(skill.planner, x, dd[0])
+                hw = dict(n=n_windows, t=t, trigger=trig, res=res, ess=[skill.planner.last_ess])
+                cheaper = [c for c in CANDIDATES[1:] if res[c]["total"] < res["plan"]["total"]]
+                print(f"\n[ep {ep}] t {t:.1f} s hesitation window {n_windows} ({trig}), ESS {skill.planner.last_ess:.0f}/"
+                      f"{mppi.num_samples}: plan {res['plan']['total']:.0f}; "
+                      + ", ".join(f"{c} {res[c]['total'] - res['plan']['total']:+.0f} ({worse_terms(res, c)})"
+                                  for c in CANDIDATES[1:])
+                      + (f" | cheaper than the plan: {', '.join(cheaper)}" if cheaper else ""))  # fmt: skip
+            elif trig is not None and hw is not None:
+                hw["ess"].append(skill.planner.last_ess)
+            elif trig is None:
+                close_hesitation(t)
+            if g < 0.5:
+                if rm["prev_head"] is not None:
+                    rm["path"] += float(np.linalg.norm(hd - rm["prev_head"]))
+                r = P.field.route(hd)
+                rm["head_err"].append(abs(float(wrap_angle(x[2] - np.arctan2(r[1], r[0])))))
+                rm["win"] = (rm["win"] or 0.0) + (float(np.linalg.norm(bx - rm["prev_box"])) if rm["prev_box"] is not None else 0.0)
+            else:
+                close_window()
+            rm["prev_head"], rm["prev_box"] = hd, bx
             steps.writerow([ep, f"{t:.2f}", *np.round(x, 4), *np.round(err, 4), round(float(gf["e_lat"][0]), 4),
                             round(float(gf["s"][0]), 3), *np.round(skill.command, 3),
                             *(round(terms.get(k, 0.0), 3) for k in TERMS), side, round(float(walk[0]), 3),
-                            round(close, 3)])  # fmt: skip
+                            round(close, 3), round(g, 3)])  # fmt: skip
             if round(t / C.POLICY_DT) % 25 == 0:  # status line every 0.5 s
                 pos, ex, ey, eyaw = err
                 top = sorted(terms.items(), key=lambda kv: -kv[1])[:3]
@@ -306,6 +446,13 @@ def main():
                 time.sleep(max(0.0, C.POLICY_DT - (time.time() - t0)))  # real time
 
         xf = planar_state(state)
+        close_window()
+        close_hesitation(t)
+        corr_time = "" if rm["corr_t"] is None else round(t - rm["corr_t"], 2)
+        ready_t = "" if rm["ready_t"] is None else round(rm["ready_t"], 2)
+        sw = rm["start_walk"]
+        path_ratio = round(rm["path"] / sw, 2) if sw is not None and sw > cfg.gate_far else ""
+        head_err = round(float(np.degrees(np.mean(rm["head_err"]))), 1) if rm["head_err"] else ""
         pos, ex, ey, eyaw = box_errors_planar(xf, skill.goal)  # yaw mod 90 deg
         speed, wz = float(np.linalg.norm(state.base_lin_vel[:2])), float(state.base_ang_vel[2])
         rside, roff, rhead = robot_vs_box(xf, skill.planner.params)
@@ -318,21 +465,32 @@ def main():
                          round(100 * ey, 1), round(float(np.degrees(eyaw)), 1), round(100 * e_lat, 1),
                          round(hold_t, 2), round(speed, 3),
                          round(wz, 3), rside, round(100 * roff, 1), round(float(np.degrees(rhead)), 1), sides,
-                         round(clearance, 2), build_ms])  # fmt: skip
+                         round(clearance, 2), build_ms, ready_t, path_ratio, head_err, rm["pokes"],
+                         round(rm["moved"], 3), rm["touches"], corr_time, n_windows,
+                         round(float(np.median(rm["ess"])), 1) if rm["ess"] else "", rm["arr_lat"], rm["arr_yaw"]])  # fmt: skip
         print(f"\n[ep {ep}] {status.value.upper()} ({skill.end_reason}) after {t:.1f} s: box error {100 * pos:.1f} cm "
               f"(x {100 * ex:+.1f}, y {100 * ey:+.1f}), yaw {np.degrees(eyaw):+.1f} deg, e_lat {100 * e_lat:.1f} cm | "
               f"hold {hold_t:.1f} s | robot "
               f"speed {speed:.3f} m/s, yaw rate {wz:+.3f} rad/s, at box side {rside} (offset {100 * roff:+.1f} cm, "
               f"heading err {np.degrees(rhead):+.0f} deg) | sides touched (steps): {sides}"
               f" | closest to the platform {clearance:.2f} m"
-              + (f" | field build {build_ms:.1f} ms (mean of {len(fb.build_times)})" if build_ms != "" else ""))  # fmt: skip
+              + (f" | field build {build_ms:.1f} ms (mean of {len(fb.build_times)})" if build_ms != "" else "")
+              + f" | route: ready at {ready_t} s, path ratio {path_ratio}, heading err {head_err} deg, "
+                f"pokes {rm['pokes']} ({rm['moved']:.2f} m), body touches {rm['touches']}, correction time {corr_time} s "
+                f"(arrival e_lat {rm['arr_lat']} cm, yaw {rm['arr_yaw']} deg), "
+                f"hesitation windows {n_windows}, median ESS "
+                + (f"{np.median(rm['ess']):.1f}/{mppi.num_samples}" if rm["ess"] else "-"))  # fmt: skip
 
     step_file.close()
+    hes_file.close()
     with open(out_dir / "episodes.csv", "w", newline="") as f:  # written last: its presence = run finished
         w = csv.writer(f)
         w.writerow(["episode", "seed", "result", "end_reason", "time_s", "err_pos_cm", "err_x_cm", "err_y_cm", "err_yaw_deg",
                     "e_lat_cm", "hold_time_s", "robot_speed_mps", "yaw_rate_radps", "robot_side", "robot_offset_cm",
-                    "robot_heading_err_deg", "sides_touched", "platform_clearance_m", "field_build_ms"])  # fmt: skip
+                    "robot_heading_err_deg", "sides_touched", "platform_clearance_m", "field_build_ms",
+                    "time_to_ready_s", "path_ratio", "route_heading_err_deg", "pokes", "box_moved_not_ready_m",
+                    "body_touches", "correction_time_s", "hesitation_windows", "ess_median",
+                    "arrival_lat_cm", "arrival_yaw_deg"])  # fmt: skip
         w.writerows(episodes)
     if episodes:
         ok = [e for e in episodes if e[2] == "success"]

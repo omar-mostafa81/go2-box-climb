@@ -61,8 +61,12 @@ class PlanarParams:
     body_half_wid: float = 0.0  # along the robot's y [m]
     body_offset_x: float = 0.0  # rectangle center ahead of the base origin (front and rear margins differ) [m]
     rot_gain: float = 1.0  # scales how much off-center pushes rotate the box [-]
-    # Walking-distance field for the approach cost (distance_field.DistanceField). The planner
-    # builds it at every replan (mppi.with_field); None only before the first build.
+    # Box path field (box_path_mode="field", distance_field.build_box_field); None in "direct" mode.
+    # (declared before "field", which shadows dataclasses.field below it)
+    box_field: object | None = field(default=None, compare=False, repr=False)
+    # Approach guide, built by the planner at every replan (mppi.with_field); None only before the
+    # first build: the walking-distance field (distance_field.DistanceField, approach_mode "field")
+    # or only the straight line to p_pre (distance_field.StraightGuide, approach_mode "straight").
     field: object | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -151,28 +155,36 @@ def face_gap(x: np.ndarray, p: PlanarParams) -> tuple[np.ndarray, np.ndarray]:
     return s["gap"], s["lateral"]
 
 
-def body_overlap(x: np.ndarray, p: PlanarParams) -> np.ndarray:
+def body_overlap(x: np.ndarray, p: PlanarParams, grow=0.0) -> np.ndarray:
     """Overlap depth (K,) of the robot body rectangle with the box [m]; 0 when they are apart.
+    grow: the box is treated as larger by this on every side (scalar or (K,)) [m]; see body_separation.
 
     Separating axis test: for the 4 edge normals n (robot x, y; box x, y),
         o(n) = rho_robot(n) + rho_box(n) - |(box - robot) . n|,  rho(n) = half_len |n . x'| + half_wid |n . y'|
     delta = min over n of o(n): > 0 only if the shapes overlap on every axis, and then it is
     the smallest push that would separate them.
     """
+    return np.maximum(body_separation(x, p, grow), 0.0)
+
+
+def body_separation(x: np.ndarray, p: PlanarParams, grow=0.0) -> np.ndarray:
+    """Signed SAT value delta (K,) of the body rectangle and the box grown by ``grow`` [m]:
+    > 0 overlap depth; < 0 the shapes are apart by at least -delta (the separating-axis gap,
+    a lower bound of the true distance; exact beside a face). See body_overlap."""
     if p.body_half_len <= 0 or p.body_half_wid <= 0:
-        return np.zeros(len(x))
+        return np.full(len(x), -np.inf)
     cr, sr, cb, sb = np.cos(x[:, 2]), np.sin(x[:, 2]), np.cos(x[:, 5]), np.sin(x[:, 5])
     rx, ry = np.stack([cr, sr], 1), np.stack([-sr, cr], 1)  # robot axes (K, 2)
     bx, by = np.stack([cb, sb], 1), np.stack([-sb, cb], 1)  # box axes
     center = x[:, 0:2] + p.body_offset_x * rx  # rectangle center (may sit ahead of / behind the base)
     dc = x[:, 3:5] - center
-    hb_l, hb_w = p.box_length / 2, p.box_width / 2
+    hb_l, hb_w = p.box_length / 2 + grow, p.box_width / 2 + grow
     o = []
     for n in (rx, ry, bx, by):
         rho_r = p.body_half_len * np.abs(np.sum(n * rx, 1)) + p.body_half_wid * np.abs(np.sum(n * ry, 1))
         rho_b = hb_l * np.abs(np.sum(n * bx, 1)) + hb_w * np.abs(np.sum(n * by, 1))
         o.append(rho_r + rho_b - np.abs(np.sum(dc * n, 1)))
-    return np.maximum(np.min(o, axis=0), 0.0)
+    return np.min(o, axis=0)
 
 
 def step(x: np.ndarray, u: np.ndarray, p: PlanarParams) -> tuple[np.ndarray, dict]:

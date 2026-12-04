@@ -9,6 +9,7 @@ from go2_box_climb.common.state import TaskState
 from go2_box_climb.skills.locomotion import PUSH_BODY_HEIGHT, WalkSkill
 from go2_box_climb.skills.push_mppi import (
     DEFAULT_GOAL,
+    PRESETS,
     CostWeights,
     MPPIConfig,
     MPPIPlanner,
@@ -16,6 +17,7 @@ from go2_box_climb.skills.push_mppi import (
     PushConfig,
     PushMPPISkill,
     make_field_builder,
+    preset_config,
 )
 from go2_box_climb.skills.push_mppi.cost import (
     goal_costs,
@@ -456,8 +458,8 @@ def test_default_config():
     cfg = PushConfig()
     assert (cfg.contact_timeout, cfg.timeout) == (40.0, 40.0)
     assert cfg.platform and cfg.goal == DEFAULT_GOAL == (C.BOX_TARGET_POS[0], C.BOX_TARGET_POS[1], 0.0)
-    assert (cfg.heading_mode, cfg.path_mode, cfg.field_margin) == ("always", "direct", -0.07)
-    assert not hasattr(cfg, "approach_mode")  # the walking-distance field is the only approach cost
+    assert (cfg.heading_mode, cfg.path_mode, cfg.field_margin) == ("route", "dubins", -0.07)  # preset mppi_planner
+    assert cfg.approach_mode == "field"  # the walking-distance field (straight: only the preset mppi_only)
     assert not hasattr(W, "corner") and "corner" not in _cost(np.zeros((1, 6)) + [0, 0, 0, *BOX])[1]
 
 
@@ -671,8 +673,8 @@ def test_tracker_carrot_and_end():
 def test_direct_mode_has_no_tracker_and_no_target():
     from go2_box_climb.skills.push_mppi import PushConfig, make_tracker
 
-    cfg = PushConfig()
-    assert cfg.path_mode == "direct" and make_tracker(cfg, 0.34) is None
+    cfg = PushConfig(path_mode="direct")
+    assert make_tracker(cfg, 0.34) is None and make_tracker(PushConfig(), 0.34) is not None  # default dubins
     pl = _planner(MPPIConfig(horizon=5, num_samples=8))
     pl.plan(np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
     assert pl.params.target is None
@@ -682,7 +684,7 @@ def test_direct_mode_has_no_tracker_and_no_target():
 from go2_box_climb.skills.push_mppi.distance_field import build_field  # noqa: E402
 
 FIELD_KW = dict(half_len=HALF, half_wid=C.BOX_SIZE[1] / 2, inflate=0.22, standoff=0.15, lane_half=0.10, size=6.0,
-                cell=0.05, platform=False, wall_x=99.0, switch=0.20)  # fmt: skip
+                cell=0.05, platform=False, wall_x=99.0, switch=0.20, route_min_grad=0.1, route_cancel=0.5)  # fmt: skip
 
 
 def _field(box=(1.0, 0.0, 0.0), d=(-1.0, 0.0), head=(0.33, 0.0)):
@@ -849,7 +851,390 @@ def test_heading_mode_always_is_the_full_term():
 
 
 def test_skill_copies_heading_settings_into_the_cost_weights(walk):
-    assert PushMPPISkill(walk=walk, config=PushConfig()).planner.cfg.weights.heading_mode == "always"
+    assert PushMPPISkill(walk=walk, config=PushConfig()).planner.cfg.weights.heading_mode == "route"
     cfg = PushConfig(heading_mode="near", heading_length=0.8)
     w = PushMPPISkill(walk=walk, config=cfg).planner.cfg.weights
     assert w.heading_mode == "near" and w.heading_length == 0.8
+
+
+# ---------------- route experiment (push_mode, heading_mode "route", walk_terminal_mult) ----------------
+from dataclasses import replace as _replace  # noqa: E402
+
+from go2_box_climb.skills.push_mppi.cost import box_cost, readiness  # noqa: E402
+from go2_box_climb.skills.push_mppi.mppi import evaluate  # noqa: E402
+
+
+def _route_field(box=(1.0, 0.0, 0.0), d=(-1.0, 0.0), head=(0.33, 0.0)):
+    """Field with the skill's own settings (inflate 0.12 m), open floor."""
+    d = np.asarray(d, float) / np.linalg.norm(d)
+    return build_field(box, np.asarray(box[:2]) - HALF * d, d, head, **{**FB.kw, "platform": False, "wall_x": 99.0})
+
+
+def _samples(n=64, seed=2):
+    pl = _planner()
+    return np.random.default_rng(seed).uniform(pl.lo, pl.hi, size=(n, pl.cfg.horizon, 3))
+
+
+X0S = (np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),  # robot behind the box: pushes at once
+       np.array([2.4, 0.3, np.pi, 1.0, 0.0, 0.3]))  # robot beyond the box: must walk around it
+
+
+def test_route_switches_are_off_in_the_plain_cost_weights(walk):
+    assert (W.push_mode, W.heading_mode, W.walk_terminal_mult) == ("blended", "always", 0.0)  # the plain cost
+    x = X0S[1][None]
+    p = _fp(x)
+    _, t = running_cost(x, x, np.zeros((1, 3)), np.zeros((1, 3)), p, W)
+    assert "gate" not in t
+    assert terminal_cost(x, p, W)[0] == W.terminal_scale * box_cost(x, p, W)[0]
+    w = PushMPPISkill(walk=walk, config=PushConfig(push_mode="gated", gate_near=0.1, gate_far=0.5,
+                                                   walk_terminal_mult=7.0)).planner.cfg.weights  # fmt: skip
+    assert (w.push_mode, w.gate_near, w.gate_far, w.walk_terminal_mult) == ("gated", 0.1, 0.5, 7.0)
+
+
+def test_readiness_ramps_from_gate_far_to_gate_near():
+    g = readiness(np.array([0.0, 0.2, 0.3, 0.4, 2.0]), W)  # defaults 0.20 / 0.40 m
+    assert np.allclose(g, [1.0, 1.0, 0.5, 0.0, 0.0])
+
+
+def test_gated_with_g_one_everywhere_equals_blended():
+    w = _replace(W, push_mode="gated", gate_near=1e3, gate_far=1e3 + 1)  # every walk < 1 km -> g = 1
+    U = _samples()
+    for x0 in X0S:
+        p = _fp(x0[None])
+        cb, _, _ = evaluate(x0, U, np.zeros(3), p, W)
+        cg, tg, _ = evaluate(x0, U, np.zeros(3), p, w)
+        assert np.allclose(cg, cb, rtol=0, atol=1e-9) and np.all(tg["gate"] == 0)
+
+
+def test_gated_with_g_zero_gives_no_reward_for_moving_the_box_closer():
+    w = _replace(W, push_mode="gated", gate_near=-2.0, gate_far=-1.0)  # walk >= 0 > gate_far -> g = 0
+    x0 = np.array([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]])
+    p = _fp(x0)
+    c0 = float(box_cost(x0, p, w)[0])
+    untouched, closer, away = x0.copy(), x0.copy(), x0.copy()
+    closer[0, 3] += 0.3  # box 0.3 m closer to the goal (1.7, 0)
+    away[0, 3] -= 0.3
+    zero = np.zeros((1, 3))
+
+    def box_part(x):
+        _, t = running_cost(x, x0, zero, zero, p, w, c0)
+        return sum(t[k][0] for k in ("box_pos", "aim", "yaw", "line", "gate"))
+
+    assert box_part(closer) == pytest.approx(box_part(untouched)) == pytest.approx(c0)
+    assert box_part(away) > c0 + 1.0  # moving it away still costs
+    # terminal: the same
+    t_c, t_u = terminal_cost(closer, p, w, c0)[0], terminal_cost(untouched, p, w, c0)[0]
+    assert t_c == pytest.approx(t_u) == pytest.approx(W.terminal_scale * c0)
+    with pytest.raises(ValueError):
+        running_cost(x0, x0, zero, zero, p, w)  # gated needs c0
+
+
+def test_walk_terminal_mult_adds_the_approach_term_at_the_last_state():
+    from go2_box_climb.skills.push_mppi.cost import walk_distance
+
+    x = X0S[1][None]
+    p = _fp(x)
+    w = _replace(W, walk_terminal_mult=50.0)
+    extra = terminal_cost(x, p, w)[0] - terminal_cost(x, p, W)[0]
+    assert extra == pytest.approx(50.0 * W.approach * walk_distance(x, p, W)[0]) and extra > 0
+
+
+def test_route_dir_leads_around_the_box_never_through_it():
+    F = _route_field()  # push toward -x: push point on the far (+x) side; robot in front at -x
+    inside = lambda q: abs(q[0] - 1.0) < HALF and abs(q[1]) < HALF  # noqa: E731
+    starts = [(0.33, 0.0), (0.33, 0.05), (0.33, -0.2), (1.0, 0.6), (1.0, -0.6), (0.4, 0.4), (-1.0, 0.0)]
+    for s in starts:
+        path = F.trace(s)
+        assert not any(inside(q) for q in path), s  # never through the box itself
+        assert np.linalg.norm(path[-1] - F.p_pre) < 1e-9, s  # reaches p_pre
+        length = np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1))
+        assert length < 1.3 * F.lookup(np.array(s)) + 0.1, s  # about the field's walking distance
+    r = F.route(np.array([[0.33, 0.0], [0.33, 0.05]]))
+    assert np.allclose(np.linalg.norm(r, axis=1), 1.0)
+
+
+def test_route_heading_faces_d_once_ready_and_the_route_while_walking():
+    w_route = _replace(W, heading_mode="route")
+    zero = np.zeros((1, 3))
+    # ready: head on the push point (back side center), facing d = +x -> no heading cost in both modes
+    x = np.array([[1.0 - HALF - HEAD_X, 0.0, 0.0, 1.0, 0.0, 0.0]])
+    p = _fp(x)
+    _, ta = running_cost(x, x, zero, zero, p, W)
+    _, tr = running_cost(x, x, zero, zero, p, w_route)
+    assert tr["heading"][0] == pytest.approx(ta["heading"][0], abs=1e-9)
+    # walking: robot beyond the box (push point on the near side), facing along the route at its head
+    x = np.array([[2.4, 0.0, np.pi, 1.0, 0.0, 0.0]])
+    p = _fp(x)
+    head = x[0, :2] + HEAD_X * np.array([np.cos(x[0, 2]), np.sin(x[0, 2])])
+    r = p.field.route(head)
+    x_r = x.copy()
+    x_r[0, 2] = np.arctan2(r[1], r[0])
+    p = _fp(x_r)
+    _, tr = running_cost(x_r, x_r, zero, zero, p, w_route)
+    _, ta = running_cost(x_r, x_r, zero, zero, p, W)
+    assert tr["heading"][0] < 0.2 * ta["heading"][0]  # route: small; always: faces the wrong way
+
+
+# ---------------- route v2 / v3: walk_clearance, route_heading_weight, near-goal relax ----------------
+from go2_box_climb.skills.push_mppi.cost import goal_relax  # noqa: E402
+from go2_box_climb.skills.push_mppi.model import body_separation  # noqa: E402
+
+
+def test_new_route_switches_are_off_in_the_plain_cost_weights(walk):
+    assert (W.walk_clearance, W.route_heading, W.near_goal_relax, W.relax_weights) == (0.0, None, False, False)
+    cfg = PushConfig()
+    assert cfg.route_cancel == 0.5 and FB.kw["route_cancel"] == 0.5
+    w = PushMPPISkill(walk=walk, config=PushConfig(walk_clearance=0.08, route_heading_weight=15.0,
+                                                   near_goal_relax=True, relax_near=0.1, relax_far=0.3)).planner.cfg.weights
+    assert (w.walk_clearance, w.route_heading, w.near_goal_relax, w.relax_near, w.relax_far) == (0.08, 15.0, True, 0.1, 0.3)
+
+
+def test_body_separation_is_signed_overlap_and_grows_with_the_box():
+    p = PlanarParams(dt=0.1, head_x=HEAD_X, body_half_len=0.3, body_half_wid=0.2)
+    x = np.array([[1.0, 0.6, 0.0, 1.0, 0.0, 0.0]])  # body side 0.4 m from the box center: 0.1 m gap to the box face
+    assert body_separation(x, p)[0] == pytest.approx(-0.1)
+    assert body_overlap(x, p)[0] == 0.0
+    assert body_overlap(x, p, 0.15)[0] == pytest.approx(0.05)  # box grown by 0.15 m: 5 cm overlap
+
+
+def test_walk_clearance_grows_the_box_only_while_not_ready():
+    zero = np.zeros((1, 3))
+    w = _replace(W, walk_clearance=0.08)
+    pb = _replace(P, body_half_len=0.32, body_half_wid=0.19)  # a body rectangle like the Go2's
+    # robot beside the box, body side 4 cm from the box side, head far from the push point (g = 0)
+    x = np.array([[1.0, HALF + 0.19 + 0.04, 0.0, 1.0, 0.0, 0.0]])
+    p = _fp(x, pb)
+    _, t0 = running_cost(x, x, zero, zero, p, W)
+    _, t1 = running_cost(x, x, zero, zero, p, w)
+    assert t0["body"][0] == 0.0 and t1["body"][0] > 0.0
+    # ready (head on the push point): the clearance is gone, the body term is the default one
+    x = np.array([[1.0 - HALF - HEAD_X, 0.0, 0.0, 1.0, 0.0, 0.0]])
+    p = _fp(x, pb)
+    assert running_cost(x, x, zero, zero, p, w)[1]["body"][0] == running_cost(x, x, zero, zero, p, W)[1]["body"][0]
+
+
+def test_route_heading_weight_scales_only_the_route_heading():
+    zero = np.zeros((1, 3))
+    x = np.array([[2.4, 0.3, np.pi, 1.0, 0.0, 0.0]])  # walking around, facing away from the route
+    p = _fp(x)
+    h5 = running_cost(x, x, zero, zero, p, _replace(W, heading_mode="route"))[1]["heading"][0]
+    h15 = running_cost(x, x, zero, zero, p, _replace(W, heading_mode="route", route_heading=15.0))[1]["heading"][0]
+    assert h15 == pytest.approx(3 * h5) and h5 > 0
+    a = running_cost(x, x, zero, zero, p, _replace(W, route_heading=15.0))[1]["heading"][0]  # "always": unchanged
+    assert a == running_cost(x, x, zero, zero, p, W)[1]["heading"][0]
+
+
+def test_near_goal_relax_gives_the_baseline_cost_near_the_goal():
+    w_relax = _replace(W, push_mode="gated", heading_mode="route", near_goal_relax=True)
+    n = goal_relax(np.array([[0, 0, 0, 1.7, 0, 0], [0, 0, 0, 1.7 - 0.275, 0, 0], [0, 0, 0, 1.0, 0, 0]], float), P, w_relax)
+    assert np.allclose(n, [1.0, 0.5, 0.0])  # 0 / 0.275 / 0.7 m from the goal (relax 0.15-0.40 m)
+    # box 10 cm from the goal (n = 1), robot not ready: gate term 0, heading = d (as "always")
+    x0 = np.array([[0.0, 0.8, 0.0, 1.6, 0.0, 0.0]])
+    p = _fp(x0)
+    c0 = float(box_cost(x0, p, W)[0])
+    x = x0.copy()
+    x[0, 3] += 0.05  # moved closer while not ready
+    zero = np.zeros((1, 3))
+    _, tr = running_cost(x, x0, zero, zero, p, w_relax, c0)
+    _, tb = running_cost(x, x0, zero, zero, p, W)
+    assert tr["gate"][0] == 0.0 and tr["heading"][0] == pytest.approx(tb["heading"][0])
+    assert terminal_cost(x, p, w_relax, c0)[0] == pytest.approx(terminal_cost(x, p, W)[0])
+
+
+def test_planner_logs_the_effective_sample_size():
+    pl = _planner(goal=(3.0, 0.0, 0.0), platform=False)
+    assert np.isnan(pl.last_ess)
+    pl.plan(np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
+    assert 1.0 <= pl.last_ess <= pl.cfg.num_samples
+
+
+def test_relax_weights_gives_exactly_the_baseline_cost_at_the_goal():
+    """route_v4 (route + walk clearance + route heading 15 + near-goal relax + relax_weights): with the box
+    within relax_near of the target (n = 1), running and terminal cost equal the baseline, for robots
+    anywhere (walking, g = 0, or ready)."""
+    pb = _replace(P, body_half_len=0.32, body_half_wid=0.19)
+    v4 = _replace(W, push_mode="gated", heading_mode="route", approach=15.0, walk_terminal_mult=50.0,
+                  walk_clearance=0.08, route_heading=15.0, near_goal_relax=True, relax_weights=True)  # fmt: skip
+    v3 = _replace(v4, relax_weights=False)
+    rng = np.random.default_rng(3)
+    gx, gy, _ = pb.goal
+    K = 64
+    box = np.c_[gx + rng.uniform(-0.08, 0.08, K), gy + rng.uniform(-0.08, 0.08, K), rng.uniform(-0.1, 0.1, K)]
+    robot = np.c_[gx + rng.uniform(-2.0, -0.3, K), gy + rng.uniform(-1.0, 1.0, K), rng.uniform(-3, 3, K)]
+    x = np.c_[robot, box]
+    x0 = x[:1]
+    p = _fp(x0, pb)
+    c0 = float(box_cost(x0, p, W)[0])
+    zero = np.zeros((K, 3))
+    u = rng.normal(size=(K, 3)) * 0.2
+    assert np.all(goal_relax(x, p, v4) == 1.0)
+    cb, tb = running_cost(x, x, u, zero, p, W)
+    c4, t4 = running_cost(x, x, u, zero, p, v4, c0)
+    assert np.allclose(c4, cb, rtol=0, atol=1e-9)
+    assert np.allclose(terminal_cost(x, p, v4, c0), terminal_cost(x, p, W), rtol=0, atol=1e-9)
+    c3, _ = running_cost(x, x, u, zero, p, v3, c0)
+    assert not np.allclose(c3, cb)  # route_v3 (no relax_weights) is not the baseline at the goal
+    # far from the goal (n = 0) relax_weights changes nothing
+    far = x.copy()
+    far[:, 3] -= 1.0
+    pf = _fp(far[:1], pb)
+    c0f = float(box_cost(far[:1], pf, W)[0])
+    assert np.allclose(running_cost(far, far, u, zero, pf, v4, c0f)[0], running_cost(far, far, u, zero, pf, v3, c0f)[0])
+    assert np.allclose(terminal_cost(far, pf, v4, c0f), terminal_cost(far, pf, v3, c0f))
+
+
+# ---------------- box_path_mode (direct | field) ----------------
+from go2_box_climb.skills.push_mppi.cost import box_distance  # noqa: E402
+from go2_box_climb.skills.push_mppi.distance_field import build_box_field  # noqa: E402
+from go2_box_climb.skills.push_mppi.mppi import with_box_field  # noqa: E402
+from go2_box_climb.skills.push_mppi.push_skill import make_box_field_builder  # noqa: E402
+
+
+def test_box_path_mode_direct_is_the_default_and_unchanged(walk):
+    assert PushConfig().box_path_mode == "direct" and W.box_path_mode == "direct"
+    assert make_box_field_builder(PushConfig()) is None
+    pl = PushMPPISkill(walk=walk, config=PushConfig()).planner
+    assert pl.box_field_builder is None
+    # direct mode ignores a box field even if one is set: cost identical with and without it
+    x0 = X0S[1]
+    p = _fp(x0[None])
+    pf = with_box_field(p, x0, W, make_box_field_builder(PushConfig(box_path_mode="field")))
+    U = _samples()
+    c, _, _ = evaluate(x0, U, np.zeros(3), p, W)
+    cf, _, _ = evaluate(x0, U, np.zeros(3), pf, W)
+    assert pf.box_field is not None and np.array_equal(c, cf)
+
+
+def test_box_field_on_open_floor_is_the_straight_distance_via_the_pre_goal_point():
+    cfg = PushConfig(box_path_mode="field")
+    goal, lane = np.array([3.0, 0.5]), np.array([1.0, 0.0])
+    F = build_box_field(goal, lane, (-1.0, -0.5), platform=False, wall_x=99.0, **make_box_field_builder(cfg).kw)
+    p_pre = goal - cfg.pre_goal_dist * lane
+    for b in [(-1.0, -0.5), (0.0, 1.5), (2.0, -0.4), (2.4, 0.5)]:
+        straight = np.linalg.norm(np.asarray(b) - p_pre) + cfg.pre_goal_dist
+        D = F.lookup(np.asarray(b)) + F.standoff
+        assert D == pytest.approx(straight, rel=0.09, abs=0.05), b  # 8-connected grid: <= 8 % longer
+    assert F.values.shape[1] * F.cell >= 4.0 + 2 * cfg.box_field_pad - F.cell  # covers box ... goal + padding
+
+
+@pytest.mark.parametrize("box", [(1.4, 0.0), (1.1, 2.4), (0.0, -1.0)])  # B, E, and a box off to the side
+def test_box_field_route_never_enters_the_platform_and_reaches_the_goal(box):
+    cfg = PushConfig(box_path_mode="field")
+    pb = make_box_field_builder(cfg)
+    x0 = np.array([0.0, 0.0, 0.0, *box, 0.0])
+    p = with_box_field(_planner().params, x0, W, pb)  # platform on, default goal (1.7, 0)
+    F = p.box_field
+    path = F.trace(np.asarray(box))
+    # reaches the pre-goal point, or, if p_pre lies in the grown band (E: sideways lane along the platform
+    # face), the nearest free cell, where the search starts (value 0)
+    end = path[-1]
+    assert np.linalg.norm(end - F.p_pre) < 1e-9 or (F.lookup(end) < F.cell
+                                                    and np.linalg.norm(end - F.p_pre) <= cfg.box_field_margin + 2 * F.cell)
+    assert np.all(path[:, 0] <= C.PLATFORM_FRONT_X - C.BOX_SIZE[0] / 2 + 1e-9)  # ... with the box never in the platform
+    assert F.lookup(np.asarray(p.goal[:2])) < 1.0  # the goal (inside the grown band) is reachable
+
+
+# ---------------- push study: mppi_only vs mppi_planner ----------------
+from go2_box_climb.skills.push_mppi import cost as _cost_mod  # noqa: E402
+from go2_box_climb.skills.push_mppi.cost import approach_distance, route_direction  # noqa: E402
+from go2_box_climb.skills.push_mppi.model import head_point  # noqa: E402
+
+
+def _study_options(name):
+    """run_study.py config -> {option: value} (flags: True)."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "push_mppi"))
+    import run_study
+
+    opts, toks = {}, list(run_study.ALL_CONFIGS[name])
+    while toks:
+        k = toks.pop(0)
+        opts[k] = toks.pop(0) if toks and not toks[0].startswith("--") else True
+    return opts
+
+
+def test_study_configs_use_the_presets():
+    assert _study_options("mppi_planner") == {"--preset": "mppi_planner"}
+    assert _study_options("mppi_only") == {"--preset": "mppi_only"}
+    assert set(PRESETS) == {"mppi_planner", "mppi_only"}
+
+
+def test_presets_hold_the_chosen_values_and_mppi_planner_is_the_default():
+    assert PushConfig() == preset_config("mppi_planner")
+    assert PRESETS["mppi_planner"] == dict(
+        approach_mode="field", path_mode="dubins", box_path_mode="direct", push_mode="gated", near_goal_relax=True,
+        heading_mode="route", approach_weight=15.0, walk_terminal_mult=50.0, walk_clearance=0.10,
+        route_heading_weight=15.0, relax_weights=True, field_margin=-0.07)
+    assert PRESETS["mppi_only"] == dict(
+        approach_mode="straight", path_mode="direct", box_path_mode="direct", push_mode="gated", near_goal_relax=True,
+        heading_mode="route", approach_weight=5.0, walk_terminal_mult=0.0, walk_clearance=0.08,
+        route_heading_weight=None, relax_weights=False, field_margin=-0.07)
+    assert all(p.keys() == PRESETS["mppi_planner"].keys() for p in PRESETS.values())  # every preset sets everything
+    only = preset_config("mppi_only", walk_clearance=0.2)  # keyword arguments override the preset
+    assert only.approach_mode == "straight" and only.walk_clearance == 0.2
+    with pytest.raises(ValueError):
+        preset_config("nope")
+
+
+def test_skill_copies_the_preset_approach_weight(walk):
+    assert PushMPPISkill(walk=walk, config=PushConfig()).planner.cfg.weights.approach == 15.0
+    w = PushMPPISkill(walk=walk, config=preset_config("mppi_only")).planner.cfg.weights
+    assert (w.approach, w.approach_base, w.approach_mode) == (5.0, CostWeights.approach, "straight")
+
+
+def test_study_skills_differ_only_in_approach_mode_weights_and_the_dubins_tracker(walk):
+    shared = dict(push_mode="gated", near_goal_relax=True, heading_mode="route", walk_clearance=0.08)
+    only = PushMPPISkill(walk=walk, config=PushConfig(approach_mode="straight", path_mode="direct", **shared)).planner
+    plan = PushMPPISkill(walk=walk, config=PushConfig(approach_mode="field", path_mode="dubins", **shared)).planner
+    assert _replace(only.cfg.weights, approach_mode="field") == plan.cfg.weights  # W and route_dir only
+    assert only.tracker is None and plan.tracker is not None  # d_far: the dubins carrot (target) vs the goal
+
+
+def test_straight_differs_from_field_only_in_W_and_route_dir(monkeypatch):
+    w_f = _replace(W, push_mode="gated", near_goal_relax=True, heading_mode="route", walk_clearance=0.08)
+    w_s = _replace(w_f, approach_mode="straight")
+    for x0 in X0S:
+        p = _fp(x0[None])
+        U = _samples()
+        # straight: W = |head - p*|, r = unit(p_pre - head)
+        x = np.array([x0])
+        pp, _ = push_point(x, p, w_s)
+        head = head_point(x, p.head_x)
+        assert approach_distance(head, pp, p.field, "straight")[0] == pytest.approx(np.linalg.norm(head - pp))
+        r = route_direction(head, p.field, w_s)[0]
+        assert np.allclose(r, (p.field.p_pre - head[0]) / np.linalg.norm(p.field.p_pre - head[0]))
+        c_f, _, _ = evaluate(x0, U, np.zeros(3), p, w_f)
+        c_s, _, _ = evaluate(x0, U, np.zeros(3), p, w_s)
+        if x0 is X0S[1]:
+            assert not np.allclose(c_f, c_s)  # walking around the box: the two modes differ
+        # with W and route_dir forced to the field's, straight gives exactly the field cost
+        orig = _cost_mod.approach_distance
+        monkeypatch.setattr(_cost_mod, "approach_distance", lambda h, q, f, mode="field": orig(h, q, f, "field"))
+        monkeypatch.setattr(_cost_mod, "route_direction", lambda h, f, w: f.route(h))
+        c_s2, _, _ = evaluate(x0, U, np.zeros(3), p, w_s)
+        monkeypatch.undo()
+        assert np.array_equal(c_f, c_s2)
+
+
+def test_mppi_only_builds_no_field_and_gives_the_same_cost(walk):
+    from go2_box_climb.skills.push_mppi.distance_field import DistanceField, FieldBuilder, StraightGuide, StraightGuideBuilder
+
+    only = PushMPPISkill(walk=walk, config=preset_config("mppi_only")).planner
+    plan = PushMPPISkill(walk=walk, config=preset_config("mppi_planner")).planner
+    assert isinstance(only.field_builder, StraightGuideBuilder) and isinstance(plan.field_builder, FieldBuilder)
+    x0 = X0S[1]
+    only.plan(x0)
+    assert isinstance(only.params.field, StraightGuide) and not isinstance(only.params.field, DistanceField)
+    # same cost as with the old field-based p_pre (the field's target is the same point)
+    w = only.cfg.weights
+    p_guide = with_field(only.params, x0, w, only.field_builder)
+    p_field = with_field(only.params, x0, w, make_field_builder(PushConfig()))
+    assert np.allclose(p_guide.field.p_pre, p_field.field.p_pre)
+    U = _samples()
+    c_g, _, _ = evaluate(x0, U, np.zeros(3), p_guide, w)
+    c_f, _, _ = evaluate(x0, U, np.zeros(3), p_field, w)
+    assert np.array_equal(c_g, c_f)
+    path = p_guide.field.trace(x0[:2])  # debug view: straight segment to p_pre
+    assert np.allclose(path[0], x0[:2]) and np.allclose(path[-1], p_guide.field.p_pre)
