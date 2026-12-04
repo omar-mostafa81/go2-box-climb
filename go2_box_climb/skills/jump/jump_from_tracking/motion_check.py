@@ -105,6 +105,18 @@ def inside_near_edge(jump: str, feet_pos: torch.Tensor, box_pos: torch.Tensor, b
     return rel[..., 0] + C.BOX_SIZE[0] / 2
 
 
+def target_block_clearance(
+    jump: str, points: torch.Tensor, box_pos: torch.Tensor, box_quat: torch.Tensor
+) -> torch.Tensor:
+    """(N, K) side-view distance [m] from points (N, K, 3) to the jump's target block (the box, the
+    platform), from its near face and its top (forward along the target, and up); negative = inside it.
+    The box's far end and sides are not looked at: the robot comes from the near side."""
+    inside = inside_near_edge(jump, points, box_pos, box_quat)  # > 0: over the block
+    above = points[..., 2] - target_top(jump, box_pos)  # > 0: above its top
+    outside = torch.hypot((-inside).clamp(min=0.0), above.clamp(min=0.0))
+    return torch.where((inside > 0) & (above < 0), -torch.minimum(inside, -above), outside)
+
+
 def target_top(jump: str, box_pos: torch.Tensor) -> torch.Tensor:
     """(N, 1) height of the jump's target surface [m]: box top (box_pos (N, 3), env frame) or platform top."""
     if check_jump(jump) == "box_to_platform":

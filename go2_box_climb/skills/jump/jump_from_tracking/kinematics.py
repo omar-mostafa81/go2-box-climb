@@ -70,6 +70,14 @@ def knee_positions(base_pos: torch.Tensor, base_quat: torch.Tensor, joint_pos: t
     return _to_frame(base_pos, base_quat, leg_points_base(joint_pos)[0])
 
 
+def head_positions(base_pos: torch.Tensor, base_quat: torch.Tensor) -> torch.Tensor:
+    """The two head frames (Head_upper, Head_lower; go2_geometry) in the same frame as ``base_pos``.
+    Shapes (N,3), (N,4) -> (N,2,3). Frame origins only: the head's collision shapes extend around them."""
+    g = go2_geometry()
+    p_b = torch.tensor([g.head_upper_pos, g.head_lower_pos], dtype=base_pos.dtype, device=base_pos.device)
+    return _to_frame(base_pos, base_quat, p_b.expand(base_pos.shape[0], 2, 3))
+
+
 def stance_height(joint_pos: torch.Tensor) -> torch.Tensor:
     """Base height above a flat surface when the body is level and the lowest foot touches it [m].
 

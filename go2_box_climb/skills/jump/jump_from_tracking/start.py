@@ -16,18 +16,22 @@ box-placement study), in env frame:
                 ground_to_box:   JUMP1_START_DISTANCE behind the middle of the box's front
                                  face (along -x), centered on it sideways; heading
                                  relative to +x (the jump direction)
-                box_to_platform: where the reference starts relative to the box it is
-                                 planned with (reference.planned_box_pos), carried along
-                                 with the actual box (its sideways offset); heading relative
-                                 to the box's (the same as to +x: the box is square)
+                box_to_platform: on the box, base JUMP2_START_DISTANCE behind the platform
+                                 face (the orchestrator brings the robot back to the default
+                                 pose there after jump 1), sideways where the reference has it
+                                 relative to the box it is planned with
+                                 (reference.planned_box_pos), carried along with the box's
+                                 sideways offset; heading relative to the box's (the same as
+                                 to +x: the box is square)
 
 ``scale`` (0..1) narrows every range around its nominal value (box centered and square,
-jump 1's box flush; robot at the reference's own start, heading straight): 0 = always
-nominal, 1 = the full shared ranges. Training widens it gradually (a curriculum);
-evaluation always uses 1. The stress test (envs/jump_from_tracking/stress.py) also uses
-``scale`` > 1, ranges WIDER than the shared ones (jump 2's gap stays fixed). The gap
-never goes below 0 (the box would overlap the platform) and the start distance never below JUMP1_START_DISTANCE[0]
-(the head would be inside the box).
+jump 1's box flush; robot at the reference's own start distance, clipped to the start
+range, heading straight): 0 = always nominal, 1 = the full shared ranges. Training widens
+it gradually (a curriculum); evaluation always uses 1. The stress test
+(envs/jump_from_tracking/stress.py) also uses ``scale`` > 1, ranges WIDER than the shared
+ones; jump 2's gap and start distance stay within theirs (the box is no longer). The gap
+never goes below 0 (the box would overlap the platform) and jump 1's start distance never
+below JUMP1_START_DISTANCE[0] (the head would be inside the box).
 
 ``robot_lateral`` (stress test, jump 1 only) moves the robot sideways off the middle of
 the box face by up to +-``robot_lateral`` [m], as after an imperfect push.
@@ -60,7 +64,7 @@ class StartConditions:
     robot_quat: torch.Tensor  # (N, 4) base orientation
     robot_yaw: torch.Tensor  # (N,) heading [rad] (relative to +x)
     joint_pos: torch.Tensor  # (N, 12) the reference's first joint angles
-    start_distance: torch.Tensor  # (N,) ground_to_box: base behind the box face [m] (0 for box_to_platform)
+    start_distance: torch.Tensor  # (N,) base behind the box face (jump 1) / the platform face (jump 2) [m]
     anchor: Anchor  # where the reference is placed in this attempt (reference.py, "Anchoring")
 
 
@@ -83,10 +87,16 @@ def box_half_extent_x(box_yaw: torch.Tensor) -> torch.Tensor:
     return C.BOX_SIZE[0] / 2 * torch.cos(box_yaw).abs() + C.BOX_SIZE[1] / 2 * torch.sin(box_yaw).abs()
 
 
-def reference_start_distance(track: ReferenceTrack) -> float:
-    """Jump 1: how far the reference starts behind the nominal box face, clipped to JUMP1_START_DISTANCE [m]."""
-    d = (C.BOX_TARGET_POS[0] - C.BOX_SIZE[0] / 2) - float(track.start_pos[0])
-    return min(max(d, float(C.JUMP1_START_DISTANCE[0])), float(C.JUMP1_START_DISTANCE[1]))
+def reference_start_distance(track: ReferenceTrack, jump: str = "ground_to_box") -> float:
+    """How far the reference's base starts behind the face the robot jumps onto, clipped to that jump's
+    start range [m]: the nominal box's front face and JUMP1_START_DISTANCE (jump 1), the platform face
+    and JUMP2_START_DISTANCE (jump 2)."""
+    if check_jump(jump) == "ground_to_box":
+        face, (lo, hi) = C.BOX_TARGET_POS[0] - C.BOX_SIZE[0] / 2, C.JUMP1_START_DISTANCE
+    else:
+        face, (lo, hi) = C.PLATFORM_FRONT_X, C.JUMP2_START_DISTANCE
+    d = face - float(track.start_pos[0])
+    return min(max(d, float(lo)), float(hi))
 
 
 def sample_start(
@@ -129,10 +139,11 @@ def sample_start(
         robot_pos[:, 1] = face[:, 1]
         if robot_lateral:  # (drawn only when used, so normal runs keep the same random numbers)
             robot_pos[:, 1] += _u(n, (-robot_lateral, robot_lateral), device)
-    else:
-        rel = ref0.base_pos - torch.tensor(planned_box_pos(jump), device=device)  # start relative to its box
-        rel[:, 2] = 0.0
-        robot_pos[:, :2] = (box_pos + quat_rotate(box_quat, rel))[:, :2]
+    else:  # on the box: never wider than the shared range, the box is not longer (see the module docstring)
+        lo, hi = _scaled(C.JUMP2_START_DISTANCE, reference_start_distance(track, jump), min(scale, 1.0))
+        distance = _u(n, (lo, hi), device)
+        robot_pos[:, 0] = C.PLATFORM_FRONT_X - distance
+        robot_pos[:, 1] = box_pos[:, 1] + (ref0.base_pos[:, 1] - planned_box_pos(jump)[1])  # moves with the box
         yaw = box_yaw + yaw  # heading relative to the box (see the module docstring)
     robot_pos[:, 2] = ref0.base_pos[:, 2]
     robot_quat = quat_mul(quat_from_yaw(yaw - track.start_yaw), ref0.base_quat)

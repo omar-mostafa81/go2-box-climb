@@ -42,6 +42,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (
 from go2_box_climb.skills.jump.jump_from_tracking.kinematics import (
     foot_positions,
     foot_positions_base,
+    head_positions,
     knee_positions,
     leg_points_base,
     stance_height,
@@ -79,6 +80,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (
     calf_edge_clearance,
     end_pose,
     end_pose_summary,
+    target_block_clearance,
     forward_of,
     inside_near_edge,
     motion_summary,
@@ -276,6 +278,10 @@ def test_start_conditions(jump):
         feet = foot_positions(s.robot_pos, s.robot_quat, s.joint_pos)
         on_box = feet_on_target("ground_to_box", feet, s.box_pos, s.box_quat, go2_geometry().foot_radius)
         assert on_box.all()
+        lo, hi = C.JUMP2_START_DISTANCE  # base behind the platform face, moving sideways with the box
+        assert (s.start_distance >= lo - 1e-6).all() and (s.start_distance <= hi + 1e-6).all()
+        assert torch.allclose(C.PLATFORM_FRONT_X - s.robot_pos[:, 0], s.start_distance, atol=1e-5)
+        assert torch.allclose(s.robot_pos[:, 1] - s.box_pos[:, 1], track.base_pos[0, 1].expand(512), atol=1e-5)
 
 
 def test_start_conditions_curriculum():
@@ -303,6 +309,10 @@ def test_jump2_start_at_planned_box():
     # gap and rotation stay fixed also in wider (stress) ranges
     wide = sample_start("box_to_platform", track, 256, scale=2.0)
     assert torch.allclose(wide.box_gap, torch.full((256,), C.JUMP2_BOX_GAP)) and (wide.box_yaw == 0).all()
+    lo, hi = C.JUMP2_START_DISTANCE  # ... and so does the start distance (the box is no longer)
+    assert (wide.start_distance >= lo - 1e-6).all() and (wide.start_distance <= hi + 1e-6).all()
+    # the placeholder starts in the middle of the start range, its own (nominal) start distance
+    assert reference_start_distance(track, "box_to_platform") == pytest.approx((lo + hi) / 2, abs=1e-5)
 
 
 def test_jump2_from_jump1():
@@ -321,6 +331,24 @@ def test_jump2_from_jump1():
     box, r = torch.tensor([planned_box_pos("box_to_platform")] * 2), go2_geometry().foot_radius
     assert feet_on_target("ground_to_box", feet, box, IDENTITY.repeat(2, 1), r)[0].all()
     assert feet_on_target("box_to_platform", feet, box, IDENTITY.repeat(2, 1), r)[1].all()
+    # placed at a chosen start distance: the whole motion moved along x only
+    moved = jump2_from_jump1(src, start_distance=0.37)
+    assert C.PLATFORM_FRONT_X - moved.base_pos[0, 0] == pytest.approx(0.37)
+    step = moved.base_pos - ref.base_pos
+    assert np.allclose(step[:, 0], step[0, 0]) and np.allclose(step[:, 1:], 0.0)
+
+
+def test_head_positions_and_target_block_clearance():
+    g = go2_geometry()
+    head = head_positions(torch.zeros(1, 3), IDENTITY)
+    assert torch.allclose(head[0], torch.tensor([g.head_upper_pos, g.head_lower_pos]))
+    # side view to the platform (face at PLATFORM_FRONT_X, top PLATFORM_SIZE[2]): short of the face, beside its
+    # top corner, inside it, and above its top
+    f, top = C.PLATFORM_FRONT_X, C.PLATFORM_SIZE[2]
+    pts = torch.tensor([[[f - 0.1, 0.0, top - 0.2], [f - 0.03, 0.0, top + 0.04], [f + 0.1, 0.0, top - 0.05],
+                         [f + 0.5, 0.0, top + 0.1]]])  # fmt: skip
+    d = target_block_clearance("box_to_platform", pts, torch.tensor([planned_box_pos("box_to_platform")]), IDENTITY)
+    assert torch.allclose(d[0], torch.tensor([0.1, 0.05, -0.05, 0.1]), atol=1e-6)
 
 
 def test_start_conditions_stress():
