@@ -121,3 +121,7 @@ BOX_YAW_RANGE = (-np.deg2rad(15.0), np.deg2rad(15.0))  # box rotation [rad]
 # Jump 2 (box -> platform) starts with the box this far from the platform face, square to it (no rotation); fixed.
 # Jump 1 is not affected.
 JUMP2_BOX_GAP = 0.10  # [m]
+# Jump 2 starts in the default pose (the orchestrator brings the robot back to it after jump 1), centered on
+# the box sideways, heading within JUMP_START_YAW, with its base this far behind the platform face. Narrow on
+# purpose: the default stance (feet about 48 cm apart, front to back) only just fits on the 60 cm box top.
+JUMP2_START_DISTANCE = (0.36, 0.39)  # [m]
