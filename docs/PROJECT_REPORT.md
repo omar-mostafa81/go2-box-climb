@@ -57,7 +57,7 @@ Each step starts where the previous one ended, so a small mistake early on
 | `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `jump/plan_jump.py` (plan a jump, save the reference and plots); `jump/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump/simulate_mujoco.py` (run the plan in MuJoCo) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
 | `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy |
-| `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies. `jump_ground_to_box.npz` and `jump_ground_to_box_edge_clearance.npz` (more room at the box edge) are released; `jump_box_to_platform.npz` is not made yet |
+| `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies. `jump_ground_to_box.npz`, `jump_ground_to_box_edge_clearance.npz` (more room at the box edge) and `jump_box_to_platform.npz` (box 6 cm before the platform) are released |
 | `logs/`, `outputs/` | Training/run output — ignored by git, never pushed |
 
 ## 4. Milestones
@@ -337,8 +337,8 @@ jump policy (4.4) learns to follow. Jump 1 (ground → box) is released in two
 versions: the original, `references/jump_ground_to_box.npz`, and the edge-clearance version,
 `references/jump_ground_to_box_edge_clearance.npz`, with more room for the rear calves and
 the head (its own part below). The numbers in this section are for the original unless it
-says otherwise. Jump 2 (box → platform) is in progress: the box position it needs is
-found (below); its reference is not released yet.
+says otherwise. Jump 2 (box → platform) is released as `references/jump_box_to_platform.npz`,
+planned for the box standing 6 cm before the platform (its own part below).
 
 **Exact dimensions used.** Nothing is typed in by hand. The robot comes from the
 simulator's Go2 USD (rule 13), and the scene from `common/constants.py`, the same
@@ -746,70 +746,143 @@ What this means:
   foot friction 0.6 and below, and the rear calves touch the box when the trunk is 5–10%
   lighter. To be checked in Isaac Sim: calf touch rate, foot slip and success rate.
 
-**Jump 2: where the box should stand.** Before planning jump 2 (box → platform) its
-starting point has to be fixed: how far from the platform face the push skill (4.5) should
-leave the box. Jump 2 starts where jump 1 ends, standing on the box in jump 1's final pose,
-which moves with the box (`jump1_end_pose`, from `references/jump_ground_to_box_edge_clearance.npz`).
-The platform never moves. So the gap between box and platform sets how much room the robot has.
+**Jump 2 (box → platform).** The robot stands on the box in jump 1's final pose and jumps
+onto the 0.5 m platform. It lands with all four feet on the platform, the rear feet 22 cm in
+from the edge, and ends standing. Released as `references/jump_box_to_platform.npz`.
+Jump 2 starts exactly where jump 1 ends (`jump1_end_pose`, read from
+`references/jump_ground_to_box_edge_clearance.npz`). That start pose moves with the box, and
+jump 1 itself is unchanged: it is also placed relative to the box. The platform never moves,
+so the gap between box and platform decides how far and how fast jump 2 must be.
 
-*How it was found* (`box_gap.py`, `scripts/jump/box_gap_study.py`). For each gap from 0
-to 15 cm, jump 2 is planned again with the jump-1 methods, and then checked twice:
-- *In the plan, exactly:* the smallest distance from every robot part (trunk, head, hips,
-  thighs, calves, feet in the air) to the edges and faces of the box and the platform.
-  Top surfaces are left out, because feet stand there on purpose.
-- *In MuJoCo physics,* with the box really standing at that gap: any contact other than a
-  foot standing on a flat top counts (a calf on an edge, a foot against a face, the trunk
-  or head anywhere). This is done nominally and under four disturbances: trunk mass −5%
-  and +5%, the robot starting 2 cm closer to the platform, and foot friction 0.8.
+*Goal.* Land on the platform normally, without a bounce, with room between every robot part
+and the platform edge (the rear calves above all, as in jump 1). In MuJoCo every touch other
+than a foot standing on a flat top is recorded, named ("RL_calf on the platform edge") and
+marked in the videos. A touch is explained, not just counted as a failure.
 
-*Planner settings used for jump 2 so far:* those of jump 1's edge-clearance version, with more
-room for the rear legs at the platform edge (rear feet land 22 cm onto the platform, rear
-calves 9 cm and rear feet 15 cm from its edge in flight) and the head 3.5 cm from every
-surface. With jump 1's own values, the rear calves brushed the platform edge in MuJoCo at
-every gap. *In the planner the gap is treated as filled up to the box top:* every robot part
+*Where the box stands: its back face 6 cm before the platform face* (box center at
+x = 1.64 m instead of 1.70 m; `JUMP2_BOX_GAP` in `optimizer.py`). This was found with the
+box-position study (`box_gap.py`, `scripts/jump/box_gap_study.py`). For every gap, jump 2 is
+planned again with the settings below, measured in the plan, and run in MuJoCo under 5 cases:
+nominal, trunk mass −5% and +5%, the robot starting 2 cm closer to the platform, and foot
+friction 0.8. In the plan the gap is treated as filled up to the box top: every robot part
 then stays above box height there, which can only be more careful. The feet may stand only on
-the real box, and both checks use the real gap.
+the real box, and the MuJoCo check uses the real gap.
 
 ![Jump 2: clearances and MuJoCo results for each box gap](figures/jump_box_to_platform_box_gap_study.png)
 
-*Left: the smallest distance to an edge or face in the plan (solid), and between the head
-and the platform in MuJoCo (dashed: nominal; dotted: the worst of the 5 cases). Right: each
-MuJoCo case. The shaded band is the recommended gap.*
+*Left: the smallest distance to an edge or face in the plan (solid), and between the head and
+the platform in MuJoCo (dashed: nominal; dotted: the worst of the 5 cases). Right: each MuJoCo
+case. A bounce means a foot that has landed on the platform is off it again for more than
+50 ms. The shaded band is the chosen gap.*
 
-| Gap | Head to platform: plan / MuJoCo / worst case | Front feet to box back edge (plan) | MuJoCo: cases that land (of 5) | Unplanned contacts in MuJoCo |
+| Gap | Take-off speed up (plan) | Rear calf top speed (plan) | MuJoCo: lands without a bounce (of 5) | What goes wrong |
 | --- | --- | --- | --- | --- |
-| 0 cm (flush) | 3.7 / 3.7 / 1.8 cm | 15.4 cm | 4 | rear calves on the platform edge in all 4 that land (30–155 ms) |
-| 2.5 cm | 2.6 / 2.8 / 1.2 cm | 14.1 cm | 4 | calves on the platform edge in 3 |
-| 5 cm | 2.3 / 2.3 / 2.1 cm | 12.2 cm | 4 | head hits the platform (trunk −5%); calves in 2 |
-| 7.5 cm | 2.6 / 2.4 / 2.2 cm | 13.8 cm | 4 | head hits the platform (trunk −5%); calves in 2 |
-| **8.75 cm** | **3.5 / 3.3 / 0.3 cm** | 13.6 cm | **5** | rear calves 15 ms (nominal) |
-| **10 cm** | **4.4 / 4.2 / 1.3 cm** | 13.4 cm | **5** | calves 50–55 ms (trunk −5%); none in the other 4 |
-| **11.25 cm** | **5.4 / 5.1 / 2.2 cm** | 13.5 cm | **5** | rear calves 25 ms (nominal) |
-| 12.5 cm | 6.3 / 6.3 / 3.2 cm | 13.3 cm | 4 | none when it lands; fails at foot friction 0.8 |
-| 15 cm | 8.2 / 8.2 / 8.2 cm | 12.8 cm | 3 | fails at trunk −5% and foot friction 0.8 |
-
-(Worst case: the smallest head distance among the cases that land.)
+| 0 cm (flush) | – | – | – | no plan: the head has no room beside the platform face in the crouch |
+| 2.5 cm | 1.87 m/s | 23.9 rad/s | 0 | the head hits the platform face |
+| 4 cm | 1.88 m/s | 22.9 rad/s | 4 | trunk +5% bounces (415 ms) |
+| 5 cm | 1.91 m/s | 23.1 rad/s | 4 | trunk +5% bounces (405 ms) |
+| **6 cm** | **1.92 m/s** | **23.3 rad/s** | **5** | **none; some calf touches (below)** |
+| 7 cm | 1.94 m/s | 23.5 rad/s | 2 | 3 cases bounce (115–420 ms) |
+| 8 cm | 1.97 m/s | 24.1 rad/s | 0 | every case bounces (105–165 ms) |
+| 10 cm | 2.00 m/s | 24.6 rad/s | 0 | nominal bounces (375 ms); the other 4 fail |
+| 12.5 / 15 cm | 2.04 / 2.07 m/s | 25.2 / 25.7 rad/s | 0 | lands short, the head hits the platform top |
 
 What this means:
-- *Too close (0–7.5 cm):* the head is beside the platform face while the robot crouches on
-  the box. There it has only 2–4 cm. In MuJoCo a slightly lighter trunk lets the head hit the
-  platform (5 and 7.5 cm), and the rear calves brush the platform edge in most runs.
-- *Too far (12.5 cm and more):* the head has plenty of room, but the jump gets longer and
-  faster (take-off 1.70–1.74 m/s forward, against 1.67 m/s at 10 cm). The simulated robot follows it
-  less well: with less friction or a lighter trunk it lands short and falls back against the
-  platform.
-- *Recommended: the box's back face 10 cm in front of the platform face* (box center at
-  x = 1.60 m instead of 1.70 m), with a tolerance of about ±1.25 cm. In that band every
-  disturbance case lands, the head stays clear, and the front feet stay more than 13 cm
-  from the box's back edge. Short calf touches on the platform edge (15–55 ms) remain in some
-  runs; the jump-2 plan itself is the next step.
+- *Why a far box bounces.* The farther the platform, the faster the robot must leave the box,
+  and the faster the rear calf motors must turn while pushing. A motor gives less torque the
+  faster it turns (the DC-motor curve, 4.0). At 10 cm the rear calf motors in MuJoCo sit at
+  that limit for most of the push. The robot leaves about 0.2 m/s too slowly and flies about
+  5 cm lower than planned. Its front feet land about 0.1 s early and 24 cm short, and the
+  "bounce" is the robot stepping its feet forward. The same plan with 15–20% stronger motors
+  lands on time, which confirms the cause.
+- *Why a close box hits the head.* While the robot crouches on the box, its head is beside
+  the platform face, under the top edge. With less than about 4 cm of gap there is no room.
+- *6 cm is the only gap where all 5 cases land without a bounce.* The push is slow enough for
+  the motors to follow, so MuJoCo lands on time, where the plan says. The box may stand
+  ±1.25 cm off this spot (tested below).
 - *Not decided here:* where the box should stand is a shared contract (`BOX_TARGET_POS` and
-  `BOX_GAP_RANGE` in `common/constants.py`, now flush and 0–15 cm). Changing it needs the
-  team leader's approval, the push skill (4.5) to aim for it, and the jump policies (4.4)
-  to train around it. Jump 1 is not affected: it moves with the box, and a gap only gives its
-  head more room.
-- *Limits:* MuJoCo with a simple controller, not Isaac Sim, and one plan per gap. A
-  trained policy may tolerate other gaps.
+  `BOX_GAP_RANGE` in `common/constants.py`, now flush and 0–15 cm). 6 cm is a proposal:
+  changing it needs the team leader's approval, the push skill (4.5) to aim for it, and the
+  jump policies (4.4) to train around it.
+
+*Planner settings* (`BOX_TO_PLATFORM_SETTINGS`): jump 1's edge-clearance settings, plus:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Rear feet inside the platform edge after landing | ≥ 22 cm | the whole rear leg lands on the top, not on the edge |
+| Rear feet / rear calves to the platform edge, in the air | ≥ 15 cm / ≥ 9 cm | the soft motors lag behind the leg swing; this keeps the calves off the edge |
+| Head height above the scene outline | ≥ 6 cm | with less, the head hits the platform edge in MuJoCo when the trunk is 5% lighter |
+| Knees above their feet while landing | ≥ 13 cm | no calf lies flat on the top or swings back to the edge when the legs give way |
+| Friction used while pushing | ≤ 70% | the feet slip little on the box |
+| Landing phase | ≥ 0.6 s | slower braking, so the robot does not tip forward onto its head |
+
+The head limit is a height margin over the smoothed step outline the planner uses, not a
+distance to the platform face. In the crouch the head still passes 2.5 cm in front of the
+platform face, below its top edge (3.4 cm in MuJoCo).
+
+*The plan at 6 cm.*
+
+![Jump 2: planned foot paths](figures/jump_box_to_platform_foot_paths.png)
+
+![Jump 2: foot contact timeline](figures/jump_box_to_platform_foot_timeline.png)
+
+![Jump 2: forces, torques and joint speeds](figures/jump_box_to_platform_jump_dynamics.png)
+
+![Jump 2: feet in 3D](figures/jump_box_to_platform_feet_3d.png)
+
+- *Phases:* push 0.50 s (all four feet on the box), rear push 0.07 s (rear feet only),
+  flight 0.28 s, landing 0.60 s; 1.45 s in all.
+- *Take-off* at 0.57 s: 1.58 m/s forward and 1.92 m/s up. Body pitched 34° nose-up.
+  Top of the flight: center of mass 0.88 m high at 0.77 s.
+- *Touch-down* at 0.85 s: front feet 60 cm in from the platform edge, rear feet 22 cm in.
+- *Limits reached:* 90% of the motor torque curve (rear calf up to 21.1 N m, 23.3 rad/s)
+  and 70% of the friction. The independent physics check finds no overlap with the scene.
+- *Room in the plan:* rear legs 13.7 cm from the platform edge; front legs 6.9 cm from the
+  platform edge and 8.8 cm from the box's back edge; head 2.5 cm from the platform face;
+  knees at least 13 cm above their feet while landing.
+
+*Results in MuJoCo* (feedback controller, 11 cases):
+
+| Case | Lands | Feet off the platform after landing | Touch-down (plan 0.85 s) | Touches |
+| --- | --- | --- | --- | --- |
+| nominal | yes | 0 ms | 0.84 s | none |
+| trunk mass −3% / −5% | yes / yes | 0 / 0 ms | 0.86 / 0.84 s | rear calves on the platform top (90 ms) / rear calves on the platform edge (25 ms), then on the top (90 ms) |
+| trunk mass +3% / +5% | yes / yes | 0 / 0 ms | 0.86 / 0.85 s | none / rear calves on the box top while crouching (110 ms) |
+| foot friction 0.8 / 1.2 | yes / yes | 0 / 0 ms | 0.84 / 0.85 s | rear calves on the platform top (about 140 ms) / none |
+| start 2 cm closer / farther | yes / yes | 0 / 0 ms | 0.85 / 0.84 s | none |
+| box 1.25 cm closer / farther | yes / yes | 0 / 0 ms | 0.85 / 0.84 s | none |
+
+Every case lands on time (within 0.02 s of the plan) and no landed foot leaves the platform
+again. After touch-down the body rises at most 2.2 cm more than planned. In
+the nominal run nothing but the feet touches, and the closest parts to the platform's top edge
+are the head (3.4 cm), the front feet (6.3 cm) and the rear calves (7.9 cm).
+
+![Jump 2 in MuJoCo, trunk 5% lighter: the rear calves touch the platform edge](figures/jump_box_to_platform_calf_touch_mujoco.png)
+
+*Trunk 5% lighter, at 0.78 s (6x slower video). The "touches" row marks the calf touches in
+magenta.*
+
+*Why the rear calves touch in some cases:*
+- *Lighter trunk or less friction (−3%, −5%, friction 0.8).* The robot leaves the box tilted
+  further nose-up than planned: at 0.70 s the body is 25–30° nose-up, against 20° in the plan
+  and 22° in the nominal run. With less friction the rear feet slide back about 8 cm on the box
+  during the push, so they cannot give the planned nose-down turn. With a 5% lighter trunk the
+  body keeps turning nose-up in the air (−56°/s), while the nominal run turns nose-down
+  (+85°/s). A body tilted back carries its rear hips lower, so the rear knees cross the edge
+  about 10 cm lower than in the nominal run: at the height of the platform top. The knee (the
+  top of the calf) grazes the edge. Then, while the body levels out, the calves rest on the
+  top for 0.05–0.15 s.
+- *Heavier trunk (+5%).* The body sinks deeper in the crouch on the box, and the rear knees
+  touch the box top for 0.11 s.
+- *Not fixed in the plan:* more room for the rear calves leaves the plan unchanged (that limit
+  is not the one shaping the jump). Landing the rear feet farther in makes every case fail. A
+  gentler push (60% friction) lets the head hit the platform at −5%. These touches come from
+  the robot leaving the box differently from the plan, not from too little room in the plan.
+  The tracking policy (4.4), trained with these disturbances, can react to the actual tilt.
+
+*Limits:* MuJoCo with a simple controller, not Isaac Sim. The head is the tight spot: it passes
+0.3 cm from the platform when the trunk is 5% lighter. To check in Isaac Sim: calf touch rate,
+head clearance and landing without a bounce under the jump environment's randomization.
 
 **How to run.** It needs CasADi, matplotlib and the USD library, plus MuJoCo and a
 video encoder for the MuJoCo check (`pip install casadi matplotlib usd-core mujoco
@@ -826,6 +899,9 @@ python scripts/jump/replay_mujoco.py --viewer            # also loop it in MuJoC
 python scripts/jump/simulate_mujoco.py                   # run the plan in MuJoCo (3 controllers, box 0.075 m from the platform) + figure + MP4 videos
 python scripts/jump/simulate_mujoco.py --gap 0           # another box-platform gap [m]; --version original for the old plan
 python scripts/jump/simulate_mujoco.py --viewer          # also watch it in MuJoCo's 3D window
+python scripts/jump/plan_jump.py --jump box_to_platform --mujoco   # jump 2 at the 6 cm gap, to outputs/jump_to/box_to_platform/, + MuJoCo cases
+python scripts/jump/plan_jump.py --jump box_to_platform --release  # also write references/jump_box_to_platform.npz (--figures: copy the PNGs)
+python scripts/jump/plan_jump.py --jump box_to_platform --gap 0.05 # jump 2 for another box gap [m]
 python scripts/jump/box_gap_study.py --figures           # jump 2: plan + MuJoCo check for every box gap (~10 min, all cores)
 python -m pytest -q tests/test_jump_to.py                # leg math, scene, physics check, full solves, MuJoCo (~4 min)
 ```
@@ -846,7 +922,8 @@ uses.
   `constants.py`, plus the export of the real visual meshes.
 - `mujoco_replay.py`: kinematic replay with the real meshes, the 3D check, and the videos.
 - `mujoco_sim.py`: the motor contract, the three controllers, the jump rules and the video.
-- `box_gap.py`: the jump-2 box-position study (edge clearances in the plan, contacts in MuJoCo).
+- `box_gap.py`: the jump-2 checks and box-position study: edge clearances in the plan; in
+  MuJoCo every touch (named), bounce after landing, and distances to the platform edge.
 
 Also `scripts/jump/plan_jump.py`, `scripts/jump/replay_mujoco.py`,
 `scripts/jump/simulate_mujoco.py`, `scripts/jump/box_gap_study.py` and `tests/test_jump_to.py`.

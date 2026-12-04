@@ -21,8 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = ROOT / "references" / "jump_ground_to_box_edge_clearance.npz"  # jump 2 starts where this one ends
-GAPS = (0.0, 0.025, 0.05, 0.075, 0.0875, 0.10, 0.1125, 0.125, 0.15)
-RECOMMENDED = (0.0875, 0.1125)  # gaps where every MuJoCo case lands (drawn as a band) [m]
+GAPS = (0.0, 0.025, 0.04, 0.05, 0.06, 0.07, 0.08, 0.10, 0.125, 0.15)
 
 
 def _one(gap: float) -> dict:
@@ -36,6 +35,8 @@ def _one(gap: float) -> dict:
 def _figure(results, path: Path) -> Path:
     import matplotlib
 
+    from go2_box_climb.skills.jump.to.optimizer import JUMP2_BOX_GAP
+
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import numpy as np
@@ -46,7 +47,7 @@ def _figure(results, path: Path) -> Path:
     g = np.array([100 * r["gap"] for r in ok])
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.8), dpi=150, gridspec_kw={"width_ratios": [1, 1.1]})
     for ax in (a1, a2):
-        ax.axvspan(100 * RECOMMENDED[0] - 0.6, 100 * RECOMMENDED[1] + 0.6, color="#2e9e4f", alpha=0.08, lw=0)
+        ax.axvspan(100 * JUMP2_BOX_GAP - 0.4, 100 * JUMP2_BOX_GAP + 0.4, color="#2e9e4f", alpha=0.12, lw=0)  # chosen gap
     for (group, face), color in ((("head/trunk", "platform"), "#c0392b"), (("front legs", "box back"), "#2a7ae2"),
                                  (("rear legs", "platform"), "#e8702a"), (("front legs", "platform"), "#7d5ba6")):  # fmt: skip
         a1.plot(g, [100 * r["plan"][(group, face)] for r in ok], "o-", color=color, label=f"{group} to {face} edge")
@@ -64,12 +65,12 @@ def _figure(results, path: Path) -> Path:
     for j, case in enumerate(cases):
         for i, r in enumerate(ok):
             s = r["sim"][case]
-            clean = s.success and not s.clips
-            color = "#2e9e4f" if clean else ("#f0b400" if s.success else "#d62728")
+            color = ("#2e9e4f" if s.clean else "#f0b400") if s.no_bounce else ("#e8702a" if s.success else "#d62728")
             a2.scatter(g[i], j, s=170, color=color, marker="s")
     a2.set_yticks(range(len(cases)), cases)
     a2.set(xlabel="gap between box and platform [cm]",
-           title="MuJoCo: green = lands, nothing touches\nyellow = lands, a calf brushes the platform edge; red = fails")
+           title="MuJoCo: green = lands, no bounce, no touch; yellow = lands, no bounce, a touch\n"
+                 "orange = lands, but bounces (a landed foot off > 50 ms); red = fails")
     a2.title.set_fontsize(9)
     a2.invert_yaxis()
     fig.tight_layout()
@@ -109,7 +110,8 @@ def main():
             f"{grp} to {face} {100 * d:.1f} cm" for (grp, face), d in r["plan"].items()))  # fmt: skip
         for case, s in r["sim"].items():
             clips = "; ".join(f"{w} {1000 * dur:.0f} ms from {t0:.2f} s" for w, (t0, dur) in s.clips.items()) or "none"
-            lines.append(f"  MuJoCo {case:34s} {'lands' if s.success else 'FAILS'}  head-platform "
+            lines.append(f"  MuJoCo {case:34s} {'lands' if s.success else 'FAILS'}  feet off after landing "
+                         f"{1000 * s.feet_off:4.0f} ms  head-platform "
                          f"{100 * s.head_to_platform:5.1f} cm  slip {100 * s.slip:4.1f} cm  contacts: {clips}"
                          + ("" if s.success else f"  ({s.reason})"))  # fmt: skip
     text = "\n".join(lines)

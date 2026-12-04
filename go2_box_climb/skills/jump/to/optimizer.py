@@ -174,6 +174,8 @@ class JumpSettings:
     rear_foot_edge_clearance: float = 0.0  # rear foot surface to that edge while in the air [m]; 0 = off
     head_wall_clearance: float = 0.0  # head surface to the face of the next step (platform) [m]; 0 = off
     rear_foot_inside: float = 0.0  # landed rear feet at least this far inside the near edge (foot center) [m]; 0 = off
+    landing_knee_height: float = 0.0  # every knee at least this far above its foot center while landing [m]; 0 = off
+    push_knee_height: float = 0.0  # knees of standing legs at least this far above their feet while pushing off [m]; 0 = off
     min_base_height: float = 0.0  # lowest base height above the start surface in the crouch [m]; 0 = only the collision gap
     landing_max_pitch: float = 0.6  # |pitch| limit from shortly before touch-down on [rad]
     swing_torque_margin: float = 0.9  # share of the motor curve a leg in the air may use (less = easier to track)
@@ -198,6 +200,25 @@ EDGE_CLEARANCE_SETTINGS = JumpSettings(rear_calf_edge_clearance=0.052, head_wall
                                        min_base_height=0.17)  # fmt: skip
 #: The two versions of jump 1 (the original reference stays available).
 JUMP_SETTINGS = {"edge_clearance": EDGE_CLEARANCE_SETTINGS, "original": JumpSettings()}
+
+#: Jump 2 (box -> platform): jump 1's edge-clearance limits, plus room for the soft motors at
+#: the platform. Rear feet land 22 cm onto the platform; in flight rear calves keep 9 cm and rear
+#: feet 15 cm from its edge. The head keeps 6 cm of height above the scene's (smoothed) outline;
+#: in the crouch it still passes 2.5 cm in front of the platform face, below its top edge (less
+#: than 6 cm lets the head hit that edge in MuJoCo when the trunk is 5% lighter). While landing
+#: every knee stays 13 cm above its foot, so no calf lies flat near the top or swings back to the
+#: edge when the legs give way. The push uses at most 70% of the friction, so the feet slip
+#: little on the box. The landing lasts at least 0.6 s: slower braking, so the robot does not
+#: tip forward onto its head.
+BOX_TO_PLATFORM_SETTINGS = replace(EDGE_CLEARANCE_SETTINGS, rear_foot_inside=0.22, rear_foot_edge_clearance=0.15,
+                                   rear_calf_edge_clearance=0.09, head_clearance=0.06, landing_knee_height=0.13,
+                                   friction_margin=0.7,
+                                   duration_bounds=((0.2, 1.0), (0.05, 0.4), (0.1, 0.6), (0.6, 1.2)))  # fmt: skip
+#: Box gap jump 2 is planned for: the box's back face 6 cm before the platform face. Close
+#: enough that the push is slow enough for the motors to follow (no bounce after landing), far
+#: enough that the robot clears the edge (report 4.3). A proposal: the team leader decides
+#: whether BOX_TARGET_POS moves there.
+JUMP2_BOX_GAP = 0.06
 
 
 @dataclass
@@ -454,6 +475,13 @@ def solve_jump(task: JumpTask, robot: JumpRobotParams, settings: JumpSettings = 
             px, pz = foot(k, 1)
             opti.subject_to((px - task.target_x[0]) ** 2 + (pz - task.target_height) ** 2
                             >= (r + S.rear_foot_edge_clearance) ** 2)  # fmt: skip
+        if S.landing_knee_height > 0 and phase_of[k] == 3:  # landing: steep calves, not lying flat on the top
+            for leg in (0, 1):
+                opti.subject_to(knee(k, leg)[1] - foot(k, leg)[1] >= S.landing_knee_height)
+        if S.push_knee_height > 0 and phase_of[k] <= 1:  # push-off: the same for legs standing on the start surface
+            for leg in (0, 1):
+                if contact_surface(k, leg) is not None:
+                    opti.subject_to(knee(k, leg)[1] - foot(k, leg)[1] >= S.push_knee_height)
         if S.head_wall_clearance > 0 and task.head_wall_x is not None:
             for cx, cz, rad in heads:
                 wx, wz = pm.point_world(bx, bz, X[2, k], cx, cz, ca)

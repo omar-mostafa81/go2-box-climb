@@ -90,7 +90,9 @@ def _events(sol: JumpSolution) -> dict[str, int]:
 
 
 def _x_range(sol: JumpSolution) -> tuple[float, float]:
-    return sol.task.start_base_x - 0.45, sol.task.steps[-1][0] + 0.35
+    # to the right: past the last step edge, and past the robot where it ends (jump 2 lands on the platform)
+    end = max(sol.base[:, 0].max() + 0.35, sol.feet[:, :, 0].max() + 0.15)
+    return sol.task.start_base_x - 0.45, max(sol.task.steps[-1][0] + 0.35, end)
 
 
 def _draw_scene(ax, sol: JumpSolution, x_max: float):

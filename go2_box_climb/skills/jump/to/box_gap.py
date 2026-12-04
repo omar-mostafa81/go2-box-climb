@@ -6,32 +6,30 @@ with the box) and then checked two ways:
       and the platform (``edge_clearances``). Top surfaces are left out: feet stand there on
       purpose. The head and trunk come closest to the platform face while crouching on the
       box; the front feet come closest to the box's back edge when they push off.
-    * in MuJoCo physics, with the feedback controller (``simulate_with_contacts``): any contact
-      that is not a foot standing on a flat top counts as a clip (a leg on an edge, a foot
-      against a face, the trunk or head anywhere). Also under small disturbances (``CASES``).
+    * in MuJoCo physics, with the feedback controller (``simulate_with_contacts``): does the
+      robot land, and does it land without a bounce (how long a landed foot is off the
+      platform again)? Every touch other than a foot standing on a flat top at least a foot
+      radius from its edge is recorded and named (a leg on an edge or top, a foot on an edge
+      or face, the trunk or head anywhere), so it can be marked and explained. It also
+      measures how close each robot part comes to the platform's top edge. Also under small
+      disturbances (``CASES``).
 
 A small gap leaves the head little room against the platform face while the robot crouches;
-a large gap makes the jump longer and faster, which the robot follows less well.
+a large gap needs a faster push, which the motors cannot give: the robot then leaves the box
+too slowly, lands early and short, and bounces.
 """
 
 import io
 from contextlib import redirect_stdout
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 
 from go2_box_climb.common import constants as C
 
 from . import planar_model as pm
-from .optimizer import EDGE_CLEARANCE_SETTINGS, JumpSolution, box_to_platform_task, jump1_end_pose, solve_jump
+from .optimizer import BOX_TO_PLATFORM_SETTINGS, JumpSolution, box_to_platform_task, jump1_end_pose, solve_jump
 from .robot_params import JumpRobotParams
-
-#: Settings for jump 2 in this study: those of jump 1's edge-clearance version, with more room
-#: for the rear legs at the platform edge (rear feet land 22 cm inside it, rear calves 9 cm and
-#: rear feet 15 cm from it in flight) and the head 3.5 cm from every surface. Without the extra
-#: rear-leg room the rear calves brush the platform edge at every gap in MuJoCo.
-JUMP2_STUDY_SETTINGS = replace(EDGE_CLEARANCE_SETTINGS, rear_foot_inside=0.22, rear_foot_edge_clearance=0.15,
-                               rear_calf_edge_clearance=0.09, head_clearance=0.035)  # fmt: skip
 
 #: Disturbances tried in MuJoCo for every gap.
 CASES = {
@@ -94,18 +92,116 @@ def edge_clearances(sol: JumpSolution, robot: JumpRobotParams, substeps: int = 1
     return out
 
 
+#: Robot shapes measured against the platform's top edge in MuJoCo: {group: shape-name filter}.
+EDGE_GROUPS = {
+    "front feet": lambda n: n[:2] in ("FL", "FR") and "_foot" in n,
+    "rear feet": lambda n: n[:2] in ("RL", "RR") and "_foot" in n,
+    "front calves": lambda n: n[:2] in ("FL", "FR") and "_calf" in n,
+    "rear calves": lambda n: n[:2] in ("RL", "RR") and "_calf" in n,
+    "thighs and hips": lambda n: n[:2] in ("FL", "FR", "RL", "RR") and ("_thigh" in n or "_hip" in n),
+    "head": lambda n: n.startswith("Head"),
+    "trunk": lambda n: n.startswith("base"),
+}
+
+
+def _point_to_polygon(p, pts) -> float:
+    """Distance from point p to the convex hull of 2D points pts (0 when p is inside)."""
+    from scipy.spatial import ConvexHull
+
+    hull = pts[ConvexHull(pts).vertices]
+    edges = list(zip(hull, np.roll(hull, -1, axis=0)))
+    cross = [(b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) for a, b in edges]
+    if all(c >= 0 for c in cross) or all(c <= 0 for c in cross):
+        return 0.0
+    return min(_seg_dist(p, a, b) for a, b in edges)
+
+
+def distance_to_edge(model, data, geom: int, edge_xz) -> float:
+    """Exact-or-smaller distance [m] from one MuJoCo robot shape to a scene edge running sideways (along y).
+
+    The edge is a long line, so only the side view (x, z) matters. Spheres are exact; a
+    cylinder is treated as the capsule around it (never larger than the true distance); a box
+    as its side-view outline.
+    """
+    c, R, size, kind = data.geom_xpos[geom], data.geom_xmat[geom].reshape(3, 3), model.geom_size[geom], model.geom_type[geom]
+    xz = lambda v: np.asarray(v)[[0, 2]]  # noqa: E731
+    if kind == 2:  # sphere
+        return float(np.linalg.norm(xz(c) - edge_xz) - size[0])
+    if kind == 5:  # cylinder: axis = local z, half length size[1]
+        a, b = c - size[1] * R[:, 2], c + size[1] * R[:, 2]
+        return _seg_dist(edge_xz, xz(a), xz(b)) - size[0]
+    if kind == 6:  # box
+        corners = [c + R @ (np.array(s) * size) for s in np.array(np.meshgrid(*[[-1, 1]] * 3)).T.reshape(-1, 3)]
+        return _point_to_polygon(np.asarray(edge_xz), np.array([xz(p) for p in corners]))
+    raise ValueError(f"shape type {kind} not handled")
+
+
 @dataclass
 class SimCheck:
     success: bool
     reason: str
     head_to_platform: float  # smallest gap head <-> platform (3D shapes) [m]
-    clips: dict  # {what: [first time, duration]} [s]
+    clips: dict  # {what: [first time, total duration]} [s]; every contact but a foot standing on a flat top
     slip: float  # largest distance any foot slid while touching [m]
+    edge: dict = None  # {EDGE_GROUPS name: smallest distance to the platform's top edge over the run} [m]
+    feet_off: float = 0.0  # most time a foot that landed on the platform is off it again (a bounce) [s]
+
+    @property
+    def no_bounce(self) -> bool:
+        """Lands, and no foot lifts off the platform again for more than 50 ms."""
+        return self.success and self.feet_off <= BOUNCE_TIME
+
+    @property
+    def clean(self) -> bool:
+        """Lands without a bounce, and nothing but feet standing on flat tops ever touched anything."""
+        return self.no_bounce and not self.clips
+
+
+#: A landed foot off the platform for longer than this counts as a bounce [s].
+BOUNCE_TIME = 0.05
+
+
+ROBOT_PREFIXES = ("FL", "FR", "RL", "RR", "ba", "He")  # legs, base (trunk), Head
+SCENE = ("box", "platform", "ground")
+
+
+def touch_name(model, data, contact: int, geom: int) -> str | None:
+    """What one MuJoCo contact counts as, for the robot shape ``geom`` in it: None when it is allowed.
+
+    Allowed is only a foot standing on a flat top (contact normal within 18 deg of vertical) with
+    the contact point at least a foot radius in from that top's edge. Anything else is named, e.g.
+    "RL_calf on the platform edge", "FL foot on the box face", "Head on the platform top".
+    """
+    import mujoco
+
+    con = data.contact[contact]
+    other = con.geom2 if con.geom1 == geom else con.geom1
+    n, o = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, x) or "" for x in (geom, other))
+    if o not in SCENE or not n.startswith(ROBOT_PREFIXES):
+        return None
+    flat = abs(con.frame[2]) > 0.95
+    if n[2:7] == "_foot":
+        inside = model.geom_size[other][0] - abs(con.pos[0] - data.geom_xpos[other][0]) if o != "ground" else np.inf
+        if flat and inside >= model.geom_size[geom][0]:
+            return None  # a foot standing on a top: on purpose
+        part = f"{n[:2]} foot"
+    else:
+        part = n.rsplit("_", 1)[0] if n[2:3] == "_" else n.split("_")[0]
+    if o == "ground":
+        return f"{part} on the ground"
+    where = "edge" if n[2:7] == "_foot" and flat else ("top" if flat else ("face" if abs(con.frame[0]) > 0.95 else "edge"))
+    return f"{part} on the {o} {where}"
 
 
 def simulate_with_contacts(sol: JumpSolution, box_gap: float, mass: float = 1.0, foot_friction: float = 1.0,
                            shift: float = 0.0) -> SimCheck:  # fmt: skip
-    """Run the plan in MuJoCo (feedback controller) and record every unplanned contact."""
+    """Run the plan in MuJoCo (feedback controller), record every unplanned contact, and measure the
+    smallest distance of each robot group (EDGE_GROUPS) to the platform's top edge.
+
+    Every contact counts, however light or short, except a foot standing on a flat top (contact
+    normal within 18 deg of vertical) at least a foot radius from the top's edge. Each one is
+    named by where it is: the top, the face or the edge of the platform / box, or the ground.
+    """
     import mujoco
 
     from .mujoco_model import load_scene
@@ -127,25 +223,17 @@ def simulate_with_contacts(sol: JumpSolution, box_gap: float, mass: float = 1.0,
         for c in range(copy.ncon):
             con, force = copy.contact[c], np.zeros(6)
             mujoco.mj_contactForce(m, copy, c, force)
-            if force[0] < 1.0:
-                continue
-            for g, other in ((con.geom1, con.geom2), (con.geom2, con.geom1)):
-                n, o = name(g), name(other)
-                if o not in ("box", "platform", "ground") or not n[:2] in FEET + ("ba", "He"):
-                    continue
-                if n[2:7] == "_foot":
+            for g in (con.geom1, con.geom2):
+                what = touch_name(m, copy, c, g)
+                if what is not None:
+                    clips.setdefault(what, [d.time, 0.0])[1] += C.SIM_DT
+                n = name(g)
+                if n[2:7] == "_foot" and force[0] >= 1.0:  # slip: feet that really carry load
                     v = np.zeros(6)
                     mujoco.mj_objectVelocity(m, copy, mujoco.mjtObj.mjOBJ_GEOM, g, v, 0)
                     vp = v[3:] + np.cross(v[:3], con.pos - copy.geom_xpos[g])
                     vt = np.linalg.norm(vp - con.frame[:3] * (vp @ con.frame[:3]))
                     speed[FEET.index(n[:2])] = max(speed[FEET.index(n[:2])], vt if vt > 0.1 else 0.0)
-                    if abs(con.frame[2]) > 0.95:  # a foot on a flat top: on purpose
-                        continue
-                    what = f"{n[:2]} foot against the {o}'s side or edge"
-                else:
-                    what = f"{n.rsplit('_', 1)[0] if n[:2] in FEET else n.split('_')[0]} on the {o}"
-                first = clips.setdefault(what, [d.time, 0.0])
-                first[1] += C.SIM_DT
         slip[:] += speed * C.SIM_DT
 
     mujoco.mj_step = step
@@ -155,16 +243,36 @@ def simulate_with_contacts(sol: JumpSolution, box_gap: float, mass: float = 1.0,
     finally:
         mujoco.mj_step = real_step
     platform = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "platform")
+    foot_geom = next(g for g in range(model.ngeom) if name(g)[2:7] == "_foot" and model.geom_contype[g])
     heads = [g for g in range(model.ngeom) if name(g).startswith("Head")]
-    head, fromto = np.inf, np.zeros(6)
-    for k in range(0, len(r.t), 2):
+    edge_xz = np.array([C.PLATFORM_FRONT_X, C.PLATFORM_SIZE[2]])
+    shapes = {grp: [g for g in range(model.ngeom) if model.geom_contype[g] and f(name(g))] for grp, f in EDGE_GROUPS.items()}
+    head, fromto, edge = np.inf, np.zeros(6), {grp: np.inf for grp in EDGE_GROUPS}
+    for k in range(len(r.t)):
         data.qpos[:] = r.qpos[k]
         mujoco.mj_forward(model, data)
         head = min(head, *(mujoco.mj_geomDistance(model, data, g, platform, 0.5, fromto) for g in heads))
-    return SimCheck(r.success, r.reason, float(head), clips, float(slip.max()))
+        for grp, gs in shapes.items():
+            edge[grp] = min(edge[grp], *(distance_to_edge(model, data, g, edge_xz) for g in gs))
+    return SimCheck(r.success, r.reason, float(head), clips, float(slip.max()), {k: float(v) for k, v in edge.items()},
+                    feet_off_platform(r.t, r.feet, model.geom_size[foot_geom][0]))  # fmt: skip
 
 
-def study_gap(box_gap: float, robot: JumpRobotParams, reference_path, settings=JUMP2_STUDY_SETTINGS) -> dict:
+def feet_off_platform(t: np.ndarray, feet: np.ndarray, foot_radius: float) -> float:
+    """Most time any one foot spends off the platform after it first landed there [s] (0 = no bounce).
+
+    ``feet`` (N, 4, 3) are the foot centers over time; a foot is on the platform when it is past
+    the platform's front face and within 1 cm of standing on its top.
+    """
+    down = (feet[:, :, 0] > C.PLATFORM_FRONT_X) & (feet[:, :, 2] < C.PLATFORM_SIZE[2] + foot_radius + 0.01)
+    dt, off = t[1] - t[0], 0.0
+    for f in range(feet.shape[1]):
+        if down[:, f].any():
+            off = max(off, (~down[int(np.argmax(down[:, f])):, f]).sum() * dt)
+    return float(off)
+
+
+def study_gap(box_gap: float, robot: JumpRobotParams, reference_path, settings=BOX_TO_PLATFORM_SETTINGS) -> dict:
     """Plan jump 2 for one gap and check it (plan + every case in CASES). Takes about 1-2 minutes."""
     with redirect_stdout(io.StringIO()):
         sol = solve_jump(box_to_platform_task(box_gap, jump1_end_pose(reference_path)), robot, settings)

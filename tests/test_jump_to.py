@@ -294,18 +294,143 @@ def test_jump2_checks_use_the_real_gap():
     assert rects["platform"][0] == C.PLATFORM_FRONT_X and rects["ground"][2] == 0.0
 
 
-def test_jump2_plan_keeps_its_room(robot):
-    """Jump 2 at the recommended 10 cm gap: physical, and nothing near the box's or platform's edges."""
+@pytest.fixture(scope="module")
+def jump2_solution(robot):
     pytest.importorskip("casadi")
-    from go2_box_climb.skills.jump.to.box_gap import JUMP2_STUDY_SETTINGS, edge_clearances
-    from go2_box_climb.skills.jump.to.optimizer import box_to_platform_task, jump1_end_pose, solve_jump
+    from go2_box_climb.skills.jump.to.optimizer import (BOX_TO_PLATFORM_SETTINGS, JUMP2_BOX_GAP, box_to_platform_task,
+                                                        jump1_end_pose, solve_jump)  # fmt: skip
+
+    return solve_jump(box_to_platform_task(JUMP2_BOX_GAP, jump1_end_pose(JUMP1_FILE)), robot, BOX_TO_PLATFORM_SETTINGS)
+
+
+def test_jump2_plan_keeps_its_room(robot, jump2_solution):
+    """Jump 2 at its planned box gap: physical, room at every edge, steep calves while landing."""
+    from go2_box_climb.skills.jump.to.box_gap import edge_clearances
+    from go2_box_climb.skills.jump.to.optimizer import BOX_TO_PLATFORM_SETTINGS
     from go2_box_climb.skills.jump.to.physics_check import check_jump
 
-    sol = solve_jump(box_to_platform_task(0.10, jump1_end_pose(JUMP1_FILE)), robot, JUMP2_STUDY_SETTINGS)
+    sol = jump2_solution
     assert sol.status == "solved"
-    report = check_jump(sol, robot, JUMP2_STUDY_SETTINGS)
+    report = check_jump(sol, robot, BOX_TO_PLATFORM_SETTINGS)
     assert report.worst_overlap <= 0.0, report.worst_overlap_part
-    assert report.torque_curve_use <= 0.9 + 1e-3 and report.friction_use <= 0.8 + 1e-3
+    assert report.torque_curve_use <= 0.9 + 1e-3 and report.friction_use <= 0.7 + 1e-3
     room = edge_clearances(sol, robot)
-    assert room[("head/trunk", "platform")] >= 0.03
-    assert min(room[("front legs", "box back")], room[("rear legs", "platform")], room[("front legs", "platform")]) >= 0.05
+    assert room[("head/trunk", "platform")] >= 0.02  # the head, in front of the platform face in the crouch
+    assert room[("rear legs", "platform")] >= 0.09  # rear_calf_edge_clearance
+    assert min(room[("front legs", "box back")], room[("front legs", "platform")]) >= 0.06
+    landing = sol.phase == 3
+    assert (sol.knees[landing, :, 1] - sol.feet[landing, :, 1]).min() >= 0.13 - 1e-4  # no calf lies flat
+    assert sol.durations[3] >= 0.6 - 1e-4
+
+
+def test_released_jump2_reference_is_this_plan(jump2_solution):
+    """references/jump_box_to_platform.npz is the plan above, in the shared format."""
+    from go2_box_climb.common.formats import REFERENCE_FILES
+    from go2_box_climb.skills.jump.to.reference import to_jump_reference
+
+    released, fresh = JumpReference.load(REFERENCE_FILES["box_to_platform"]), to_jump_reference(jump2_solution)
+    assert released.t.shape == fresh.t.shape
+    for name in ("base_pos", "base_quat", "joint_pos"):
+        np.testing.assert_allclose(getattr(released, name), getattr(fresh, name), atol=2e-3, err_msg=name)
+    assert released.foot_contact[0].all() and released.foot_contact[-1].all()  # standing at both ends
+    assert released.base_pos[-1, 0] > C.PLATFORM_FRONT_X + 0.2 and released.base_pos[-1, 2] > C.PLATFORM_SIZE[2]
+
+
+def test_distance_to_an_edge_running_sideways():
+    """Side-view distance from MuJoCo shapes (sphere, cylinder, box) to a long edge along y."""
+    from types import SimpleNamespace
+
+    from go2_box_climb.skills.jump.to.box_gap import distance_to_edge
+
+    edge = np.array([2.0, 0.5])
+    tilt = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], float)  # local z along -y: a cylinder lying sideways
+    model = SimpleNamespace(geom_size=np.array([[0.02, 0, 0], [0.01, 0.3, 0], [0.1, 0.1, 0.05]]), geom_type=np.array([2, 5, 6]))
+    data = SimpleNamespace(geom_xpos=np.array([[2.0, 0.0, 0.6], [1.9, 0.4, 0.5], [2.0, 0.0, 0.5]]),
+                           geom_xmat=np.stack([np.eye(3).ravel(), tilt.ravel(), np.eye(3).ravel()]))  # fmt: skip
+    assert distance_to_edge(model, data, 0, edge) == pytest.approx(0.08)  # sphere 10 cm above the edge
+    assert distance_to_edge(model, data, 1, edge) == pytest.approx(0.09)  # sideways cylinder 10 cm before it
+    assert distance_to_edge(model, data, 2, edge) == 0.0  # a box around the edge
+
+
+def test_released_jump2_is_clean_in_mujoco(jump2_solution):
+    """Nominal MuJoCo run: lands without a bounce, nothing but feet on tops touches, room at the edge."""
+    pytest.importorskip("mujoco")
+    from go2_box_climb.skills.jump.to.box_gap import simulate_with_contacts
+    from go2_box_climb.skills.jump.to.optimizer import JUMP2_BOX_GAP
+
+    check = simulate_with_contacts(jump2_solution, JUMP2_BOX_GAP)
+    assert check.clean, (check.reason, check.clips)
+    assert min(check.edge.values()) >= 0.03, check.edge
+
+
+def test_jump2_lands_on_time(jump2_solution):
+    """In MuJoCo the front feet touch the platform within 30 ms of the planned landing, where it is planned."""
+    pytest.importorskip("mujoco")
+    from go2_box_climb.skills.jump.to.mujoco_model import load_scene
+    from go2_box_climb.skills.jump.to.mujoco_sim import simulate_jump
+    from go2_box_climb.skills.jump.to.optimizer import JUMP2_BOX_GAP
+    from go2_box_climb.skills.jump.to.robot_params import jump_robot_params
+
+    model, data = load_scene(box_gap=JUMP2_BOX_GAP)
+    run = simulate_jump(model, data, jump2_solution, "feedback")
+    sol, r = jump2_solution, jump_robot_params().foot_radius
+    front = run.feet[:, :2]
+    down = (front[:, :, 0] > C.PLATFORM_FRONT_X) & (front[:, :, 2] < C.PLATFORM_SIZE[2] + r + 0.01)
+    first = int(np.argmax(down.any(axis=1)))
+    landing = int(np.argmax(sol.phase == 3))
+    assert run.success
+    assert abs(run.t[first] - sol.t[landing]) <= 0.03, (run.t[first], sol.t[landing])
+    assert abs(front[first, :, 0].mean() - sol.feet[landing, 0, 0]) <= 0.05
+
+
+def test_jump2_lands_without_a_bounce_under_disturbances(jump2_solution):
+    """Every disturbance case lands and no landed foot leaves the platform again (touches are allowed, and named)."""
+    pytest.importorskip("mujoco")
+    from go2_box_climb.skills.jump.to.box_gap import BOUNCE_TIME, CASES, simulate_with_contacts
+    from go2_box_climb.skills.jump.to.optimizer import JUMP2_BOX_GAP
+
+    for case, kw in CASES.items():
+        check = simulate_with_contacts(jump2_solution, JUMP2_BOX_GAP, **kw)
+        assert check.no_bounce, (case, check.reason, check.feet_off)
+        assert check.feet_off < BOUNCE_TIME / 2, (case, check.feet_off)
+
+
+def test_feet_off_platform_counts_time_after_landing():
+    """A foot over the gap before landing does not count; lifting off again after landing does."""
+    from go2_box_climb.skills.jump.to.box_gap import feet_off_platform
+
+    t = np.arange(10) * 0.01
+    top = C.PLATFORM_SIZE[2] + 0.02
+    feet = np.zeros((10, 4, 3))
+    feet[:, :, 0] = C.PLATFORM_FRONT_X + 0.3
+    feet[:, :, 2] = top
+    feet[:3, :, 2] = top + 0.2  # still flying in: not a bounce
+    assert feet_off_platform(t, feet, 0.02) == 0.0
+    feet[5:8, 0, 2] = top + 0.05  # FL hops for 3 steps
+    assert feet_off_platform(t, feet, 0.02) == pytest.approx(0.03)
+
+
+def test_a_foot_on_the_edge_counts_as_a_touch(jump2_solution):
+    """Standing on the platform: fine 22 cm in from its edge, a touch with the rear feet 1 cm in."""
+    mujoco = pytest.importorskip("mujoco")
+    from go2_box_climb.skills.jump.to.box_gap import touch_name
+    from go2_box_climb.skills.jump.to.mujoco_model import load_scene
+    from go2_box_climb.skills.jump.to.mujoco_sim import set_robot_state
+    from go2_box_climb.skills.jump.to.reference import to_jump_reference
+
+    from go2_box_climb.skills.jump.to.optimizer import JUMP2_BOX_GAP
+
+    model, data = load_scene(box_gap=JUMP2_BOX_GAP)
+    ref = to_jump_reference(jump2_solution)
+    rear_foot = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "RL_foot_center")
+
+    def touches(shift_x):
+        set_robot_state(model, data, ref.base_pos[-1] + [shift_x, 0, -0.003], ref.base_quat[-1], ref.joint_pos[-1])
+        mujoco.mj_forward(model, data)
+        return {w for c in range(data.ncon) for g in (data.contact[c].geom1, data.contact[c].geom2)
+                if (w := touch_name(model, data, c, g))}  # fmt: skip
+
+    assert touches(0.0) == set()
+    mujoco.mj_forward(model, data)
+    back = C.PLATFORM_FRONT_X + 0.01 - data.site_xpos[rear_foot][0]  # rear feet 1 cm inside the edge
+    assert {"RL foot on the platform edge", "RR foot on the platform edge"} <= touches(back)
