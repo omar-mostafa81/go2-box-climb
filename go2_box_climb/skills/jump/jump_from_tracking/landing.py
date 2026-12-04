@@ -50,19 +50,21 @@ the reference. Each front leg is also scored on its own after landing
 (``front_leg_errors``, reward front_legs_hold): one score over all 12 joints barely
 changes when a single leg swings forward, a score per leg drops.
 
-No penalty is tied to the robot's own landing: a cost that only starts once the robot has
-landed teaches it not to land (with a front-leg speed penalty of that kind the policy kept
-its front feet down and never jumped).
+A cost that only starts once the robot has landed must be one the robot can always bring to
+zero after landing, or it teaches the robot not to land (with a front-leg speed penalty after
+landing, which the landing impact itself triggers, the policy kept its front feet down and
+never jumped).
 
 Feet stay where they land. Rewarding the base for reaching the reference's final position
 also pays for stepping there: a robot that lands a little short (a higher, shorter flight)
-lifts its front feet and steps them forward after the rear feet are down. From the
-reference's landing time on, each foot is recorded where it first touches something
-(``update_feet_down``; a foot already down then is recorded where it stands), and a foot
-that has moved away from that spot since, by stepping or by sliding, costs
-(``feet_moved_cost``, reward feet_moved). The cost runs on the reference's clock, not on the
-robot's own landing, and it is the same whether or not the robot jumped, so it gives no
-reason to avoid landing or jumping; a foot that stays where it came down costs nothing.
+lifts its front feet and steps them forward. From the robot's own front landing on (the
+"landed" above, the moment eval.py --motion measures from), each foot is recorded where it
+first touches something (``update_feet_down``; a foot already down then is recorded where it
+stands), and a foot that has moved away from that spot since, by stepping or by sliding,
+costs (``feet_moved_cost``, reward feet_moved). It starts at the robot's landing and not on
+the reference's clock because the front feet come down before the planned touch-down: a cost
+that starts at the planned touch-down misses a step made in between. A foot that stays where
+it came down costs nothing, so landing and standing still is always free.
 """
 
 from collections import Counter
@@ -426,19 +428,19 @@ def update_feet_down(
     down_xy: torch.Tensor,
     feet_xy: torch.Tensor,
     feet_contact: torch.Tensor,
-    time: torch.Tensor,
-    landing_time: float,
+    landed: torch.Tensor,
     fresh: torch.Tensor,
 ) -> None:
     """Feet stay where they land (module docstring): record IN PLACE where each foot first touches
-    something from the reference's landing time on.
+    something from the robot's own front landing on.
 
     down: (N, 4) bool, the foot is recorded (False at a reset); down_xy: (N, 4, 2) where [m];
-    feet_xy: (N, 4, 2) foot centers now, horizontal [m]; feet_contact: (N, 4) bool; time: (N,)
-    reference time [s]; landing_time: the reference's first touch-down after its flight [s];
-    fresh: (N,) bool, False where the contact data is not from this attempt yet. FEET order.
+    feet_xy: (N, 4, 2) foot centers now, horizontal [m]; feet_contact: (N, 4) bool; landed: (N,)
+    bool, a front foot is down on the target top after the flight (the training rules' "landed",
+    JumpReferenceCommand.front_landed); fresh: (N,) bool, False where the contact data is not from
+    this attempt yet. FEET order. A foot stays recorded if ``landed`` is cancelled later.
     """
-    new = (fresh & (time >= landing_time)).unsqueeze(-1) & feet_contact & ~down
+    new = (fresh & landed).unsqueeze(-1) & feet_contact & ~down
     down_xy[new] = feet_xy[new]
     down.logical_or_(new)
 

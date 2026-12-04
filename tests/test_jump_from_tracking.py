@@ -720,28 +720,32 @@ def test_landing_joint_targets():
 
 
 def test_feet_stay_after_landing():
-    """Feet are recorded where they first touch from the reference's landing time on; moving away costs."""
+    """Feet are recorded where they first touch from the robot's front landing on; moving away costs."""
     down, down_xy = torch.zeros(1, 4, dtype=torch.bool), torch.zeros(1, 4, 2)
-    fresh, landing = torch.tensor([True]), 0.6
+    fresh, landed, not_landed = torch.tensor([True]), torch.tensor([True]), torch.tensor([False])
     xy = torch.tensor([[[0.5, 0.1], [0.5, -0.1], [0.1, 0.1], [0.1, -0.1]]])
     front_only = torch.tensor([[True, True, False, False]])
-    # before the landing time nothing is recorded, even for feet that touch: no cost
-    update_feet_down(down, down_xy, xy, front_only, torch.tensor([0.5]), landing, fresh)
+    # before the robot has landed nothing is recorded, even for feet that touch (on the start surface): no cost
+    update_feet_down(down, down_xy, xy, front_only, not_landed, fresh)
     assert not down.any() and feet_moved_cost(down, down_xy, xy, 0.1).item() == 0.0
     # not fresh (contact data from the previous attempt): nothing either
-    update_feet_down(down, down_xy, xy, front_only, torch.tensor([0.7]), landing, torch.tensor([False]))
+    update_feet_down(down, down_xy, xy, front_only, landed, torch.tensor([False]))
     assert not down.any()
-    # the front feet touch: recorded where they are; standing still costs nothing
-    update_feet_down(down, down_xy, xy, front_only, torch.tensor([0.7]), landing, fresh)
+    # the front feet land: recorded where they are; standing still costs nothing
+    update_feet_down(down, down_xy, xy, front_only, landed, fresh)
     assert down.tolist() == [[True, True, False, False]] and torch.equal(down_xy[0, :2], xy[0, :2])
     assert feet_moved_cost(down, down_xy, xy, 0.1).item() == 0.0
     # the rear feet come down later, the front feet already moved: their first spots stay recorded
     moved = xy.clone()
     moved[0, :2, 0] += 0.18  # both front feet stepped 18 cm forward
-    update_feet_down(down, down_xy, moved, torch.ones(1, 4, dtype=torch.bool), torch.tensor([0.8]), landing, fresh)
+    update_feet_down(down, down_xy, moved, torch.ones(1, 4, dtype=torch.bool), landed, fresh)
     assert down.all() and torch.equal(down_xy[0, :2], xy[0, :2]) and torch.equal(down_xy[0, 2:], moved[0, 2:])
     step = 1.0 - math.exp(-(0.18**2) / 0.1**2)
     assert feet_moved_cost(down, down_xy, moved, 0.1).item() == pytest.approx(2 * step / 4, rel=1e-5)
+    # "landed" cancelled later (a bad first touch): the recorded spots stay
+    kept = down_xy.clone()
+    update_feet_down(down, down_xy, moved + 1.0, torch.ones(1, 4, dtype=torch.bool), not_landed, fresh)
+    assert down.all() and torch.equal(down_xy, kept)
     # a small slip costs little; the cost never goes above 1
     slip = xy.clone()
     slip[0, :, 0] += 0.03

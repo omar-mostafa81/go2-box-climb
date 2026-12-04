@@ -105,7 +105,7 @@ class JumpReferenceCommand(CommandTerm):
         self.rules = check_rules(cfg.rules)
         self.landing_flags = [torch.zeros(n, dtype=torch.bool, device=self.device) for _ in range(3)]
         self.landing_flags.append(torch.zeros(n, 4, dtype=torch.bool, device=self.device))
-        # feet stay where they land (landing.update_feet_down): recorded since the reference's landing time, and where
+        # feet stay where they land (landing.update_feet_down): recorded since the robot's front landing, and where
         self.foot_down = torch.zeros(n, 4, dtype=torch.bool, device=self.device)
         self.foot_down_xy = torch.zeros(n, 4, 2, device=self.device)
         self.feet_sensor = SceneEntityCfg(cfg.contact_sensor_name, body_names=list(FEET), preserve_order=True)
@@ -165,11 +165,11 @@ class JumpReferenceCommand(CommandTerm):
         on_top = feet_on_target(self.cfg.jump, feet, box_pos, box_quat, FOOT_RADIUS)
         fresh = self._env.episode_length_buf > 0  # right after a reset the sensor still shows the previous attempt
         update_jump(self.jump, self.time(), foot_contact, other_contact, on_start, on_top, fresh)
-        landing_time = self.track.landing_time
-        update_feet_down(self.foot_down, self.foot_down_xy, feet[..., :2], foot_contact, self.time(), landing_time, fresh)
         if self.rules == "landing":
             liftoff = self.track.front_liftoff_time
             update_front_landing(*self.landing_flags, self.time(), liftoff, foot_contact, on_top, fresh)
+        landed = self.landing_flags[2] if self.rules == "landing" else self.jump.landed  # = front_landed()
+        update_feet_down(self.foot_down, self.foot_down_xy, feet[..., :2], foot_contact, landed, fresh)
 
     def front_landed(self) -> torch.Tensor:
         """(N,) True once a front foot is down on the target top after a real jump (training rules "jump"),
@@ -178,8 +178,8 @@ class JumpReferenceCommand(CommandTerm):
         return self.landing_flags[2] if self.rules == "landing" else self.jump.landed
 
     def feet_down(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """(N, 4) bool and (N, 4, 2) [m, env frame]: the feet recorded since the reference's landing time,
-        and where each first touched down (landing.update_feet_down)."""
+        """(N, 4) bool and (N, 4, 2) [m, env frame]: the feet recorded since the robot's front landing
+        (front_landed), and where each first touched down (landing.update_feet_down)."""
         self._update_jump()
         return self.foot_down, self.foot_down_xy
 
@@ -441,8 +441,9 @@ def feet_planted(
 
 
 def feet_moved_after_landing(env: ManagerBasedRLEnv, command_name: str, std: float) -> torch.Tensor:
-    """(N,) cost in [0, 1], use with a negative weight (landing.feet_moved_cost): from the reference's
-    landing time on, how far the feet have moved horizontally from where they first touched down then;
+    """(N,) cost in [0, 1], use with a negative weight (landing.feet_moved_cost): from the robot's
+    front landing on (front_landed), how far the feet have moved horizontally from where they first
+    touched down since;
     a step and a slide both count, a foot that stays where it came down costs nothing."""
     cmd = reference_term(env, command_name)
     down, down_xy = cmd.feet_down()

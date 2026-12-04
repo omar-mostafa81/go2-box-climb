@@ -16,8 +16,8 @@ conditions (see mdp.JumpReferenceCommand).
                   the success bonus and the landing rewards need ONE real jump: a flight from
                   the start surface, every foot first down on the target top
                   (skills/jump/jump_from_tracking/landing.py); feet that touch something do
-                  not slide (feet_planted); from the planned landing on, feet stay where they
-                  came down: no step forward to reach the planned final position
+                  not slide (feet_planted); from the robot's front landing on, feet stay where
+                  they came down: no step forward to reach the planned final position
                   (feet_moved, landing.py). ``set_rules("landing")`` (train.py --rules) uses
                   the landing-only rules instead (landing.RULES)
     training      PPO with left-right mirrored copies of every sample (agents.py,
@@ -78,7 +78,7 @@ WEIGHTS = {
     "feet_on_target": 1.0,  # per step, from the planned landing on
     "front_legs_hold": 1.0,  # per step, once the front feet are down (calm landing, per leg)
     "feet_planted": 1.0,  # per step: the feet that touch something do not slide (1 when none touches)
-    # per step, from the planned landing on: feet moved from where they came down (a step or a slide). It must
+    # per step, from the robot's front landing on: feet moved from where they came down (a step or a slide). It must
     # outweigh the base-position reward's pull to the planned final position: landing 20 cm short loses
     # 2 x 0.36 of track_base_xy per step, stepping both front feet 18 cm forward costs 3 x 0.48
     "feet_moved": -3.0,
