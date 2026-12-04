@@ -118,3 +118,6 @@ JUMP_START_YAW = (-np.deg2rad(10.0), np.deg2rad(10.0))  # robot heading relative
 BOX_GAP_RANGE = (0.0, 0.15)  # gap between the box and the platform face [m]
 BOX_LATERAL_RANGE = (-0.15, 0.15)  # sideways offset of the box [m]
 BOX_YAW_RANGE = (-np.deg2rad(15.0), np.deg2rad(15.0))  # box rotation [rad]
+# Jump 2 (box -> platform) starts with the box this far from the platform face, square to it (no rotation); fixed.
+# Jump 1 is not affected.
+JUMP2_BOX_GAP = 0.10  # [m]
