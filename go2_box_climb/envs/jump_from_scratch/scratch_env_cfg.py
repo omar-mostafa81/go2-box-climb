@@ -123,13 +123,14 @@ class TerminationsCfg:
 #   leap      the double: a foot on the box side, on the platform face or back on the box after a landing spoils it
 #   safe      the way down: reach counts along the ground only and every spoil costs SPOIL_PENALTY
 #   dr_safe   safe with per-robot domain randomization (DR_*), never in evaluation
+#   _drfs     dr_safe's frictions and shoves alone (the task's box and start), never in evaluation
 #   _upright  UPRIGHT_WEIGHT on the squared tilt    _selfcol  leg-to-leg collision, as a real Go2 has
 #   _hipdev   HIP_DEV_WEIGHT on the hips' distance from the default pose
 #   _fch, _gc  FACE_COST_HEAVY per second of a foot on the box side, FACE_COST of one back on the ground, after the landing
 #   _s2r      input noise, poses read up to 2 cm and 3 degrees off, PD gains 80 to 100 %; the delay is --delay_schedule
 #   _hist     48 more inputs: the commands and joint angles of the steps before
 VARIANT_TASK = {"steps": "ground_to_box", "leap": "double", "safe": "downbox", "dr_safe": "downbox"}
-SUFFIXES = {"upright", "selfcol", "hipdev", "fch", "gc", "s2r", "hist"}
+SUFFIXES = {"drfs", "upright", "selfcol", "hipdev", "fch", "gc", "s2r", "hist"}
 TRAIN_BOX_HEIGHTS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.25, 0.25, 0.25)  # [m] half of the envs at the real height
 HIP_DEV_WEIGHT, FACE_COST, FACE_COST_HEAVY = -0.25, -10.0, -25.0
 SPOIL_PENALTY = 250.0  # as the success bonus
@@ -193,11 +194,12 @@ def apply_variant(env_cfg: "JumpScratchEnvCfg", variant: str) -> None:
         rewards.spoil = RewTerm(func=base_mdp.is_terminated_term, weight=-SPOIL_PENALTY, params={"term_keys": SPOILS_DOWNBOX})
     if "upright" in suffixes:
         rewards.upright = RewTerm(func=base_mdp.flat_orientation_l2, weight=UPRIGHT_WEIGHT)
-    if base == "dr_safe":
+    if base == "dr_safe" or "drfs" in suffixes:
         cmd.push_prob, cmd.push_speed_range = DR_PUSH_PROB, DR_PUSH_SPEED
         cmd.push_time_range = (0.0, time_limit(cmd.jump))
-        cmd.start_side, cmd.start_distance = DR_START_SIDE, DR_START_DISTANCE
-        _boxes(env_cfg, [(top, top, C.BOX_SIZE[2]) for top in DR_BOX_TOPS])
+        if base == "dr_safe":
+            cmd.start_side, cmd.start_distance = DR_START_SIDE, DR_START_DISTANCE
+            _boxes(env_cfg, [(top, top, C.BOX_SIZE[2]) for top in DR_BOX_TOPS])
         friction = (BODY_FRICTION[0] * DR_GROUND_FRICTION[0], BODY_FRICTION[1] * DR_GROUND_FRICTION[1])
         env_cfg.events.physics_material.params["static_friction_range"] = friction
         env_cfg.events.physics_material.params["dynamic_friction_range"] = friction
