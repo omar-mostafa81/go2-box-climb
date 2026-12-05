@@ -15,8 +15,9 @@ so the box-placement study and the sequencer can read it.
                                       the rear feet before take-off, thigh/calf contacts,
                                       where the rear feet land, how close the rear calves
                                       come to the box edge, how far the feet slide after
-                                      landing, and the take-off speed and flight height next
-                                      to the plan's (motion_check.py)
+                                      landing, the take-off speed and flight height, and the
+                                      body pitch and rear legs in the flight, next to the
+                                      plan's (motion_check.py)
     --train_box_friction              a check: keep the training's box friction randomization,
                                       print the friction each box really got (read back from
                                       PhysX) and the success per friction band
@@ -127,13 +128,18 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (  # noqa:
     LEG_BODIES,
     REAR_FEET,
     TAKE_OFF_MARGIN_S,
+    FlightLog,
     MotionLog,
     TakeOffLog,
     calf_edge_clearance,
     end_pose,
     end_pose_summary,
+    flight_pose,
+    flight_summary,
+    flight_window,
     inside_near_edge,
     motion_summary,
+    reference_flight,
     reference_take_off,
     take_off_summary,
     target_top,
@@ -263,7 +269,15 @@ def main():
                 "rear_lift": feet_z[:, rear] - target_top(args.jump, box_pos) - FOOT_RADIUS,
             }
 
+        def flight_inputs():  # this step's pose and the plan's at the same reference time (FlightLog.update)
+            plan = cmd.track.at(cmd.time())
+            return {
+                "pose": flight_pose(_t(robot.data.root_quat_w), _t(robot.data.joint_pos)[:, joint_ids]),
+                "plan": flight_pose(plan.base_quat, plan.joint_pos),
+            }
+
         ref_take_off = reference_take_off(cmd.track, args.jump, FOOT_RADIUS)
+        ref_flight = reference_flight(cmd.track)
 
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if args.checkpoint:
@@ -362,13 +376,15 @@ def main():
                         xy0 = m["rear_feet_xy"]
                         motion = MotionLog(xy0, cmd.start_yaw.clone(), cmd.track.front_liftoff_time, u.step_dt)
                         take_off = TakeOffLog(cmd.start_yaw.clone(), cmd.track.landing_time + TAKE_OFF_MARGIN_S)
+                        flight = FlightLog(n, *flight_window(cmd.track), device=dev)
                     err = front_leg_errors(_t(robot.data.joint_pos), cmd.final_joint_pos)
                     motion.update(~finished, cmd.time(), landed=cmd.front_landed(), front_err=err, **m)
                     take_off.update(~finished, cmd.time(), **take_off_inputs())
+                    flight.update(~finished, cmd.time(), **flight_inputs())
             if finished.all():
                 break
         if args.motion:
-            res = {**motion_start, **motion.results(), **take_off.results()}
+            res = {**motion_start, **motion.results(), **take_off.results(), **flight.results()}
         for e in range(n):
             o = int(outcome[e])
             name = OUTCOMES[o] if o >= 0 else "not_finished"
@@ -469,7 +485,12 @@ def main():
             writer.writerows(motion_rows)
         summary["motion_csv"] = str(motion_path)
         summary["reference_take_off"] = ref_take_off
-        summary["motion"] = motion_summary(motion_rows) + take_off_summary(motion_rows, ref_take_off)
+        summary["reference_flight"] = ref_flight
+        summary["motion"] = (
+            motion_summary(motion_rows)
+            + take_off_summary(motion_rows, ref_take_off)
+            + flight_summary(motion_rows, ref_flight)
+        )
     with open(out_dir / f"{prefix}_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     print(f"\n[INFO] {attempts} attempts: " + ", ".join(f"{k} {v:.1%}" for k, v in summary["outcomes"].items()))

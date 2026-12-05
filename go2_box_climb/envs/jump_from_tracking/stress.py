@@ -231,7 +231,7 @@ def plot_stress(rows: list[dict], out_path, note: str = "") -> Path:
     base = next((r for r in rows if r["factor"] == "baseline"), None)
     # every condition that was run, also checks without sweep levels (a box_friction sweep run by hand)
     factors = [f for f in STRESS_FACTORS if any(r["factor"] == f for r in rows)]
-    fig = Figure(figsize=(3.2 * max(len(factors), 1), 3.2))
+    fig = Figure(figsize=(3.2 * max(len(factors), 2), 3.2))  # at least two panels wide, so the title fits
     fig.suptitle("Stress test: success rate when one condition gets harder" + (f" ({note})" if note else ""))
     for i, name in enumerate(factors):
         nominal, _, unit, what = STRESS_FACTORS[name]

@@ -77,17 +77,25 @@ from go2_box_climb.skills.jump.jump_from_tracking.mirror import (
     reference_is_mirror_symmetric,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (
+    FLIGHT_MARGIN_S,
     LEG_BODIES,
     REAR_FEET,
+    REAR_CALVES,
+    REAR_THIGHS,
+    FlightLog,
     MotionLog,
     TakeOffLog,
     calf_edge_clearance,
     end_pose,
     end_pose_summary,
+    flight_pose,
+    flight_summary,
+    flight_window,
     target_block_clearance,
     forward_of,
     inside_near_edge,
     motion_summary,
+    reference_flight,
     reference_take_off,
     take_off_summary,
 )
@@ -957,6 +965,108 @@ def test_take_off_summary():
     assert "above the target top 1.00 cm (-2.00 to 4.00; plan 8.00)" in lines[1]
     assert lines[1].endswith("both rear feet above the top at once in 1/2")
     assert take_off_summary(rows[2:]) == []
+
+
+def _pitch_quat(pitch: float) -> list[float]:
+    """(x, y, z, w) of a rotation by pitch [rad] about +y (> 0: nose down)."""
+    return [0.0, math.sin(pitch / 2), 0.0, math.cos(pitch / 2)]
+
+
+def test_flight_pose():
+    q = torch.as_tensor(C.DEFAULT_JOINT_POS, dtype=torch.float64).repeat(2, 1)
+    q[1, list(REAR_THIGHS)] = torch.tensor([1.2, 1.4], dtype=torch.float64)
+    p = flight_pose(torch.tensor([_pitch_quat(0.0), _pitch_quat(0.3)], dtype=torch.float64), q)
+    assert p["pitch"].tolist() == pytest.approx([0.0, 0.3])
+    assert p["rear_thigh"][1].item() == pytest.approx(1.3)  # mean of left and right
+    assert p["rear_calf"][1].item() == pytest.approx(q[1, list(REAR_CALVES)].mean().item())
+    assert p["rear_joints"].shape == (2, 4)
+    # level body, default pose: the rear feet are as high as in the base frame, relative to the front feet
+    feet_z = foot_positions_base(q[:1])[0, :, 2]
+    assert p["rear_over_front"][0].item() == pytest.approx((feet_z[2:].mean() - feet_z[:2].mean()).item(), abs=1e-9)
+    nose_down = flight_pose(torch.tensor([_pitch_quat(0.3)], dtype=torch.float64), q[:1])
+    assert nose_down["rear_over_front"].item() > p["rear_over_front"][0].item() + 0.05  # the rear end goes up
+
+
+def test_flight_log():
+    log = FlightLog(2, start=0.2, end=0.4)
+
+    def pose(pitch, over, thigh, calf):
+        th, ca = torch.tensor(thigh), torch.tensor(calf)
+        return {
+            "pitch": torch.tensor(pitch),
+            "rear_over_front": torch.tensor(over),
+            "rear_thigh": th,
+            "rear_calf": ca,
+            "rear_joints": torch.stack((th, th, ca, ca), dim=-1),
+        }
+
+    def step(time, active, robot, plan):
+        log.update(torch.tensor(active), torch.full((2,), time), pose(*robot), pose(*plan))
+
+    big = ([9.0, 9.0], [9.0, 9.0], [9.0, 9.0], [9.0, 9.0])
+    step(0.1, [True, True], big, big)  # before the window: not counted
+    step(0.2, [True, True], ([0.1, -0.2], [0.05, -0.1], [1.0, 0.5], [-1.2, -1.0]),
+         ([0.0, -0.1], [0.0, 0.0], [0.9, 0.5], [-1.2, -1.3]))  # fmt: skip
+    # robot 1 finished: not counted
+    step(0.3, [True, False], ([0.3, 9.0], [0.02, 9.0], [1.5, 9.0], [-1.0, 9.0]),
+         ([0.1, 0.0], [0.0, 0.0], [1.0, 0.0], [-1.1, 0.0]))  # fmt: skip
+    step(0.45, [True, True], big, big)  # after the window: not counted
+    r = {k: v.tolist() for k, v in log.results().items()}
+    deg = 180.0 / math.pi
+    assert r["flight_pitch_max_deg"] == pytest.approx([0.3 * deg, -0.2 * deg])
+    assert r["flight_pitch_min_deg"] == pytest.approx([0.1 * deg, -0.2 * deg])
+    assert r["flight_rear_over_front_max_m"] == pytest.approx([0.05, -0.1])
+    assert r["flight_rear_thigh_max_rad"] == pytest.approx([1.5, 0.5])
+    assert r["flight_rear_thigh_min_rad"] == pytest.approx([1.0, 0.5])
+    assert r["flight_rear_calf_max_rad"] == pytest.approx([-1.0, -1.0])
+    assert r["flight_rear_calf_min_rad"] == pytest.approx([-1.2, -1.0])
+    assert r["flight_pitch_err_mean_deg"] == pytest.approx([0.15 * deg, 0.1 * deg])
+    assert r["flight_pitch_err_max_deg"] == pytest.approx([0.2 * deg, 0.1 * deg])
+    assert r["flight_rear_joint_err_mean_rad"] == pytest.approx([0.3, 0.3])  # worst joint: (0.1 + 0.5) / 2; 0.3
+    assert r["flight_rear_joint_err_max_rad"] == pytest.approx([0.5, 0.3])
+    never = FlightLog(1, start=0.2, end=0.4).results()
+    assert all(math.isnan(v.item()) for v in never.values())
+
+
+def test_reference_flight():
+    t = np.round(np.arange(0.0, 1.0 + 1e-9, 0.02), 6)
+    contact = np.ones((len(t), 4), dtype=bool)
+    contact[(t > 0.2) & (t < 0.6)] = False  # flight from 0.22 s (all feet up) to the landing at 0.6 s
+    ref = JumpReference(
+        t=t,
+        base_pos=np.stack([t, np.zeros_like(t), np.full_like(t, 0.3)], axis=1),
+        base_quat=np.array([_pitch_quat(x - 0.4) for x in t]),  # pitch = t - 0.4 [rad]
+        joint_pos=np.tile(C.DEFAULT_JOINT_POS, (len(t), 1)),
+        foot_contact=contact,
+    )
+    track = ReferenceTrack(ref, jump="ground_to_box")
+    assert flight_window(track) == pytest.approx((0.22 - FLIGHT_MARGIN_S, 0.6 + FLIGHT_MARGIN_S))
+    r = reference_flight(track)
+    deg = 180.0 / math.pi
+    # samples inside 0.17-0.65 s: 0.18 ... 0.64
+    assert r["flight_pitch_max_deg"] == pytest.approx(0.24 * deg, abs=1e-3)
+    assert r["flight_pitch_min_deg"] == pytest.approx(-0.22 * deg, abs=1e-3)
+    thigh = float(np.mean([C.DEFAULT_JOINT_POS[i] for i in REAR_THIGHS]))
+    assert r["flight_rear_thigh_max_rad"] == pytest.approx(thigh)
+    assert r["flight_rear_thigh_min_rad"] == pytest.approx(thigh)
+    assert not any("_err_" in key for key in r)
+
+
+def test_flight_summary():
+    keys = ("flight_pitch_max_deg", "flight_pitch_min_deg", "flight_rear_over_front_max_m", "flight_rear_thigh_max_rad",
+            "flight_rear_thigh_min_rad", "flight_rear_calf_max_rad", "flight_rear_calf_min_rad",
+            "flight_pitch_err_mean_deg", "flight_pitch_err_max_deg", "flight_rear_joint_err_mean_rad",
+            "flight_rear_joint_err_max_rad")  # fmt: skip
+    rows = [dict.fromkeys(keys, 1.0), dict.fromkeys(keys, 3.0), dict.fromkeys(keys, math.nan)]
+    plan = {k: 0.5 for k in keys if "_err_" not in k}
+    lines = flight_summary(rows, plan)
+    assert len(lines) == 3
+    assert "(2 attempts" in lines[0]  # the nan row is skipped
+    assert "most nose-down pitch 2.0 deg (1.0 to 3.0; plan 0.5)" in lines[0]
+    assert "rear feet above the front feet at most 200.0 cm (100.0 to 300.0; plan 50.0)" in lines[0]
+    assert "thigh highest 2.00 (1.00 to 3.00; plan 0.50)" in lines[1]
+    assert "pitch mean 2.0 deg (1.0 to 3.0)" in lines[2]  # errors: no plan value
+    assert flight_summary(rows[2:]) == []
 
 
 def test_roll_pitch_of():

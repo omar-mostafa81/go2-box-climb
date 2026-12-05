@@ -57,6 +57,15 @@
    heading and its height above the top [m], the heading relative to the target's, roll and
    pitch [deg], and the 12 joint angles [rad]. ``end_pose_summary`` gives the spread over the
    successes after a real jump.
+
+9. Body and rear legs in the flight (FlightLog). How the jump looks in the air: does the body
+   tip nose-down more than planned, do the rear legs swing up higher? Measured from
+   FLIGHT_MARGIN_S before the plan's flight start to FLIGHT_MARGIN_S after its landing
+   (reference time, so a jump that comes a little early or late is still seen whole): the
+   most nose-down and most nose-up body pitch [deg]; how much higher the rear feet come than
+   the front feet at most [m]; the highest and lowest rear thigh and calf angles [rad]; and the
+   error to the plan at the same time, for the pitch [deg] and the rear thigh/calf angles
+   [rad], mean and largest. ``reference_flight`` measures the same peaks for the plan itself.
 """
 
 import math
@@ -529,3 +538,153 @@ def end_pose_summary(rows: list[dict]) -> tuple[dict[str, dict[str, float]], lis
         f"{k[2:]} {stats[k]['mean']:.2f} ({stats[k]['min']:.2f} to {stats[k]['max']:.2f})" for k in joints
     ))
     return stats, lines
+
+
+# =============================================================================
+# 9. Body and rear legs in the flight (FlightLog)
+# =============================================================================
+
+#: The flight measures count from this long before the plan's flight start to this long after
+#: its landing (reference time) [s], so a jump that comes a little early or late is still seen whole.
+FLIGHT_MARGIN_S = 0.05
+
+#: Indices of the front feet (FL, FR) in FEET order.
+FRONT_FEET = (FEET.index("FL"), FEET.index("FR"))
+
+#: The rear thigh and calf joints (RL, RR each), as indices in JOINT_NAMES order.
+REAR_THIGHS = tuple(C.JOINT_NAMES.index(f"{leg}_thigh_joint") for leg in ("RL", "RR"))
+REAR_CALVES = tuple(C.JOINT_NAMES.index(f"{leg}_calf_joint") for leg in ("RL", "RR"))
+
+
+def flight_window(track: ReferenceTrack) -> tuple[float, float]:
+    """(start, end) reference time [s] in which FlightLog counts: the plan's flight +- FLIGHT_MARGIN_S."""
+    return track.flight_start_time - FLIGHT_MARGIN_S, track.landing_time + FLIGHT_MARGIN_S
+
+
+def flight_pose(base_quat: torch.Tensor, joint_pos: torch.Tensor) -> dict[str, torch.Tensor]:
+    """The pose values FlightLog follows, from the body orientation base_quat (N, 4; x, y, z, w; z-up
+    frame) and the joint angles joint_pos (N, 12; JOINT_NAMES order). (N,) each, unless noted:
+
+    pitch: body pitch [rad] (> 0: nose down); rear_over_front: how much higher the rear feet are than
+    the front feet (mean of each pair's foot centers, along z) [m], from forward kinematics
+    (kinematics.py), so the robot and the plan are measured the same way; rear_thigh, rear_calf: the
+    rear legs' joint angles, mean of left and right [rad] (thigh > 0: knee back); rear_joints: (N, 4)
+    the four rear thigh and calf angles.
+    """
+    _, pitch = roll_pitch_of(base_quat)
+    feet_z = foot_positions(torch.zeros_like(base_quat[:, :3]), base_quat, joint_pos)[..., 2]
+    thighs, calves = joint_pos[:, list(REAR_THIGHS)], joint_pos[:, list(REAR_CALVES)]
+    return {
+        "pitch": pitch,
+        "rear_over_front": feet_z[:, list(REAR_FEET)].mean(dim=-1) - feet_z[:, list(FRONT_FEET)].mean(dim=-1),
+        "rear_thigh": thighs.mean(dim=-1),
+        "rear_calf": calves.mean(dim=-1),
+        "rear_joints": torch.cat((thighs, calves), dim=-1),
+    }
+
+
+class FlightLog:
+    """9. Body pitch and rear legs in the flight for N robots, one attempt each, between ``start``
+    and ``end`` (reference time; ``flight_window``).
+
+    Only new tensors are made (no in-place changes), like MotionLog.
+    """
+
+    #: The peaks followed: result name -> (flight_pose key, True = largest, False = smallest).
+    PEAKS = {
+        "pitch_max": ("pitch", True),
+        "pitch_min": ("pitch", False),
+        "rear_over_front_max": ("rear_over_front", True),
+        "rear_thigh_max": ("rear_thigh", True),
+        "rear_thigh_min": ("rear_thigh", False),
+        "rear_calf_max": ("rear_calf", True),
+        "rear_calf_min": ("rear_calf", False),
+    }
+
+    def __init__(self, n: int, start: float, end: float, device: str | torch.device = "cpu"):
+        self.start, self.end = start, end
+        self.peak = {
+            name: torch.full((n,), -math.inf if high else math.inf, device=device)
+            for name, (_, high) in self.PEAKS.items()
+        }
+        zeros = torch.zeros(n, device=device)
+        self.steps = zeros
+        self.pitch_err_sum, self.pitch_err_max = zeros, zeros
+        self.joint_err_sum, self.joint_err_max = zeros, zeros
+
+    def update(
+        self, active: torch.Tensor, time: torch.Tensor, pose: dict[str, torch.Tensor], plan: dict[str, torch.Tensor]
+    ) -> None:
+        """One control step. active: (N,) bool, the robot is still in its counted attempt; time: (N,)
+        reference time [s]; pose, plan: ``flight_pose`` of the robot and of the plan at that time."""
+        now = active & (time >= self.start) & (time <= self.end)
+        for name, (key, high) in self.PEAKS.items():
+            better = torch.maximum if high else torch.minimum
+            self.peak[name] = torch.where(now, better(self.peak[name], pose[key]), self.peak[name])
+        pitch_err = (pose["pitch"] - plan["pitch"]).abs()
+        joint_err = (pose["rear_joints"] - plan["rear_joints"]).abs().max(dim=-1).values  # the worst of the four
+        zero = torch.zeros_like(pitch_err)
+        self.pitch_err_sum = self.pitch_err_sum + torch.where(now, pitch_err, zero)
+        self.joint_err_sum = self.joint_err_sum + torch.where(now, joint_err, zero)
+        self.pitch_err_max = torch.where(now, torch.maximum(self.pitch_err_max, pitch_err), self.pitch_err_max)
+        self.joint_err_max = torch.where(now, torch.maximum(self.joint_err_max, joint_err), self.joint_err_max)
+        self.steps = self.steps + now.float()
+
+    def results(self) -> dict[str, torch.Tensor]:
+        """(N,) per-robot values, named like the columns of the motion log (nan: never counted)."""
+        never = self.steps == 0
+        deg = 180.0 / math.pi
+
+        def counted(x: torch.Tensor) -> torch.Tensor:
+            return torch.where(never, torch.full_like(x, math.nan), x)
+
+        out = {}
+        for name, v in self.peak.items():
+            scale, unit = (deg, "deg") if name.startswith("pitch") else (1.0, "m" if "over" in name else "rad")
+            out[f"flight_{name}_{unit}"] = counted(v * scale)
+        steps = self.steps.clamp(min=1.0)
+        out["flight_pitch_err_mean_deg"] = counted(self.pitch_err_sum / steps * deg)
+        out["flight_pitch_err_max_deg"] = counted(self.pitch_err_max * deg)
+        out["flight_rear_joint_err_mean_rad"] = counted(self.joint_err_sum / steps)
+        out["flight_rear_joint_err_max_rad"] = counted(self.joint_err_max)
+        return out
+
+
+def reference_flight(track: ReferenceTrack) -> dict[str, float]:
+    """The FlightLog peaks of the plan itself, in the same window (``flight_window``); its errors to
+    itself are 0, so they are left out."""
+    t = track.t.detach().cpu().double()
+    pose = flight_pose(track.base_quat.detach().cpu().double(), track.joint_pos.detach().cpu().double())
+    log = FlightLog(1, *flight_window(track))
+    on = torch.ones(1, dtype=torch.bool)
+    for k in range(len(t)):
+        now = {key: v[k : k + 1] for key, v in pose.items()}
+        log.update(on, t[k : k + 1], now, now)
+    return {key: float(v[0]) for key, v in log.results().items() if "_err_" not in key}
+
+
+def flight_summary(rows: list[dict], reference: dict[str, float] | None = None) -> list[str]:
+    """Printable lines from the FlightLog columns of the motion-log rows; reference: ``reference_flight``."""
+    rows = [r for r in rows if not np.isnan(r["flight_pitch_max_deg"])]
+    if not rows:
+        return []
+
+    def stat(key: str, unit: str, scale: float = 1.0, digits: int = 2) -> str:
+        v = np.array([r[key] for r in rows], dtype=float) * scale
+        plan = f"; plan {reference[key] * scale:.{digits}f}" if reference and key in reference else ""
+        return f"{v.mean():.{digits}f}{unit} ({v.min():.{digits}f} to {v.max():.{digits}f}{plan})"
+
+    return [
+        f"Flight ({len(rows)} attempts, the plan's flight +- {FLIGHT_MARGIN_S} s), mean (lowest to highest; "
+        f"plan): most nose-down pitch {stat('flight_pitch_max_deg', ' deg', digits=1)}, most nose-up "
+        f"{stat('flight_pitch_min_deg', ' deg', digits=1)}, rear feet above the front feet at most "
+        f"{stat('flight_rear_over_front_max_m', ' cm', 100.0, 1)}",
+        f"Flight rear legs [rad], mean (lowest to highest; plan): thigh highest "
+        f"{stat('flight_rear_thigh_max_rad', '')}, lowest {stat('flight_rear_thigh_min_rad', '')}; "
+        f"calf highest {stat('flight_rear_calf_max_rad', '')}, lowest {stat('flight_rear_calf_min_rad', '')}",
+        f"Flight error to the plan at the same time, mean (lowest to highest): pitch mean "
+        f"{stat('flight_pitch_err_mean_deg', ' deg', digits=1)}, "
+        f"largest {stat('flight_pitch_err_max_deg', ' deg', digits=1)}; "
+        f"rear thigh/calf (worst of the four) mean {stat('flight_rear_joint_err_mean_rad', ' rad')}, "
+        f"largest {stat('flight_rear_joint_err_max_rad', ' rad')}",
+    ]
