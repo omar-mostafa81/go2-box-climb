@@ -298,6 +298,24 @@ def test_start_conditions_curriculum():
     assert (half.box_gap <= C.BOX_GAP_RANGE[1] / 2 + 1e-6).all()
 
 
+def test_jump1_start_with_jump2_box():
+    """The jump chain (chain.py): jump 1 starts with its box where jump 2 needs it; the robot as usual."""
+    torch.manual_seed(0)
+    track = ReferenceTrack(placeholder_reference("ground_to_box"), jump="ground_to_box")
+    s = sample_start("ground_to_box", track, 512, jump2_box=True)
+    assert torch.allclose(s.box_gap, torch.full((512,), C.JUMP2_BOX_GAP)) and (s.box_yaw == 0).all()
+    assert torch.allclose(s.box_pos[:, 0], torch.full((512,), planned_box_pos("box_to_platform")[0]), atol=1e-6)
+    lo, hi = C.BOX_LATERAL_RANGE  # the sideways offset is still drawn
+    assert (s.box_offset_y >= lo).all() and (s.box_offset_y <= hi).all() and s.box_offset_y.abs().max() > 0.05
+    # the robot still starts on the ground in front of the box face, as in jump 1
+    face_x = s.box_pos[:, 0] - C.BOX_SIZE[0] / 2
+    assert torch.allclose(face_x - s.robot_pos[:, 0], s.start_distance, atol=1e-5)
+    assert (s.start_distance >= C.JUMP1_START_DISTANCE[0]).all() and (s.start_distance <= C.JUMP1_START_DISTANCE[1]).all()
+    assert (s.robot_yaw.abs() <= C.JUMP_START_YAW[1] + 1e-6).all()
+    with pytest.raises(ValueError):  # jump 2 always has its box there
+        sample_start("box_to_platform", ReferenceTrack(placeholder_reference("box_to_platform")), 4, jump2_box=True)
+
+
 def test_jump2_start_at_planned_box():
     """Jump 2 is planned with the box JUMP2_BOX_GAP from the platform, square to it; jump 1 with the box flush."""
     assert planned_box_pos("ground_to_box") == pytest.approx(C.BOX_TARGET_POS)

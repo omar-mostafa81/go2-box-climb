@@ -220,7 +220,10 @@ class JumpReferenceCommand(CommandTerm):
         if n == 0:
             return
         scale = self.randomization_scale() * self.cfg.range_scale
-        s = sample_start(self.cfg.jump, self.track, n, self.device, scale=scale, robot_lateral=self.cfg.robot_lateral)
+        s = sample_start(
+            self.cfg.jump, self.track, n, self.device, scale=scale, robot_lateral=self.cfg.robot_lateral,
+            jump2_box=self.cfg.jump2_box,
+        )
         t0 = torch.zeros(n, device=self.device)
         if self.cfg.rsi_prob > 0:
             use = torch.rand(n, device=self.device) < self.cfg.rsi_prob
@@ -324,6 +327,8 @@ class JumpReferenceCommandCfg(CommandTermCfg):
     start_joint_noise: float = 0.0  # start joint angles +- this off the reference's first pose [rad]
     start_speed: float = 0.0  # start velocity +- this in x and y [m/s]
     push_speed: float = 0.0  # one push of this size [m/s], random direction, before the planned landing
+    # jump chain only (scripts/jump_from_tracking/chain.py): jump 1's box where jump 2 needs it (start.sample_start)
+    jump2_box: bool = False
     # calm landing (landing.py): once the front feet are down again, front legs -> final pose
     calm_front_landing: bool = True
     rules: str = "jump"  # training rules (landing.RULES): what the landing rewards need; set by env cfg set_rules()
