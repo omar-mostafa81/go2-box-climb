@@ -45,6 +45,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     update_front_landing,
     update_jump,
 )
+from go2_box_climb.skills.jump.jump_from_tracking.motion_check import flight_pose_score
 from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import Anchor, ReferenceSample, load_reference
 from go2_box_climb.skills.jump.jump_from_tracking.start import reference_state, sample_start
@@ -414,6 +415,14 @@ def track_base_orientation_exp(env: ManagerBasedRLEnv, command_name: str, std: f
     ref = reference_term(env, command_name).targets()
     angle = quat_angle(_t(env.scene["robot"].data.root_quat_w), ref.base_quat)
     return torch.exp(-torch.square(angle) / std**2)
+
+
+def track_flight_pose_exp(env: ManagerBasedRLEnv, command_name: str, std_pitch: float, std_rear: float) -> torch.Tensor:
+    """The flight look (motion_check.flight_pose_score; train.py --flight_pose): in the plan's flight, body
+    pitch and rear thigh/calf angles close to the plan at the same time; 0 outside the flight."""
+    cmd = reference_term(env, command_name)
+    data = env.scene["robot"].data
+    return flight_pose_score(cmd.time(), cmd.track, _t(data.root_quat_w), _t(data.joint_pos), std_pitch, std_rear)
 
 
 def track_foot_contact(

@@ -19,7 +19,9 @@ conditions (see mdp.JumpReferenceCommand).
                   not slide (feet_planted); from the robot's front landing on, feet stay where
                   they came down: no step forward to reach the planned final position
                   (feet_moved, landing.py). ``set_rules("landing")`` (train.py --rules) uses
-                  the landing-only rules instead (landing.RULES)
+                  the landing-only rules instead (landing.RULES). ``add_flight_pose()``
+                  (train.py --flight_pose, off by default): in the plan's flight, body pitch
+                  and rear legs close to the plan (motion_check.flight_pose_score)
     training      PPO with left-right mirrored copies of every sample (agents.py,
                   skills/jump/jump_from_tracking/mirror.py)
     episode end   success (held JUMP_SUCCESS_SETTLE_S), fall (trunk/head contact or tilt
@@ -82,6 +84,10 @@ WEIGHTS = {
     # outweigh the base-position reward's pull to the planned final position: landing 20 cm short loses
     # 2 x 0.36 of track_base_xy per step, stepping both front feet 18 cm forward costs 3 x 0.48
     "feet_moved": -3.0,
+    # per step, in the plan's flight only (about 18 steps), off unless train.py --flight_pose: at most ~1.8 per
+    # attempt, a third of the success bonus, so the robot moves toward the planned flight look where that
+    # does not cost the success (e.g. a rear leg touching the box edge breaks the jump rule)
+    "flight_pose": 5.0,
     "success": 250.0,
     "fall": -250.0,
     "action_rate": -0.01,
@@ -102,6 +108,11 @@ TRACK_STD = {
     "feet_planted": 0.2,  # [m/s] horizontal speed of a touching foot: 0.2 m/s scores 0.37
     # [m] how far a foot is from where it came down: a step of 18 cm costs 0.96, a 3 cm slip 0.09
     "feet_moved": 0.1,
+    # flight look (--flight_pose): wide, because a policy can be far off in the air (one was 26 deg too
+    # nose-down, rear legs ~1.8 rad off): [rad] body pitch error, and [rad] over the mean of the four
+    # squared rear thigh/calf errors
+    "flight_pitch": 0.35,
+    "flight_rear": 1.0,
 }
 FOOT_CONTACT_FORCE = 1.0  # [N] a foot counts as touching above this force
 FEET_SENSOR = SceneEntityCfg("contact_forces", body_names=list(mdp.FEET), preserve_order=True)
@@ -250,6 +261,7 @@ class RewardsCfg:
     joint_torques = RewTerm(func=base_mdp.joint_torques_l2, weight=WEIGHTS["joint_torques"])
     joint_acc = RewTerm(func=base_mdp.joint_acc_l2, weight=WEIGHTS["joint_acc"])
     joint_pos_limits = RewTerm(func=base_mdp.joint_pos_limits, weight=WEIGHTS["joint_pos_limits"])
+    flight_pose: RewTerm | None = None  # the flight look, off unless JumpTrackEnvCfg.add_flight_pose()
 
 
 @configclass
@@ -324,6 +336,21 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
                 func=base_mdp.is_terminated_term, weight=WEIGHTS["success"], params={"term_keys": "success"}
             )
             self.terminations.jump_rule_broken = None
+        return self
+
+    def add_flight_pose(self) -> "JumpTrackEnvCfg":
+        """Add the flight-look reward (train.py --flight_pose): in the plan's flight, body pitch and rear
+        thigh/calf angles close to the plan at the same time (motion_check.flight_pose_score). Off by
+        default; the other rewards are unchanged."""
+        self.rewards.flight_pose = RewTerm(
+            func=mdp.track_flight_pose_exp,
+            weight=WEIGHTS["flight_pose"],
+            params={
+                "command_name": COMMAND,
+                "std_pitch": TRACK_STD["flight_pitch"],
+                "std_rear": TRACK_STD["flight_rear"],
+            },
+        )
         return self
 
     def eval_mode(self) -> "JumpTrackEnvCfg":

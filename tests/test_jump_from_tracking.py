@@ -89,6 +89,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import (
     end_pose,
     end_pose_summary,
     flight_pose,
+    flight_pose_score,
     flight_summary,
     flight_window,
     target_block_clearance,
@@ -1028,18 +1029,23 @@ def test_flight_log():
     assert all(math.isnan(v.item()) for v in never.values())
 
 
-def test_reference_flight():
+def _flight_track() -> ReferenceTrack:
+    """A plan with its flight from 0.22 s (all feet up) to the landing at 0.6 s, pitch = t - 0.4 [rad], default pose."""
     t = np.round(np.arange(0.0, 1.0 + 1e-9, 0.02), 6)
     contact = np.ones((len(t), 4), dtype=bool)
-    contact[(t > 0.2) & (t < 0.6)] = False  # flight from 0.22 s (all feet up) to the landing at 0.6 s
+    contact[(t > 0.2) & (t < 0.6)] = False
     ref = JumpReference(
         t=t,
         base_pos=np.stack([t, np.zeros_like(t), np.full_like(t, 0.3)], axis=1),
-        base_quat=np.array([_pitch_quat(x - 0.4) for x in t]),  # pitch = t - 0.4 [rad]
+        base_quat=np.array([_pitch_quat(x - 0.4) for x in t]),
         joint_pos=np.tile(C.DEFAULT_JOINT_POS, (len(t), 1)),
         foot_contact=contact,
     )
-    track = ReferenceTrack(ref, jump="ground_to_box")
+    return ReferenceTrack(ref, jump="ground_to_box")
+
+
+def test_reference_flight():
+    track = _flight_track()
     assert flight_window(track) == pytest.approx((0.22 - FLIGHT_MARGIN_S, 0.6 + FLIGHT_MARGIN_S))
     r = reference_flight(track)
     deg = 180.0 / math.pi
@@ -1050,6 +1056,19 @@ def test_reference_flight():
     assert r["flight_rear_thigh_max_rad"] == pytest.approx(thigh)
     assert r["flight_rear_thigh_min_rad"] == pytest.approx(thigh)
     assert not any("_err_" in key for key in r)
+
+
+def test_flight_pose_score():
+    track = _flight_track()  # at t = 0.4 s the plan is level (pitch 0) in the default pose
+    q = torch.tensor(C.DEFAULT_JOINT_POS, dtype=torch.float32).repeat(5, 1)
+    rear = list(REAR_THIGHS + REAR_CALVES)
+    q[2, rear] += 1.0  # every rear thigh/calf 1 rad off
+    q[3, :4] += 0.5  # the hips are not part of the score
+    quat = torch.tensor([_pitch_quat(0.0), _pitch_quat(0.35), _pitch_quat(0.0), _pitch_quat(0.0), _pitch_quat(0.0)])
+    time = torch.tensor([0.4, 0.4, 0.4, 0.4, 0.1])  # the last one is before the flight window
+    s = flight_pose_score(time, track, quat, q, std_pitch=0.35, std_rear=1.0)
+    e = math.exp(-1.0)
+    assert s.tolist() == pytest.approx([1.0, 0.5 * e + 0.5, 0.5 + 0.5 * e, 1.0, 0.0], abs=1e-5)
 
 
 def test_flight_summary():

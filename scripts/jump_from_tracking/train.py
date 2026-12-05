@@ -14,6 +14,10 @@ Real training (no window), with the final reference in references/:
 
 --rules picks the training rules (landing.py): "jump" (default) or "landing" (landing only).
 
+--flight_pose adds a reward for the flight look (off by default): in the plan's flight, body pitch
+and rear thigh/calf angles close to the plan (jump_env_cfg.add_flight_pose). eval.py --motion
+measures the same in its "Flight" lines.
+
 --load <checkpoint> continues training from a trained policy (fine-tuning, e.g. after a reward
 change), with the full start ranges from the first iteration (no curriculum); --max_iterations
 then counts the extra iterations.
@@ -49,6 +53,11 @@ parser.add_argument(
     "jump rule ends the attempt; 'landing' = landing rewards need a clean landing after a flight, success "
     "bonus for any success, no early stop.",
 )
+parser.add_argument(
+    "--flight_pose",
+    action="store_true",
+    help="Add the flight-look reward: body pitch and rear legs close to the plan in its flight (off by default).",
+)
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
@@ -77,7 +86,10 @@ from go2_box_climb.utils.runs import RSL_RL_LOGS  # noqa: E402
 
 
 def main():
-    env_cfg = resolve_presets(JumpTrackEnvCfg().configure(args.jump, str(reference)).set_rules(args.rules))
+    env_cfg = JumpTrackEnvCfg().configure(args.jump, str(reference)).set_rules(args.rules)
+    if args.flight_pose:
+        env_cfg.add_flight_pose()
+    env_cfg = resolve_presets(env_cfg)
     if args.load:  # the loaded policy already handles the full start ranges: no curriculum from nominal again
         env_cfg.commands.jump_reference.randomization_ramp_steps = None
     env_cfg.scene.num_envs = args.num_envs
@@ -101,6 +113,7 @@ def main():
         log_dir = log_dir.with_name(f"{log_dir.name}_{args.run_name}")
     print(f"[INFO] Jump {args.jump}: {args.num_envs} robots, {agent_cfg.max_iterations} iterations")
     print(f"[INFO] Training rules: {args.rules} ({RULES[args.rules]})")
+    print(f"[INFO] Flight-look reward (--flight_pose): {'on' if args.flight_pose else 'off'}")
     print(f"[INFO] Reference: {reference}")
     print(f"[INFO] Logging to: {log_dir}")
 

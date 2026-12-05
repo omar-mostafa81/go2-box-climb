@@ -66,6 +66,8 @@
    the front feet at most [m]; the highest and lowest rear thigh and calf angles [rad]; and the
    error to the plan at the same time, for the pitch [deg] and the rear thigh/calf angles
    [rad], mean and largest. ``reference_flight`` measures the same peaks for the plan itself.
+   ``flight_pose_score`` is the matching training reward (train.py --flight_pose), over the same
+   window.
 """
 
 import math
@@ -648,6 +650,34 @@ class FlightLog:
         out["flight_rear_joint_err_mean_rad"] = counted(self.joint_err_sum / steps)
         out["flight_rear_joint_err_max_rad"] = counted(self.joint_err_max)
         return out
+
+
+def flight_pose_score(
+    time: torch.Tensor,
+    track: ReferenceTrack,
+    base_quat: torch.Tensor,
+    joint_pos: torch.Tensor,
+    std_pitch: float,
+    std_rear: float,
+) -> torch.Tensor:
+    """(N,) in [0, 1], the training reward for the flight look (mdp.track_flight_pose_exp, train.py
+    --flight_pose): 0 outside ``flight_window``; inside it, the mean of exp(-e^2 / std_pitch^2), e = the
+    body pitch error to the plan at the same time [rad], and exp(-m / std_rear^2), m = the mean squared
+    error of the four rear thigh and calf angles to the plan's [rad^2].
+
+    time: (N,) reference time [s]; base_quat: (N, 4) (x, y, z, w); joint_pos: (N, 12) JOINT_NAMES order.
+    The plan is looked up unanchored (ReferenceTrack.at): anchoring only turns the heading, so the pitch
+    and the joint angles are the same.
+    """
+    start, end = flight_window(track)
+    plan = track.at(time)
+    _, pitch = roll_pitch_of(base_quat)
+    _, plan_pitch = roll_pitch_of(plan.base_quat)
+    rear = list(REAR_THIGHS + REAR_CALVES)
+    m = torch.square(joint_pos[:, rear] - plan.joint_pos[:, rear]).mean(dim=-1)
+    score = 0.5 * torch.exp(-torch.square(pitch - plan_pitch) / std_pitch**2) + 0.5 * torch.exp(-m / std_rear**2)
+    inside = (time >= start) & (time <= end)
+    return torch.where(inside, score, torch.zeros_like(score))
 
 
 def reference_flight(track: ReferenceTrack) -> dict[str, float]:
