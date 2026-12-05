@@ -24,7 +24,10 @@ jump-1 policies never share a file name; the video is named the same way):
       reference starts. Jump 2 was trained from starts within JUMP2_START_SHIFT (+-1 cm) along x
       of that spot, heading within JUMP_START_YAW (+-10 deg) of the box's, in the reference's
       first joint angles, at rest. Jump 2's success is also given separately for hand-overs
-      inside and outside the trained shift.
+      inside and outside the trained shift. Also how far jump 1 has moved the box (jump 2 was
+      trained with the box exactly JUMP2_BOX_GAP from the platform);
+    * jump 2's end pose when it succeeds (motion_check.end_pose, as in eval.py): where the base
+      stands on the platform, the body pitch and the front legs' joint angles.
 Jump 2's "real jump" rule (landing.py) is not checked here; its success is the shared rule only.
 
 Examples (repository root):
@@ -81,6 +84,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (  # noqa: E402
     success_now,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.jump_math import yaw_of  # noqa: E402
+from go2_box_climb.skills.jump.jump_from_tracking.motion_check import end_pose  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.observation import OBS_DIM, jump_observation  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.reference import (  # noqa: E402
     Anchor,
@@ -104,6 +108,16 @@ HANDOVER = {
     "height": ("cm", 100.0),  # base height minus the reference's first base height
     "speed": ("m/s", 1.0),  # base speed
     "jump1_time": ("s", 1.0),  # from jump 1's start to the hand-over (includes the settle time)
+    "box_dx": ("cm", 100.0),  # how far the box has moved along x since the start (+ = toward the platform)
+    "box_yaw": ("deg", 180.0 / math.pi),  # box rotation (it starts square to the platform)
+}
+
+#: Jump 2's end pose when it succeeds (motion_check.end_pose, the platform's frame): name -> (unit, scale)
+END = {
+    "end_x": ("cm", 100.0),  # base along the platform, from its front edge
+    "end_pitch": ("deg", 1.0),  # body pitch (> 0: nose down)
+    "front_thigh": ("rad", 1.0),  # front thigh joints, mean of left and right
+    "front_calf": ("rad", 1.0),  # front calf joints, mean of left and right
 }
 
 
@@ -143,6 +157,7 @@ def main():
     dev, n = env.device, env.num_envs
     robot, box = env.scene["robot"], env.scene["box"]
     feet_ids, _ = robot.find_bodies(list(FEET), preserve_order=True)
+    joint_ids, _ = robot.find_joints(list(C.JOINT_NAMES), preserve_order=True)  # end_pose wants JOINT_NAMES order
     foot_radius = go2_geometry().foot_radius
     print(f"[INFO] Jump 1: {args.checkpoint1}, reference {reference1}")
     print(f"[INFO] Jump 2: {args.checkpoint2}, reference {reference2}")
@@ -165,6 +180,8 @@ def main():
     ok = zeros(n, dtype=torch.long)  # steps in a row the success conditions held
     out1, out2 = zeros(n, dtype=torch.long), zeros(n, dtype=torch.long)
     hand = {k: torch.full((n,), float("nan"), device=dev) for k in HANDOVER}
+    end = {k: torch.full((n,), float("nan"), device=dev) for k in END}
+    box_x0 = planned_box_pos("box_to_platform")[0]  # where the box starts along x (jump2_box)
     time2 = torch.full((n,), float("nan"), device=dev)
     anchor2 = Anchor(start_xy=zeros(n, 2), start_yaw=zeros(n), target_xy=zeros(n, 2), target_yaw=zeros(n))
     last2 = zeros(n, C.NUM_JOINTS)
@@ -218,6 +235,17 @@ def main():
             won = done & (phase == 2)
             out2 = torch.where(won, 1, out2)
             time2 = torch.where(won, steps.float() * env.step_dt, time2)
+            if won.any():
+                q = _t(robot.data.joint_pos)[:, joint_ids]
+                e = end_pose("box_to_platform", base_pos, base_quat, q, box_pos, box_quat)
+                now = {
+                    "end_x": e["end_x_m"],
+                    "end_pitch": e["end_pitch_deg"],
+                    "front_thigh": (e["q_FL_thigh_joint"] + e["q_FR_thigh_joint"]) / 2,
+                    "front_calf": (e["q_FL_calf_joint"] + e["q_FR_calf_joint"]) / 2,
+                }
+                for k, v in now.items():
+                    end[k] = torch.where(won, v, end[k])
             phase = torch.where(won, 0, phase)
 
             # hand-over: jump 1 succeeded, jump 2 starts from here
@@ -233,6 +261,8 @@ def main():
                     "height": base_pos[:, 2] - ref2.base_pos[0, 2],
                     "speed": torch.linalg.norm(_t(robot.data.root_lin_vel_w), dim=-1),
                     "jump1_time": steps.float() * env.step_dt,
+                    "box_dx": box_pos[:, 0] - box_x0,
+                    "box_yaw": box_yaw,
                 }
                 for k, v in measures.items():
                     hand[k] = torch.where(h, v, hand[k])
@@ -259,11 +289,25 @@ def main():
                     break
                 tail -= 1
     video.close()
-    report(n, out1.cpu().numpy(), out2.cpu().numpy(), {k: v.cpu().numpy() for k, v in hand.items()}, time2.cpu().numpy())
+    report(
+        n,
+        out1.cpu().numpy(),
+        out2.cpu().numpy(),
+        {k: v.cpu().numpy() for k, v in hand.items()},
+        time2.cpu().numpy(),
+        {k: v.cpu().numpy() for k, v in end.items()},
+    )
     env.close()
 
 
-def report(n: int, out1: np.ndarray, out2: np.ndarray, hand: dict[str, np.ndarray], time2: np.ndarray) -> None:
+def report(
+    n: int,
+    out1: np.ndarray,
+    out2: np.ndarray,
+    hand: dict[str, np.ndarray],
+    time2: np.ndarray,
+    end: dict[str, np.ndarray],
+) -> None:
     def counts(out: np.ndarray, of: int) -> str:
         return ", ".join(f"{OUTCOMES[k]} {int((out == k).sum())}/{of}" for k in (1, 2, 3, 4) if (out == k).any() or k == 1)
 
@@ -292,6 +336,9 @@ def report(n: int, out1: np.ndarray, out2: np.ndarray, hand: dict[str, np.ndarra
                 lines.append(f"  jump 2 success with the hand-over {label} that shift: {int(won[sel].sum())}/{int(sel.sum())}")
         if won.any():
             lines.append(f"  jump 2 time to success: {span(time2[passed][won], 's')}")
+            lines.append(f"Jump 2 end pose ({int(won.sum())} successes; eval.py measures the same), mean (5-95%; all):")
+            for k, (unit, scale) in END.items():
+                lines.append(f"  {k}: {span(end[k][passed][won] * scale, unit)}")
     for line in lines:
         print(f"[INFO] {line}")
 
@@ -300,6 +347,7 @@ def report(n: int, out1: np.ndarray, out2: np.ndarray, hand: dict[str, np.ndarra
     rows = [
         {"attempt": i, "jump1": OUTCOMES[int(out1[i])], "jump2": OUTCOMES[int(out2[i])], "jump2_time_s": time2[i]}
         | {k: hand[k][i] for k in HANDOVER}
+        | {k: end[k][i] for k in END}
         for i in range(n)
     ]
     trials = f"{stem}_trials.csv"
