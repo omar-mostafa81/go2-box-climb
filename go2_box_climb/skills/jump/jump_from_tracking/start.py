@@ -35,6 +35,10 @@ below JUMP1_START_DISTANCE[0] (the head would be inside the box).
 ``robot_lateral`` (stress test, jump 1 only) moves the robot sideways off the middle of
 the box face by up to +-``robot_lateral`` [m], as after an imperfect push.
 
+``jump2_shift`` (stress test, jump 2 only) moves jump 2's start along x by up to
++-``jump2_shift`` [m] instead of JUMP2_START_SHIFT, as after a jump 1 that lands short of
+or past its planned spot.
+
 ``jump2_box`` (jump 1 only; the jump chain, scripts/jump_from_tracking/chain.py) places
 jump 1's box where jump 2 needs it: JUMP2_BOX_GAP from the platform, square to it (its
 sideways offset is drawn as usual), so that jump 2 can follow on the same box.
@@ -109,18 +113,22 @@ def sample_start(
     scale: float = 1.0,
     robot_lateral: float = 0.0,
     jump2_box: bool = False,
+    jump2_shift: float | None = None,
 ) -> StartConditions:
     """Draw ``n`` random start conditions for ``jump`` (env frame).
 
     ``scale`` narrows (< 1) or widens (> 1) the ranges, ``robot_lateral`` moves the robot
     sideways off the box face (jump 1 only), ``jump2_box`` places jump 1's box as jump 2
-    needs it (the jump chain); see the module docstring.
+    needs it (the jump chain), ``jump2_shift`` widens jump 2's start shift (jump 2 only);
+    see the module docstring.
     """
     check_jump(jump)
     if robot_lateral and jump != "ground_to_box":
         raise ValueError("robot_lateral is for ground_to_box only (on the box, jump 1's landing sets the start)")
     if jump2_box and jump != "ground_to_box":
         raise ValueError("jump2_box is for ground_to_box only (jump 2 always has its box there)")
+    if jump2_shift is not None and jump != "box_to_platform":
+        raise ValueError("jump2_shift is for box_to_platform only (it moves jump 2's start)")
     # jump 2 starts with the box where the team agreed: JUMP2_BOX_GAP from the platform, square to it
     random_box = jump == "ground_to_box" and not jump2_box
     gap = _u(n, _scaled(C.BOX_GAP_RANGE, 0.0, scale), device) if random_box else _const(n, C.JUMP2_BOX_GAP, device)
@@ -145,8 +153,9 @@ def sample_start(
         robot_pos[:, 1] = face[:, 1]
         if robot_lateral:  # (drawn only when used, so normal runs keep the same random numbers)
             robot_pos[:, 1] += _u(n, (-robot_lateral, robot_lateral), device)
-    else:  # on the box, where the plan starts: never moved more than the shared shift (JUMP2_START_SHIFT)
-        lo, hi = _scaled(C.JUMP2_START_SHIFT, 0.0, min(scale, 1.0))
+    else:  # on the box, where the plan starts: moved up to the shared shift (JUMP2_START_SHIFT; stress: jump2_shift)
+        shift = C.JUMP2_START_SHIFT if jump2_shift is None else (-jump2_shift, jump2_shift)
+        lo, hi = _scaled(shift, 0.0, min(scale, 1.0))
         distance = reference_start_distance(track, jump) + _u(n, (lo, hi), device)
         robot_pos[:, 0] = C.PLATFORM_FRONT_X - distance
         robot_pos[:, 1] = box_pos[:, 1] + (ref0.base_pos[:, 1] - planned_box_pos(jump)[1])  # moves with the box

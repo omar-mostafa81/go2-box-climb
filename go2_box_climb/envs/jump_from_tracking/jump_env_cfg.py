@@ -59,7 +59,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.reference import check_jump
 
 from . import mdp
 from .agents import STEPS_PER_ITERATION
-from .stress import FRICTION_MAX, OBS_NOISE, STRESS_FACTORS
+from .stress import FRICTION_MAX, OBS_NOISE, STRESS_FACTORS, check_factors
 
 COMMAND = "jump_reference"  # name of the command term that holds the reference
 
@@ -345,8 +345,10 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
             if name not in STRESS_FACTORS:
                 raise ValueError(f"Unknown stress factor {name!r}; known: {sorted(STRESS_FACTORS)}")
         cmd = self.commands.jump_reference
+        check_factors(cmd.jump, stress)
         cmd.range_scale = stress.get("range_scale", 1.0)
         cmd.robot_lateral = stress.get("robot_lateral", 0.0)
+        cmd.jump2_shift = stress.get("jump2_shift")  # None = the shared JUMP2_START_SHIFT
         cmd.start_joint_noise = stress.get("start_joint_noise", 0.0)
         cmd.start_speed = stress.get("start_speed", 0.0)
         cmd.push_speed = stress.get("push", 0.0)  # one kick during the jump (the command term applies it)

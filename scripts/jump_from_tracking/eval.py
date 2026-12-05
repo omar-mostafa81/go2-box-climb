@@ -52,7 +52,7 @@ Examples (from the repository root):
 
 import argparse
 
-from go2_box_climb.envs.jump_from_tracking.stress import parse_stress, stress_tag
+from go2_box_climb.envs.jump_from_tracking.stress import check_factors, parse_stress, stress_tag
 from go2_box_climb.skills.jump.jump_from_tracking.reference import JUMPS, reference_file
 from go2_box_climb.utils.launch import add_launch_args, close_app, launch
 
@@ -84,6 +84,7 @@ add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
 stress = parse_stress(args.stress)
+check_factors(args.jump, stress)  # e.g. robot_lateral is for jump 1 only
 if args.train_box_friction and "box_friction" in stress:
     parser.error("--train_box_friction and --stress box_friction=... cannot be combined")
 if args.stochastic and not args.checkpoint:

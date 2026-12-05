@@ -19,9 +19,11 @@ from go2_box_climb.common.robot_geometry import go2_geometry
 from go2_box_climb.common.skill import SkillStatus
 from go2_box_climb.common.state import TaskState
 from go2_box_climb.envs.jump_from_tracking.stress import (
+    FACTOR_JUMP,
     STRESS_FACTORS,
     add_obs_noise,
     breakdown,
+    check_factors,
     collect,
     is_nominal,
     parse_stress,
@@ -335,6 +337,12 @@ def test_jump2_start_at_planned_box():
     assert (wide.start_distance >= own + lo - 1e-6).all() and (wide.start_distance <= own + hi + 1e-6).all()
     # the plan's own start distance, not clipped to any range: jump 2 starts where its plan starts
     assert own == pytest.approx(C.PLATFORM_FRONT_X - float(track.base_pos[0, 0]), abs=1e-6)
+    # the stress test moves the start farther (jump2_shift, jump 2 only)
+    torch.manual_seed(0)
+    moved = sample_start("box_to_platform", track, 1024, jump2_shift=0.05).start_distance - own
+    assert moved.abs().max() <= 0.05 + 1e-6 and moved.min() < -0.04 and moved.max() > 0.04
+    with pytest.raises(ValueError):
+        sample_start("ground_to_box", ReferenceTrack(placeholder_reference("ground_to_box")), 4, jump2_shift=0.05)
 
 
 def test_head_positions_and_target_block_clearance():
@@ -456,9 +464,16 @@ def test_stress_settings():
     with pytest.raises(ValueError):
         parse_stress(["wind=3"])
     assert stress_tag({"push": 0.5, "mass": 1.25}) == "mass-1.25_push-0.5"
-    plan = sweep_plan()
-    assert len(plan) == 1 + sum(len(levels) for _, levels, _, _ in STRESS_FACTORS.values())
+    for jump, other in (("ground_to_box", "jump2_shift"), ("box_to_platform", "robot_lateral")):
+        plan = sweep_plan(jump)
+        own = [name for name in STRESS_FACTORS if FACTOR_JUMP.get(name, jump) == jump]
+        assert len(plan) == 1 + sum(len(STRESS_FACTORS[name][1]) for name in own)
+        assert not any(p.startswith(other) for p in plan)  # the other jump's factor is left out
+        check_factors(jump, parse_stress(plan[1:]))
+        with pytest.raises(ValueError):
+            check_factors(jump, {other: STRESS_FACTORS[other][1][0]})
     assert is_nominal(parse_stress([plan[0]])) and not is_nominal({"push": 0.25})  # first: the baseline
+    assert is_nominal({"jump2_shift": C.JUMP2_START_SHIFT[1]})  # nominal = the shared start shift
     assert parse_stress(["box_friction=1"]) == {"box_friction": 1.0} and is_nominal({"box_friction": C.BOX_FRICTION})
     assert not any(p.startswith("box_friction") for p in plan)  # a realism check, not part of the sweep
     obs = torch.zeros(8, OBS_DIM)
@@ -484,6 +499,16 @@ def test_stress_summary(tmp_path):
     rows = collect(tmp_path)
     assert [(r["factor"], r["level"], r["success"]) for r in rows] == [("baseline", 0.0, 1.0), ("push", 0.5, 0.8)]
     assert plot_stress(rows, tmp_path / "stress.png").exists()
+    # the same sweep on top of box friction 1.0: only those runs count, compared to their own baseline;
+    # "box_friction-1" and "box_friction-1_range_scale-1" are the same setting (the newer one counts)
+    write("m_ground_to_box_box_friction-1_range_scale-1_2026-01-02_00-00-00", {"box_friction": 1.0, "range_scale": 1.0}, 0.9)
+    write("m_ground_to_box_box_friction-1_2026-01-02_00-00-01", {"box_friction": 1.0}, 0.95)
+    write("m_ground_to_box_box_friction-1_push-0.5_2026-01-02_00-00-02", {"box_friction": 1.0, "push": 0.5}, 0.7)
+    rows = collect(tmp_path, {"box_friction": 1.0})
+    assert [(r["factor"], r["level"], r["success"]) for r in rows] == [("baseline", 0.0, 0.95), ("push", 0.5, 0.7)]
+    assert plot_stress(rows, tmp_path / "stress_box_friction-1.png", note="box_friction 1").exists()
+    rows = collect(tmp_path)  # without the base: friction 1.0 alone is a box_friction row, the combinations drop out
+    assert [(r["factor"], r["level"]) for r in rows] == [("baseline", 0.0), ("push", 0.5), ("box_friction", 1.0)]
 
 
 def test_stress_breakdown(tmp_path):
@@ -505,6 +530,21 @@ def test_stress_breakdown(tmp_path):
     assert [s for _, _, _, s in gap_bins] == [1.0, 1.0, 0.0] and [n for _, _, n, _ in gap_bins] == [10, 10, 10]
     distance_bins = table["start distance to box face [m]"]  # 0.45 m in every row: all in the first bin
     assert distance_bins[0][0] == pytest.approx(0.45) and distance_bins[0][2] == 30
+    # jump 2: its start distance is measured to the platform face
+    path2 = tmp_path / "trials_jump2.csv"
+    for i, distance in enumerate([0.36, 0.38, 0.40, 0.42]):
+        append_trial_log(
+            str(path2),
+            {
+                "skill": "jump_box_platform", "variant": "to_rl", "trial_id": i, "success": int(distance < 0.41),
+                "duration_s": 2.0, "box_gap": C.JUMP2_BOX_GAP, "box_offset_y": 0.0, "box_yaw": 0.0,
+                "robot_x": C.PLATFORM_FRONT_X - distance, "robot_y": 0.0, "robot_yaw": 0.0, "failure_reason": "",
+            },
+        )  # fmt: skip
+    table2 = breakdown(path2, bins=2)
+    assert "start distance to box face [m]" not in table2
+    bins2 = table2["start distance to platform face [m]"]
+    assert bins2[0][0] == pytest.approx(0.36) and [s for _, _, _, s in bins2] == [1.0, 0.5]
 
 
 # --- calm front-leg landing (skills/jump/jump_from_tracking/landing.py) --------------------

@@ -9,6 +9,8 @@ which condition breaks the jump first and how much margin there is.
     factor             nominal  what the level means
     range_scale        1.0      start/box ranges x level around their nominal values (2 = twice as wide)
     robot_lateral      0.0      robot off the middle of the box face sideways, +-level [m] (jump 1 only)
+    jump2_shift        0.01     jump 2's start moved along x off the plan's start (jump 1's planned
+                                landing spot), +-level [m] (jump 2 only; normal: JUMP2_START_SHIFT)
     start_joint_noise  0.0      start joint angles off the reference's first pose, +-level [rad]
     start_speed        0.0      robot already moving at the start, +-level [m/s] in x and y
     push               0.0      ONE sudden kick of level [m/s], random horizontal direction, at a
@@ -20,7 +22,9 @@ which condition breaks the jump first and how much margin there is.
                                 friction by multiplying, so feet on the box get robot friction x
                                 level (normal: 0.2-0.63) and the box on the floor gets level x 1.0.
                                 Not in the sweep: a check of more realistic, GRIPPIER feet on the
-                                box, not a harder condition (``--stress box_friction=1.0``).
+                                box, not a harder condition (``--stress box_friction=1.0``). A
+                                sweep can run on top of it: every setting plus box_friction=1.0,
+                                summarized with ``stress_report.py --base box_friction=1.0``.
 
 The push hits only during the jump (crouch, take-off or flight): a kick during the 1 s of
 standing still that success needs would only restart that second, which tests standing,
@@ -45,6 +49,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.observation import OBS_SLICES
 STRESS_FACTORS: dict[str, tuple[float, tuple[float, ...], str, str]] = {
     "range_scale": (1.0, (1.25, 1.5, 2.0), "x shared ranges", "start/box ranges widened"),
     "robot_lateral": (0.0, (0.05, 0.10, 0.15), "m", "robot off-center on the box face"),
+    "jump2_shift": (C.JUMP2_START_SHIFT[1], (0.02, 0.04, 0.06), "m", "jump-2 start off the plan's start"),
     "start_joint_noise": (0.0, (0.05, 0.10, 0.20), "rad", "start joint angles off the reference"),
     "start_speed": (0.0, (0.1, 0.2, 0.4), "m/s", "robot moving at the start"),
     "push": (0.0, (0.25, 0.5, 1.0), "m/s", "one kick during the jump"),
@@ -53,6 +58,9 @@ STRESS_FACTORS: dict[str, tuple[float, tuple[float, ...], str, str]] = {
     "friction_min": (0.4, (0.3, 0.2), "", "lowest friction"),
     "box_friction": (C.BOX_FRICTION, (), "", "box friction"),  # no levels: not in the sweep (see above)
 }
+
+#: Factors that exist for one jump only (the other jump has no such start).
+FACTOR_JUMP = {"robot_lateral": "ground_to_box", "jump2_shift": "box_to_platform"}
 
 #: Uniform noise amplitude per observation part at obs_noise = 1: Isaac Lab's locomotion values
 #: for the robot's own sensors, 2 cm for the box and platform positions (perception). The
@@ -91,12 +99,20 @@ def is_nominal(stress: dict[str, float]) -> bool:
     return all(abs(v - STRESS_FACTORS[k][0]) < 1e-9 for k, v in stress.items())
 
 
-def sweep_plan() -> list[str]:
-    """The sweep: the baseline, then each factor alone at each of its levels (``--stress`` arguments)."""
+def sweep_plan(jump: str) -> list[str]:
+    """The sweep of ``jump``: the baseline, then each of its factors alone at each level (``--stress`` arguments)."""
     plan = ["range_scale=1"]  # baseline: every factor nominal (the same as the normal evaluation)
     for name, (_, levels, _, _) in STRESS_FACTORS.items():
-        plan += [f"{name}={level:g}" for level in levels]
+        if FACTOR_JUMP.get(name, jump) == jump:
+            plan += [f"{name}={level:g}" for level in levels]
     return plan
+
+
+def check_factors(jump: str, stress: dict[str, float]) -> None:
+    """Raise ValueError for a factor that does not exist for ``jump`` (FACTOR_JUMP)."""
+    for name in stress:
+        if FACTOR_JUMP.get(name, jump) != jump:
+            raise ValueError(f"--stress {name} is for {FACTOR_JUMP[name]} only")
 
 
 def add_obs_noise(obs: torch.Tensor, noise: dict[str, float]) -> torch.Tensor:
@@ -113,21 +129,34 @@ def add_obs_noise(obs: torch.Tensor, noise: dict[str, float]) -> torch.Tensor:
 # =============================================================================
 
 
-def collect(stress_dir) -> list[dict]:
+def _changed(stress: dict[str, float]) -> dict[str, float]:
+    """The factors of a setting that are not at their nominal value."""
+    return {k: v for k, v in stress.items() if abs(v - STRESS_FACTORS[k][0]) > 1e-9}
+
+
+def collect(stress_dir, base: dict[str, float] | None = None) -> list[dict]:
     """One row per setting from the ``*_summary.json`` files of eval.py's stress runs (newest wins).
 
-    Row: factor ("baseline" for the all-nominal run), level, success, fall, time_out, attempts.
+    ``base`` (e.g. {"box_friction": 1.0}): a sweep run on top of this setting; only runs with it
+    count, and it is the baseline the one-factor rows are compared to.
+    Row: factor ("baseline" for the run with every other factor nominal), level, success, fall,
+    time_out, attempts.
     """
+    base = base or {}
     latest: dict[str, dict] = {}
-    for path in sorted(Path(stress_dir).glob("*_summary.json")):  # names end with a time stamp: sorted = oldest first
+    # oldest first by the time stamp that ends every name (<prefix>_<YYYY-MM-DD_HH-MM-SS>_summary.json)
+    paths = sorted(Path(stress_dir).glob("*_summary.json"), key=lambda p: p.name[: -len("_summary.json")][-19:])
+    for path in paths:
         with open(path) as f:
             s = json.load(f)
         stress = s.get("stress") or {}
-        latest[stress_tag(stress)] = s
+        if any(abs(stress.get(k, STRESS_FACTORS[k][0]) - v) > 1e-9 for k, v in base.items()):
+            continue  # not run on top of the base setting
+        latest[stress_tag(_changed(stress))] = s  # the same setting written differently counts once
     rows = []
     for s in latest.values():
         stress, out = s.get("stress") or {}, s["outcomes"]
-        changed = {k: v for k, v in stress.items() if abs(v - STRESS_FACTORS[k][0]) > 1e-9}
+        changed = {k: v for k, v in _changed(stress).items() if k not in base}
         if len(changed) > 1:
             continue  # combinations are not part of the one-factor table
         factor, level = next(iter(changed.items())) if changed else ("baseline", 0.0)
@@ -160,6 +189,8 @@ def start_conditions(row: dict) -> dict[str, float]:
         half = C.BOX_SIZE[0] / 2 * abs(math.cos(box_yaw)) + C.BOX_SIZE[1] / 2 * abs(math.sin(box_yaw))
         face_x = C.PLATFORM_FRONT_X - gap - half - C.BOX_SIZE[0] / 2 * math.cos(box_yaw)
         out["start distance to box face [m]"] = face_x - float(row["robot_x"])
+    else:  # jump 2: base behind the platform face (the plan's start, moved by the start shift)
+        out["start distance to platform face [m]"] = C.PLATFORM_FRONT_X - float(row["robot_x"])
     return out
 
 
@@ -190,15 +221,18 @@ def breakdown(trials_csv, bins: int = 4) -> dict[str, list[tuple[float, float, i
     return out
 
 
-def plot_stress(rows: list[dict], out_path) -> Path:
-    """Success rate vs. level, one panel per factor (the baseline drawn at each factor's nominal value)."""
+def plot_stress(rows: list[dict], out_path, note: str = "") -> Path:
+    """Success rate vs. level, one panel per factor (the baseline drawn at each factor's nominal value).
+
+    ``note``: added to the title (e.g. the base setting the sweep ran on).
+    """
     from matplotlib.figure import Figure
 
     base = next((r for r in rows if r["factor"] == "baseline"), None)
     # only the sweep's (harder) conditions; checks without sweep levels (box_friction) stay in the table
     factors = [f for f in STRESS_FACTORS if STRESS_FACTORS[f][1] and any(r["factor"] == f for r in rows)]
     fig = Figure(figsize=(3.2 * max(len(factors), 1), 3.2))
-    fig.suptitle("Stress test: success rate when one condition gets harder")
+    fig.suptitle("Stress test: success rate when one condition gets harder" + (f" ({note})" if note else ""))
     for i, name in enumerate(factors):
         nominal, _, unit, what = STRESS_FACTORS[name]
         pts = [(r["level"], r["success"]) for r in rows if r["factor"] == name]

@@ -222,7 +222,7 @@ class JumpReferenceCommand(CommandTerm):
         scale = self.randomization_scale() * self.cfg.range_scale
         s = sample_start(
             self.cfg.jump, self.track, n, self.device, scale=scale, robot_lateral=self.cfg.robot_lateral,
-            jump2_box=self.cfg.jump2_box,
+            jump2_box=self.cfg.jump2_box, jump2_shift=self.cfg.jump2_shift,
         )
         t0 = torch.zeros(n, device=self.device)
         if self.cfg.rsi_prob > 0:
@@ -324,6 +324,7 @@ class JumpReferenceCommandCfg(CommandTermCfg):
     # stress test only (stress.py; set by JumpTrackEnvCfg.stress_mode), the defaults change nothing
     range_scale: float = 1.0  # start/box ranges x this (> 1 = wider than the shared ranges)
     robot_lateral: float = 0.0  # robot off the middle of the box face, +- this [m] (jump 1)
+    jump2_shift: float | None = None  # jump 2's start moved +- this along x [m]; None = JUMP2_START_SHIFT (jump 2)
     start_joint_noise: float = 0.0  # start joint angles +- this off the reference's first pose [rad]
     start_speed: float = 0.0  # start velocity +- this in x and y [m/s]
     push_speed: float = 0.0  # one push of this size [m/s], random direction, before the planned landing
