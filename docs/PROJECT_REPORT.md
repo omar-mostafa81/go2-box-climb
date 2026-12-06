@@ -58,6 +58,7 @@ Each step starts where the previous one ended, so a small mistake early on
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
 | `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy |
 | `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies. `jump_ground_to_box.npz`, `jump_ground_to_box_edge_clearance.npz` (more room at the box edge) and `jump_box_to_platform.npz` (box 6 cm before the platform) are released |
+| `final_results/` | Final summary of the jump planning (`README.md`: method, results tables, plan figures) and two videos of the full climb (ground → box → platform) in MuJoCo, at normal speed and 6x slower with measurements |
 | `logs/`, `outputs/` | Training/run output — ignored by git, never pushed |
 
 ## 4. Milestones
