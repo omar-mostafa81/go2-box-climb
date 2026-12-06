@@ -50,13 +50,15 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policy (basic scene) _(empty for now)_ |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
 | `go2_box_climb/skills/push_mppi/` | MPPI push skill (no simulator needed): planar robot-box model, cost, walking-distance field, MPPI planner, Dubins box path, `PushMPPISkill` and its two presets (`mppi_planner`, `mppi_only`) |
-| `go2_box_climb/skills/jump/` | Jump skills: `to/` (trajectory optimization + IK, run once offline → reference files), `jump_from_tracking/`, `jump_from_scratch/` (run the trained jump policies) _(empty for now)_ |
+| `go2_box_climb/skills/jump/to/` | Jump trajectory optimization (side-view model, CasADi + IPOPT), an independent physics check, a MuJoCo check (Go2 built from the same USD), conversion to `JumpReference`, plots and animation, and the box-position study for jump 2 (`box_gap.py`); runs on a laptop, no Isaac Sim needed |
+| `go2_box_climb/skills/jump/` | Jump skills: `jump_from_tracking/`, `jump_from_scratch/` (run the trained jump policies) _(empty for now)_ |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
-| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands) |
+| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump/plan_jump.py` (plan a jump, save the reference and plots); `jump/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump/simulate_mujoco.py` (run the plan in MuJoCo) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
 | `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy |
-| `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies _(empty for now)_ |
+| `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies. `jump_ground_to_box.npz`, `jump_ground_to_box_edge_clearance.npz` (more room at the box edge) and `jump_box_to_platform.npz` (box 6 cm before the platform) are released |
+| `final_results/` | Final summary of the jump planning (`README.md`: method, results tables, plan figures) and two videos of the full climb (ground → box → platform) in MuJoCo, at normal speed and 6x slower with measurements |
 | `logs/`, `outputs/` | Training/run output — ignored by git, never pushed |
 
 ## 4. Milestones
@@ -327,7 +329,605 @@ simulator needed), `scripts/locomotion/`.
 
 
 ### 4.3 Jump trajectory optimization and inverse kinematics
-_Not started._
+
+**What it does.** Plans each jump once, offline, before any training. Trajectory
+optimization (TO) finds a motion that a real Go2 can do: where the trunk goes, how
+every joint moves, when each foot lifts off and lands, and how hard each foot pushes.
+The result is saved as a `JumpReference` (`common/formats.py`), which the TO-guided
+jump policy (4.4) learns to follow. Jump 1 (ground → box) is released in two
+versions: the original, `references/jump_ground_to_box.npz`, and the edge-clearance version,
+`references/jump_ground_to_box_edge_clearance.npz`, with more room for the rear calves and
+the head (its own part below). The numbers in this section are for the original unless it
+says otherwise. Jump 2 (box → platform) is released as `references/jump_box_to_platform.npz`,
+planned for the box standing 6 cm before the platform (its own part below).
+
+**Exact dimensions used.** Nothing is typed in by hand. The robot comes from the
+simulator's Go2 USD (rule 13), and the scene from `common/constants.py`, the same
+values the simulator's box and platform are built from (`assets/objects.py`).
+
+| Robot (Go2 USD) | Value |
+| --- | --- |
+| Mass | 15.02 kg: trunk 6.92 kg + 4 legs × 2.02 kg (hip motor 0.68, thigh 1.15, calf 0.15, foot 0.04) |
+| Leg links | thigh 0.213 m, calf 0.213 m (knee → foot center); hips 0.193 m in front of / behind the base origin |
+| Collision shapes | trunk box 0.376 × 0.094 × 0.114 m; head: cylinder r 0.05 m + sphere r 0.047 m; hip motors r 0.046 m; thigh bar 0.034 m thick; calf r ≤ 0.016 m; foot sphere r 0.022 m |
+| Joint limits | thigh −90° to 200° (front), −30° to 260° (rear); calf −156° to −48° |
+| Motors (`assets/robot.py`) | DC-motor model: 23.5 N m when still, falling to 0 at 30 rad/s (see constraints) |
+
+| Scene (`constants.py`) | Value |
+| --- | --- |
+| Box | 0.6 × 0.6 × 0.25 m, front face at x = 1.4 m, back face at x = 2.0 m (flush with the platform) |
+| Platform | 0.5 m tall, front face at x = 2.0 m |
+| Friction | ground 1.0, box 0.5, multiplied with the foot's own friction (Isaac Lab "multiply" mode) |
+
+**The model: a side view of the robot.** The jump goes straight forward, so it is
+planned in the x-z plane (x forward, z up):
+- All 15.02 kg move as one rigid body: position of the **center of mass** (x, z)
+  and pitch angle θ (+ = nose down). In the default pose the center of mass is 2.0 cm
+  below and 0.3 cm behind the base origin. The pitch inertia, 0.49 kg m², is added
+  up link by link (each link's own inertia plus mass × distance²).
+- The two front legs move together and act as one leg, and so do the two rear legs.
+  Each leg has two links (thigh and calf).
+- *The hips' default sideways angle is included:* the default pose turns each hip
+  0.1 rad sideways. The thigh joint sits 9.55 cm to the side of the hip axis, so this
+  lifts it 9.5 mm (0.0955 × sin 0.1), and the leg's plane leans out, so the leg reaches
+  cos(0.1) as far down. Without this, the real 3D robot's feet would hover 11 mm above
+  the planned ground (found with the 3D replay below).
+- *Why the legs' mass can ride with the trunk:* of each leg's 2.02 kg, 1.83 kg is the
+  hip and thigh motors, which sit within 4 cm of the hip. Only the calf and foot
+  (0.19 kg) swing far. Swinging a leg still costs motor torque: the thigh motor swings
+  at most 0.032 kg m² (leg straight), the knee motor 0.005 kg m².
+- *The legs' momentum still turns the trunk:* swinging the legs forward in the air
+  turns the trunk nose-down (the total angular momentum stays the same). Each leg
+  counts with 0.021 kg m² about its hip (default knee angle) and 0.005 kg m² about its
+  knee. Without this, the MuJoCo check showed the trunk pitching 27° further nose-down
+  in flight than planned, which made the front feet hit the box.
+
+*Why a side view:* the jump is symmetric left/right, so the full 3D problem would add
+work without changing the answer. With 4 joint angles instead of 12, the optimizer
+solves in about 30 s on a laptop.
+
+**Phases.** The contact order is fixed; the optimizer chooses each phase's length:
+
+| Phase | Feet on a surface | Time steps | Allowed length | Planned length |
+| --- | --- | --- | --- | --- |
+| push | all four on the ground | 20 | 0.2–1.0 s | 0.36 s |
+| rear push | rear feet only (the nose pitches up) | 12 | 0.05–0.4 s | 0.08 s |
+| flight | none | 20 | 0.1–0.6 s | 0.19 s |
+| landing | all four on the box | 20 | 0.3–1.0 s | 0.41 s |
+
+**Decision variables.** At each of 73 time nodes: center of mass x, z, pitch θ and
+their speeds; the 4 side-view joint angles (front thigh, front calf, rear thigh, rear
+calf) [rad] and their speeds [rad/s]. On each time step: the 4 joint accelerations
+[rad/s²] and the ground force on the front pair and on the rear pair (forward and
+vertical) [N]. Plus the 4 phase lengths [s].
+
+**Constraints.**
+- *Dynamics:* Newton's law for the center of mass (forces → acceleration) and for the
+  pitch: I θ̈ = Σ (lever arm × foot force) − Σ over the 4 legs (I_hip q̈_thigh +
+  I_knee q̈_calf), so swinging the legs turns the trunk the other way. Joints:
+  acceleration → speed → angle. Both stepped with semi-implicit Euler.
+- *Contacts:* a foot in contact sits on its surface and does not slide. It can only
+  push (vertical force ≥ 0) and stays inside 80% of the friction cone. The cone is the
+  surface friction × the foot friction, as Isaac Lab multiplies them (foot friction
+  1.0 is assumed; the jump environment may randomize it). A foot in the air has zero
+  force.
+- *Motors, the same model the simulator uses:* Isaac Lab's DC motor gives at most
+  23.5 × (1 − ω/30) N m in the direction the joint turns (ω = joint speed, rad/s), at
+  most 23.5 × (1 + ω/30) N m against it, and never more than 23.5 N m. The plan uses
+  90% of this. When a foot is on a surface, the motor holds the ground force
+  (τ = −Jᵀf, half the pair's force per leg; J is the leg Jacobian). When a foot is in
+  the air, the motor accelerates the leg (τ = inertia × joint acceleration). The two
+  are never added: adding them would let them cancel and hide a torque that is too big.
+- *Limits:* joint angles 0.05 rad inside the USD limits; |pitch| ≤ 0.6 rad.
+- *No collisions:* the scene is a height profile (ground at 0 m, box top 0.25 m from
+  x = 1.4 m, platform top 0.5 m from x = 2.0 m), with each step a steep smooth curve
+  (95.8% up at its edge) so the solver can use gradients. Every collision shape of the
+  robot is a circle in the side view: the trunk box (a chain of 7 circles as tall as
+  the box plus its two bottom corners), both head shapes, the hip motors, the middle of
+  each thigh, the knees, and the middle of each calf. Each circle stays 1 cm clear of
+  the scene, a swinging foot 3 cm, and the head 2.5 cm (the soft motors let the body
+  sag 1–2 cm below the plan, see the MuJoCo check). Feet and knees in the air are also
+  checked halfway between nodes, so a fast leg cannot cut a corner between two nodes.
+  Just before touch-down, a foot is already above the box top and over it, so it lands
+  from above.
+- *Start:* standing still in the default joint pose with all feet on the ground, the
+  base 0.45 m behind the box front face (the middle of `JUMP1_START_DISTANCE`).
+- *End:* standing still and balanced (no speed and no acceleration) with all feet on
+  the box top, at least 7.2 cm (5 cm + foot radius) inside its edges. The final pose is
+  free. *Why:* in the default pose, with its rear feet that close to the box's front
+  edge, the robot's head would reach 8 cm past the platform face. So it has to stand a
+  little differently. The cost keeps the final pose close to the default one.
+
+**Cost.** Low effort, smooth motion and a natural final stance, each term summed over
+the time steps (dt = step length):
+- forces: Σ dt (f / mg)²
+- force changes while the contacts stay the same: 10⁻³ Σ (Δf / mg)² / dt
+- joint speed and acceleration: 10⁻³ Σ dt q̇² and 10⁻⁶ Σ dt q̈²
+- pitch rate: 10⁻² Σ dt θ̇²
+- final pose: (q_end − q_default)²
+
+**Solver.** CasADi `Opti` with IPOPT (an interior-point solver for nonlinear
+problems), in two stages. The first stage uses softened box edges, and the second
+stage, the real edges, starts from the first answer. Together they take about 220
+iterations and 30 s. The problem is not convex, so another setting can land in another
+(worse) answer. The script therefore prints the physics check below after every solve.
+
+**Three checks, and what each one proves.**
+
+| Check | Runs a physics simulation? | What it proves |
+| --- | --- | --- |
+| Physics check (`physics_check.py`) | no | the plan obeys the planner's own model exactly: forces inside the friction cone, torques inside the motor curve, no part inside the scene |
+| Replay with the real Go2 (`mujoco_replay.py`) | no, poses are only drawn | the planned poses fit the real 3D robot (feet on their surfaces, nothing inside the scene) |
+| MuJoCo physics (`mujoco_sim.py`) | **yes**: gravity, contacts, all 17 links, the project's joint control | a real robot driven by joint targets can do the jump, and how closely it follows the plan |
+
+Only the last one shows the jump is physically possible. The first two show the plan
+is self-consistent and fits the robot.
+
+**Independent physics check (`physics_check.py`).** It does not reuse the
+optimizer's shortcuts. It uses the exact rectangles of the ground, box and platform,
+5 moments inside every time step, and every collision shape (trunk outline, head, hip
+motors, the whole thigh and calf), and compares the motors with the DC-motor curve and
+the forces with the friction cone. For the released jump:
+
+| Check | Result |
+| --- | --- |
+| Robot inside the ground, box or platform | never (closest: a 2 mm gap) |
+| DC-motor torque-speed curve | 90% used at most (the planned margin) |
+| Fastest joint | 20.0 rad/s (limit 30) |
+| Friction | 80% of the cone at most (the planned margin) |
+
+**From plan to reference.** The joint angles come straight out of the optimizer,
+which already keeps them consistent with the foot positions. So no separate inverse
+kinematics (IK) solve is needed. `reference.py` copies the front leg to FL/FR and the
+rear leg to RL/RR, keeps the hip (sideways) joints at their default angles, resamples
+everything every 0.02 s (the policy rate; the last sample is the end of the plan, less than
+0.02 s after the one before), turns the pitch into a quaternion, and
+marks each foot's contact. `leg_ik` is the exact inverse of the leg geometry and is
+used in the tests.
+
+**Results (ground → box, nominal box placement).**
+
+| Quantity | Value |
+| --- | --- |
+| Total jump time | 1.04 s (54 reference samples at 50 Hz) |
+| Crouch before the push | center of mass 0.30 m → 0.22 m |
+| Take-off speed (center of mass) | 1.60 m/s forward, 1.39 m/s up |
+| Landing speed | 0.50 m/s downward |
+| Largest nose-up pitch | 34° at take-off (the 0.6 rad limit) |
+| Peak ground force | 221 N on the rear pair, 164 N on the front pair (robot weight 147 N) |
+| Peak motor torque | 21.1 N m (rear thigh, catching the landing) |
+| Landed feet | front at x = 1.83 m, rear at x = 1.47 m (box top 1.40–2.00 m) |
+| Final stance | base at (1.64, 0.56) m, pitched 5° nose-up; head front 1.2 cm before the platform face |
+
+What this means:
+- The jump uses all the friction, all the nose-up pitch and all the motor margin it is
+  allowed (90% of the torque-speed curve, reached while catching the landing).
+- It pushes long and deep (0.36 s, 8 cm crouch) rather than short and hard. The DC
+  motor loses torque as it spins faster, so a slower push gives more lift.
+- There is little room on the box. The rear feet land 7.2 cm inside its front edge,
+  and the robot stands with its head just short of the platform face. Errors in where
+  the box ends up matter, which is what study 5.1 measures.
+
+![Foot paths, side view](figures/jump_ground_to_box_foot_paths.png)
+
+*Foot paths over the box. Blue: front feet. Orange: rear feet. Open circle: lift-off.
+Filled circle: touch-down. Dotted: center of mass. Gray: the robot drawn with its real
+collision shapes (trunk box, head, hip motors, legs) at the start, at the top of the
+flight and at the end.*
+
+![Foot motion over time](figures/jump_ground_to_box_foot_timeline.png)
+
+*Foot height, forward position and contacts over time. Gray bands are the phases.
+Left and right feet overlap because they move together in the side-view plan.*
+
+![All four feet in 3D](figures/jump_ground_to_box_feet_3d.png)
+
+![Trunk, forces, torques and joints](figures/jump_ground_to_box_jump_dynamics.png)
+
+*Top: center of mass height, pitch, joint angles with the calf limits. Bottom: ground
+forces on each pair (solid: vertical, dashed: forward), motor torques, and every
+motor's torque against its speed. The gray area there is what the DC motor can
+deliver, and every planned point lies inside it.*
+
+The script also saves an animation of the jump (`jump_animation.gif`, or an MP4
+video with `--video`) in `outputs/jump_to/ground_to_box/`, which is not in git.
+
+**Using the reference in the jump policy (4.4).**
+- *Load it:* `JumpReference.load(REFERENCE_FILES["ground_to_box"])` (from
+  `go2_box_climb.common.formats`).
+- *What is inside* (54 samples, one every 0.02 s = `POLICY_DT`, the last step shorter, from 0 to 1.04 s, env frame):
+
+  | Field | Shape | Meaning |
+  | --- | --- | --- |
+  | `t` | (54,) | time [s] |
+  | `base_pos` | (54, 3) | base position [m]: starts at (0.95, 0, 0.32), ends at (1.64, 0, 0.56) |
+  | `base_quat` | (54, 4) | base orientation (x, y, z, w); pitch only |
+  | `joint_pos` | (54, 12) | joint angles [rad] in `JOINT_NAMES` order; hips stay at their default angles |
+  | `foot_contact` | (54, 4) | FL, FR, RL, RR touching a surface |
+
+- *Timeline:* samples 0–18 all feet down; front feet leave at sample 19 (0.38 s), rear
+  feet at sample 22 (0.44 s); all four land on the box at sample 32 (0.64 s); standing
+  still at the end.
+- *The final pose is not the default pose:* the robot ends with its head just short of
+  the platform face (thighs 0.84 / 0.84 rad, calves −1.45 / −1.66 rad, front / rear).
+  A success check should not require the default pose.
+- *Scene for this reference:* box at the push target (`BOX_TARGET_POS`: flush,
+  centered, square), robot standing in `DEFAULT_JOINT_POS` with its base 0.45 m
+  behind the box front face, facing +x. The training environment can randomize around
+  this with the ranges in `constants.py` (start distance, yaw, box placement).
+- *Why a policy is needed, not a replay:* the motors are position-controlled with a
+  soft spring (Kp = 25 N m/rad). Making the planned torques (up to 21 N m) needs the
+  joint target to lead the actual angle by up to 0.85 rad. The MuJoCo check below
+  confirms this: sending `joint_pos` as targets, the robot never moves forward. Even
+  with the planned torques added, it falls short without feedback. With feedback on
+  the trunk it lands. The policy has to learn that feedback.
+- *What the policy must cope with:* in MuJoCo the planned jump with feedback still lands
+  with foot friction 1.0 and 1.2 and with the trunk mass 5% off. It fails with foot
+  friction 0.4, 0.6 and 0.8, and with the trunk mass 10% off. These limits belong to this
+  simple controller; a trained policy can do better.
+- *Not in the file:* the planned forces and torques. They are shown in the dynamics
+  figure above, and saved with the full plan in `outputs/jump_to/ground_to_box/solution.pkl`.
+
+**Replay with the real Isaac Sim Go2 (no physics).** To see the plan on the real
+robot without a GPU, it is drawn in MuJoCo as a pure *kinematic replay*. No physics is
+run: no time stepping, no motors, no controller. At every frame the robot is put in the
+planned pose (base position, pitch, and the 12 joint angles), MuJoCo only computes
+where each link is (forward kinematics), and the robot is drawn with its **real visual
+meshes from the Isaac Sim Go2 USD**. That is 33 colored parts with about 400,000
+triangles, exported once into `~/.cache/go2_box_climb/go2_visual_meshes/`. The box and
+platform come from `constants.py`. A dotted trail follows each foot (blue front, orange
+rear).
+
+The replay also checks the plan in 3D with the real robot:
+
+| 3D check | Result |
+| --- | --- |
+| Stance feet on their surface | within 0.6 mm |
+| Closest robot collision shape (USD) to the ground, box or platform | 0.9 cm (front calf passing the box edge at landing) |
+
+This check found the hip-angle error described above. Before that fix, the 3D robot's
+stance feet were 11 mm off.
+
+Videos: `outputs/jump_to/ground_to_box/replay_side.mp4` and `replay_three_quarter.mp4`
+(H.264, 3× slow motion; not in git).
+
+**Check in a second simulator: MuJoCo.** Isaac Sim needs an NVIDIA GPU, so the plan
+is also tested in MuJoCo (a free physics engine that runs on a laptop). To compare
+like with like:
+- *Same robot:* the MuJoCo Go2 is built automatically from the same USD Isaac Sim
+  loads: every link's mass, center of mass and inertia, every joint's position, axis
+  and limits, and every collision shape. The box and the platform come from
+  `constants.py`. The physics step is 0.005 s.
+- *Same motors:* every 0.02 s a controller picks 12 joint targets. Every 0.005 s the
+  motors apply τ = 25 (target − q) − 0.5 q̇, clipped by Isaac Lab's DC-motor curve.
+- *Same contact rules:* no collisions between the robot's own parts (as in Isaac). The
+  friction of every contact is the product of the two surfaces, as in Isaac: foot × 1.0 on
+  the ground, foot × 0.5 on the box, 0.5 between box and ground. Friction uses an
+  elliptic cone with `impratio` 100, so feet stick as in PhysX. MuJoCo's default
+  contacts let the feet slowly creep sideways.
+- *Same success rules:* the shared jump rules in `constants.py`. The attempt fails if
+  the trunk or head touches anything, or if the body tilts past 60°. It succeeds when,
+  during the last 1.0 s of the 3.0 s attempt, all feet are on the box top, the body is
+  upright (< 20°) and nearly still (< 0.2 m/s).
+- *Check that the two simulators agree:* holding the default pose, the MuJoCo Go2
+  settles at 0.279 m. The Isaac Sim Go2 settles at about 0.28 m (4.1).
+
+Three controllers turn the plan into joint targets. All of them only output targets,
+like a policy:
+
+| Controller | Joint target | Result in MuJoCo |
+| --- | --- | --- |
+| replay | the planned joint angle | **fails**: too weak to move forward; kicks its rear up, tips nose-first, and the head hits the ground at 0.84 s |
+| feedforward | planned angle + (planned torque + 0.5 × planned joint speed) / 25 | **fails**: the front feet reach the box, but the rear feet come up short of its edge and the trunk hits the box at 0.81 s |
+| feedback | as feedforward, but while feet are down the planned ground forces are corrected from the measured center of mass and pitch (spring-damper, stiffness 100 s⁻², damping 20 s⁻¹), kept in the friction cone, and turned into torques for all 3 joints of each leg with the foot's 3D Jacobian | **succeeds**: lands and settles on the box |
+
+With feedback, the simulated trunk stays within 3.2 cm (forward), 2.3 cm (height) and
+5.5° (pitch) of the plan for the whole jump. The joints are typically within 0.025 rad
+(median; 0.33 rad at worst, briefly), and the feet within 7 cm of their planned paths
+while swinging. The trunk ends within 0.1 cm of the planned stance, but the feet slide
+forward and end 1.4 cm (front) and 2.1 cm (rear) from their planned spots. The box moves
+0.02 cm. The touch-down is not clean: the plan brings the feet down at 3.1 m/s and does
+not model the impact, so in simulation they bounce and slip before they hold. The motors stay inside the DC-motor curve. The 3D Jacobian matters: it gives the hip (sideways)
+joints the torque they need. Without it, the legs splay out by 0.1 rad and the body
+sags 2.5 cm, which is something the side-view plan cannot see.
+
+![The plan in MuJoCo](figures/jump_ground_to_box_mujoco_comparison.png)
+
+*The plan (dashed) against MuJoCo with each controller: trunk path (an X marks where a
+run failed), forward position, height and pitch over time, and the feedback run's
+motor torques against the DC-motor limit.*
+
+![The jump under full physics in MuJoCo](figures/jump_ground_to_box_mujoco_frames.png)
+
+*The feedback run under full physics (gravity, contacts, joint control), drawn with the
+real Isaac Sim Go2: standing, crouched, take-off, flight over the box edge, landing,
+and settled on the box. Faint dots: planned foot paths. Solid dots: simulated foot
+paths (blue front feet, orange rear feet).*
+
+The simulation videos (`outputs/jump_to/ground_to_box/mujoco_<controller>.mp4`, not in
+git) draw the robot with its real Isaac Sim meshes. The meshes are visual only (no mass,
+no collisions), so the physics is unchanged: same mass, inertia and standing height. The
+planned foot paths are faint dots and the simulated ones solid dots.
+
+MuJoCo is not PhysX: contacts and joint solvers differ, so this check does not replace
+the test in Isaac Sim. It uses the same robot, motors and rules. The two
+engines have only been compared on the standing height, so the jump itself still has to
+be tested in Isaac Sim.
+
+**Edge-clearance version of jump 1.** In Isaac Sim the tracking policy lands about 2 cm
+closer to the box edge than planned, and a rear calf brushes the edge (4.4). This version
+of the plan leaves more room there and at the platform. It uses the same model, motors and
+friction, with eight more limits (`EDGE_CLEARANCE_SETTINGS` in `optimizer.py`):
+
+| Limit | Value | Why |
+| --- | --- | --- |
+| Rear calf surface to the box's near top edge, flight and landing | ≥ 5 cm | the calf touch |
+| Head surface to the platform face, box flush (the tightest case) | ≥ 3 cm | head contact counts as a fall |
+| Rear feet inside the near edge | ≥ 12 cm | room for the policy's landing error |
+| Pitch around and after touch-down | ≤ 0.1 rad | a nose-down landing pulls the rear legs back toward the edge |
+| Front feet and front calves to that edge, in the air | ≥ 10 cm | the soft motors lag behind the leg swing; with less, the front feet clip the edge |
+| Rear feet to that edge, in the air | ≥ 8.5 cm | the same |
+| Motor curve used to swing a leg in the air | ≤ 50% (others 90%) | the soft motors can follow the swing |
+| Base height in the crouch | ≥ 0.17 m | keeps the belly off the ground |
+
+Plan values (exact shapes, 10 moments per step; the saved 50 Hz file agrees):
+
+| Quantity | Original | Edge-clearance |
+| --- | --- | --- |
+| Rear calf surface to the box edge, flight / landing | 1.6 / 1.0 cm | 6.1 / 5.2 cm |
+| The same to the calf's center line, 50 Hz file (the measure in 4.4) | 3.0 / 2.6 cm | 7.3 / 6.7 cm |
+| Head to the platform face, box flush | 1.2 cm | 3.2 cm |
+| Rear feet inside the near edge | 7.2 cm | 12.0 cm |
+| Feet's downward speed at touch-down | 3.1 m/s | 2.2 m/s |
+| Take-off speed, forward / up | 1.60 / 1.39 m/s | 1.40 / 1.87 m/s |
+| Peak motor torque | 21.1 N m | 18.1 N m |
+| Lowest base height in the crouch | 0.24 m | 0.17 m |
+| Jump time, samples | 1.04 s, 54 | 1.11 s, 57 |
+| Feet leave (front / rear) and land, sample times | 0.38 / 0.44, 0.64 s | 0.48 / 0.54, 0.82 s |
+
+*Box gap in MuJoCo.* The jump environment places the box 0–0.15 m from the platform
+(`BOX_GAP_RANGE`). The MuJoCo scene uses the middle, 0.075 m (`--gap` changes it). The jump
+moves with the box, as in 4.4 (`place_on_box`). The plan itself is made for a flush box, so
+the head has room at every gap.
+
+MuJoCo with the feedback controller (new version). Distances are the smallest of the whole
+run from the surface to the box's near top edge. "Touches" means anything but a foot on the
+box top or the ground:
+
+| Case (gap 0.075 m unless given) | Lands | Front feet | Rear feet | Rear calf | Head to platform | Touches | Slip, front / rear feet |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Gap 0 | yes | 5.2 cm | 4.8 cm | 2.7 cm | 4.0 cm | none | 8.9 / 3.3 cm |
+| Gap 0.075 m | yes | 5.2 cm | 4.8 cm | 2.7 cm | 11.4 cm | none | 8.9 / 3.3 cm |
+| Gap 0.15 m | yes | 5.2 cm | 4.8 cm | 2.7 cm | 18.9 cm | none | 8.9 / 3.3 cm |
+| Landing 2 cm closer to the edge | yes | 5.3 cm | 2.9 cm | 1.8 cm | 13.4 cm | none | 8.9 / 3.3 cm |
+| Landing 2 cm farther in, gap 0 | yes | 4.9 cm | 5.1 cm | 3.6 cm | 2.0 cm | none | 8.9 / 3.3 cm |
+| Foot friction 0.8 | yes | 5.5 cm | 4.8 cm | 2.1 cm | 9.0 cm | none | 20.2 / 14.7 cm |
+| Foot friction 1.2 | yes | 5.0 cm | 4.4 cm | 2.6 cm | 11.8 cm | none | 7.2 / 1.9 cm |
+| Trunk mass −5% | yes | 4.7 cm | 3.1 cm | 2.3 cm | 6.9 cm | rear calves touch the box top, 0.83 s | 15.1 / 8.3 cm |
+| Trunk mass +5% | yes | 5.8 cm | 4.4 cm | 2.3 cm | 14.5 cm | none | 6.4 / 1.8 cm |
+| Trunk mass −10% | yes | 3.2 cm | 0.4 cm | none left | 4.0 cm | rear calves touch the box | 23.5 / 13.0 cm |
+| Trunk mass +10% | yes | 6.1 cm | 1.5 cm | 1.2 cm | 17.9 cm | none | 4.7 / 1.7 cm |
+| Foot friction 0.6 or 0.4 | no | – | – | – | – | – | – |
+
+The original plan in the same simulation: 0.1 cm between rear calf and edge in the nominal
+case, 25 ms of calf contact when it lands 2 cm closer, slip 6.1 / 8.3 cm.
+
+What this means:
+- Nothing touches the box's edge in the nominal case, or with the landing 2 cm off. The
+  simulated robot keeps about half of the planned room, because the soft motors make it sag
+  and lag behind. A larger calf margin (6.5–8 cm) made the jump fail more often.
+- With foot friction 0.6 or less the jump fails. The plan still lands at the friction
+  limit, as the original does, and nothing in it was changed to reduce slip.
+- Costs: a higher, longer jump with a deeper crouch, and the front feet slip more while
+  landing (8.9 cm against 6.1 cm in the original; the rear feet less, 3.3 against 8.3 cm).
+- The policy has to be retrained (or at least evaluated) on this reference. It has not
+  been run in Isaac Sim.
+
+![Edge-clearance jump: foot paths](figures/jump_ground_to_box_edge_clearance_foot_paths.png)
+
+![Edge-clearance jump: trunk, forces, torques and joints](figures/jump_ground_to_box_edge_clearance_jump_dynamics.png)
+
+![Edge-clearance jump in MuJoCo, box 0.075 m from the platform](figures/jump_ground_to_box_edge_clearance_mujoco_comparison.png)
+
+**Using the edge-clearance reference for RL (4.4).**
+- *Select it:* pass `--reference references/jump_ground_to_box_edge_clearance.npz` to
+  `train.py`, `eval.py` and `play.py`. Without it the scripts load `REFERENCE_FILES`
+  (`common/formats.py`), which still points to the original.
+- *Same format as the original:* 57 samples, one every 0.02 s (the last step is 0.007 s),
+  from 0 to 1.107 s.
+- *Contacts:* all feet down for samples 0–23, rear feet only 24–26 (from 0.48 s), no feet
+  27–40 (from 0.54 s), all feet on the box from sample 41 (0.82 s).
+- *Base:* from (0.95, 0, 0.318) to (1.623, 0, 0.559) m, starting in the default pose, 0.45 m
+  behind the box. Lowest in the crouch: 0.17 m.
+- *Joints at the landing sample* (front / rear): thigh 0.29 / −0.18, calf −1.62 / −1.03 rad.
+  *Final pose:* thigh 0.824 / 0.601, calf −1.462 / −1.627 rad. The front legs therefore
+  sweep back 0.5 rad after landing (0.8 rad in the original).
+- *Box gap:* planned for a flush box (gap 0). Place it relative to the box, as 4.4 does.
+- *Known limits* (MuJoCo, simple controller): front feet slip 8.9 cm at landing, it fails at
+  foot friction 0.6 and below, and the rear calves touch the box when the trunk is 5–10%
+  lighter. To be checked in Isaac Sim: calf touch rate, foot slip and success rate.
+
+**Jump 2 (box → platform).** The robot stands on the box in jump 1's final pose and jumps
+onto the 0.5 m platform. It lands with all four feet on the platform, the rear feet 22 cm in
+from the edge, and ends standing. Released as `references/jump_box_to_platform.npz`.
+Jump 2 starts exactly where jump 1 ends (`jump1_end_pose`, read from
+`references/jump_ground_to_box_edge_clearance.npz`). That start pose moves with the box, and
+jump 1 itself is unchanged: it is also placed relative to the box. The platform never moves,
+so the gap between box and platform decides how far and how fast jump 2 must be.
+
+*Goal.* Land on the platform normally, without a bounce, with room between every robot part
+and the platform edge (the rear calves above all, as in jump 1). In MuJoCo every touch other
+than a foot standing on a flat top is recorded, named ("RL_calf on the platform edge") and
+marked in the videos. A touch is explained, not just counted as a failure.
+
+*Where the box stands: its back face 6 cm before the platform face* (box center at
+x = 1.64 m instead of 1.70 m; `JUMP2_BOX_GAP` in `optimizer.py`). This was found with the
+box-position study (`box_gap.py`, `scripts/jump/box_gap_study.py`). For every gap, jump 2 is
+planned again with the settings below, measured in the plan, and run in MuJoCo under 5 cases:
+nominal, trunk mass −5% and +5%, the robot starting 2 cm closer to the platform, and foot
+friction 0.8. In the plan the gap is treated as filled up to the box top: every robot part
+then stays above box height there, which can only be more careful. The feet may stand only on
+the real box, and the MuJoCo check uses the real gap.
+
+![Jump 2: clearances and MuJoCo results for each box gap](figures/jump_box_to_platform_box_gap_study.png)
+
+*Left: the smallest distance to an edge or face in the plan (solid), and between the head and
+the platform in MuJoCo (dashed: nominal; dotted: the worst of the 5 cases). Right: each MuJoCo
+case. A bounce means a foot that has landed on the platform is off it again for more than
+50 ms. The shaded band is the chosen gap.*
+
+| Gap | Take-off speed up (plan) | Rear calf top speed (plan) | MuJoCo: lands without a bounce (of 5) | What goes wrong |
+| --- | --- | --- | --- | --- |
+| 0 cm (flush) | – | – | – | no plan: the head has no room beside the platform face in the crouch |
+| 2.5 cm | 1.87 m/s | 23.9 rad/s | 0 | the head hits the platform face |
+| 4 cm | 1.88 m/s | 22.9 rad/s | 4 | trunk +5% bounces (415 ms) |
+| 5 cm | 1.91 m/s | 23.1 rad/s | 4 | trunk +5% bounces (405 ms) |
+| **6 cm** | **1.92 m/s** | **23.3 rad/s** | **5** | **none; some calf touches (below)** |
+| 7 cm | 1.94 m/s | 23.5 rad/s | 2 | 3 cases bounce (115–420 ms) |
+| 8 cm | 1.97 m/s | 24.1 rad/s | 0 | every case bounces (105–165 ms) |
+| 10 cm | 2.00 m/s | 24.6 rad/s | 0 | nominal bounces (375 ms); the other 4 fail |
+| 12.5 / 15 cm | 2.04 / 2.07 m/s | 25.2 / 25.7 rad/s | 0 | lands short, the head hits the platform top |
+
+What this means:
+- *Why a far box bounces.* The farther the platform, the faster the robot must leave the box,
+  and the faster the rear calf motors must turn while pushing. A motor gives less torque the
+  faster it turns (the DC-motor curve, 4.0). At 10 cm the rear calf motors in MuJoCo sit at
+  that limit for most of the push. The robot leaves about 0.2 m/s too slowly and flies about
+  5 cm lower than planned. Its front feet land about 0.1 s early and 24 cm short, and the
+  "bounce" is the robot stepping its feet forward. The same plan with 15–20% stronger motors
+  lands on time, which confirms the cause.
+- *Why a close box hits the head.* While the robot crouches on the box, its head is beside
+  the platform face, under the top edge. With less than about 4 cm of gap there is no room.
+- *6 cm is the only gap where all 5 cases land without a bounce.* The push is slow enough for
+  the motors to follow, so MuJoCo lands on time, where the plan says. The box may stand
+  ±1.25 cm off this spot (tested below).
+- *Not decided here:* where the box should stand is a shared contract (`BOX_TARGET_POS` and
+  `BOX_GAP_RANGE` in `common/constants.py`, now flush and 0–15 cm). 6 cm is a proposal:
+  changing it needs the team leader's approval, the push skill (4.5) to aim for it, and the
+  jump policies (4.4) to train around it.
+
+*Planner settings* (`BOX_TO_PLATFORM_SETTINGS`): jump 1's edge-clearance settings, plus:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Rear feet inside the platform edge after landing | ≥ 22 cm | the whole rear leg lands on the top, not on the edge |
+| Rear feet / rear calves to the platform edge, in the air | ≥ 15 cm / ≥ 9 cm | the soft motors lag behind the leg swing; this keeps the calves off the edge |
+| Head height above the scene outline | ≥ 6 cm | with less, the head hits the platform edge in MuJoCo when the trunk is 5% lighter |
+| Knees above their feet while landing | ≥ 13 cm | no calf lies flat on the top or swings back to the edge when the legs give way |
+| Friction used while pushing | ≤ 70% | the feet slip little on the box |
+| Landing phase | ≥ 0.6 s | slower braking, so the robot does not tip forward onto its head |
+
+The head limit is a height margin over the smoothed step outline the planner uses, not a
+distance to the platform face. In the crouch the head still passes 2.5 cm in front of the
+platform face, below its top edge (3.4 cm in MuJoCo).
+
+*The plan at 6 cm.*
+
+![Jump 2: planned foot paths](figures/jump_box_to_platform_foot_paths.png)
+
+![Jump 2: foot contact timeline](figures/jump_box_to_platform_foot_timeline.png)
+
+![Jump 2: forces, torques and joint speeds](figures/jump_box_to_platform_jump_dynamics.png)
+
+![Jump 2: feet in 3D](figures/jump_box_to_platform_feet_3d.png)
+
+- *Phases:* push 0.50 s (all four feet on the box), rear push 0.07 s (rear feet only),
+  flight 0.28 s, landing 0.60 s; 1.45 s in all.
+- *Take-off* at 0.57 s: 1.58 m/s forward and 1.92 m/s up. Body pitched 34° nose-up.
+  Top of the flight: center of mass 0.88 m high at 0.77 s.
+- *Touch-down* at 0.85 s: front feet 60 cm in from the platform edge, rear feet 22 cm in.
+- *Limits reached:* 90% of the motor torque curve (rear calf up to 21.1 N m, 23.3 rad/s)
+  and 70% of the friction. The independent physics check finds no overlap with the scene.
+- *Room in the plan:* rear legs 13.7 cm from the platform edge; front legs 6.9 cm from the
+  platform edge and 8.8 cm from the box's back edge; head 2.5 cm from the platform face;
+  knees at least 13 cm above their feet while landing.
+
+*Results in MuJoCo* (feedback controller, 11 cases):
+
+| Case | Lands | Feet off the platform after landing | Touch-down (plan 0.85 s) | Touches |
+| --- | --- | --- | --- | --- |
+| nominal | yes | 0 ms | 0.84 s | none |
+| trunk mass −3% / −5% | yes / yes | 0 / 0 ms | 0.86 / 0.84 s | rear calves on the platform top (90 ms) / rear calves on the platform edge (25 ms), then on the top (90 ms) |
+| trunk mass +3% / +5% | yes / yes | 0 / 0 ms | 0.86 / 0.85 s | none / rear calves on the box top while crouching (110 ms) |
+| foot friction 0.8 / 1.2 | yes / yes | 0 / 0 ms | 0.84 / 0.85 s | rear calves on the platform top (about 140 ms) / none |
+| start 2 cm closer / farther | yes / yes | 0 / 0 ms | 0.85 / 0.84 s | none |
+| box 1.25 cm closer / farther | yes / yes | 0 / 0 ms | 0.85 / 0.84 s | none |
+
+Every case lands on time (within 0.02 s of the plan) and no landed foot leaves the platform
+again. After touch-down the body rises at most 2.2 cm more than planned. In
+the nominal run nothing but the feet touches, and the closest parts to the platform's top edge
+are the head (3.4 cm), the front feet (6.3 cm) and the rear calves (7.9 cm).
+
+![Jump 2 in MuJoCo, trunk 5% lighter: the rear calves touch the platform edge](figures/jump_box_to_platform_calf_touch_mujoco.png)
+
+*Trunk 5% lighter, at 0.78 s (6x slower video). The "touches" row marks the calf touches in
+magenta.*
+
+*Why the rear calves touch in some cases:*
+- *Lighter trunk or less friction (−3%, −5%, friction 0.8).* The robot leaves the box tilted
+  further nose-up than planned: at 0.70 s the body is 25–30° nose-up, against 20° in the plan
+  and 22° in the nominal run. With less friction the rear feet slide back about 8 cm on the box
+  during the push, so they cannot give the planned nose-down turn. With a 5% lighter trunk the
+  body keeps turning nose-up in the air (−56°/s), while the nominal run turns nose-down
+  (+85°/s). A body tilted back carries its rear hips lower, so the rear knees cross the edge
+  about 10 cm lower than in the nominal run: at the height of the platform top. The knee (the
+  top of the calf) grazes the edge. Then, while the body levels out, the calves rest on the
+  top for 0.05–0.15 s.
+- *Heavier trunk (+5%).* The body sinks deeper in the crouch on the box, and the rear knees
+  touch the box top for 0.11 s.
+- *Not fixed in the plan:* more room for the rear calves leaves the plan unchanged (that limit
+  is not the one shaping the jump). Landing the rear feet farther in makes every case fail. A
+  gentler push (60% friction) lets the head hit the platform at −5%. These touches come from
+  the robot leaving the box differently from the plan, not from too little room in the plan.
+  The tracking policy (4.4), trained with these disturbances, can react to the actual tilt.
+
+*Limits:* MuJoCo with a simple controller, not Isaac Sim. The head is the tight spot: it passes
+0.3 cm from the platform when the trunk is 5% lighter. To check in Isaac Sim: calf touch rate,
+head clearance and landing without a bounce under the jump environment's randomization.
+
+**How to run.** It needs CasADi, matplotlib and the USD library, plus MuJoCo and a
+video encoder for the MuJoCo check (`pip install casadi matplotlib usd-core mujoco
+imageio-ffmpeg`), but not Isaac Sim. It runs on any computer.
+```bash
+python scripts/jump/plan_jump.py                         # edge-clearance plan, draft + plots to outputs/jump_to/ground_to_box_edge_clearance/
+python scripts/jump/plan_jump.py --version original      # the original plan, to outputs/jump_to/ground_to_box/
+python scripts/jump/plan_jump.py --start-distance 0.40   # another start distance (0.35-0.60 m)
+python scripts/jump/plan_jump.py --figures               # also copy the PNG figures to docs/figures/
+python scripts/jump/plan_jump.py --release               # also write references/jump_ground_to_box_edge_clearance.npz
+python scripts/jump/plan_jump.py --video                 # also write an MP4 animation for phones
+python scripts/jump/replay_mujoco.py                     # draw the plan with the real Isaac Sim Go2 (no physics) + 3D check + videos
+python scripts/jump/replay_mujoco.py --viewer            # also loop it in MuJoCo's 3D window
+python scripts/jump/simulate_mujoco.py                   # run the plan in MuJoCo (3 controllers, box 0.075 m from the platform) + figure + MP4 videos
+python scripts/jump/simulate_mujoco.py --gap 0           # another box-platform gap [m]; --version original for the old plan
+python scripts/jump/simulate_mujoco.py --viewer          # also watch it in MuJoCo's 3D window
+python scripts/jump/plan_jump.py --jump box_to_platform --mujoco   # jump 2 at the 6 cm gap, to outputs/jump_to/box_to_platform/, + MuJoCo cases
+python scripts/jump/plan_jump.py --jump box_to_platform --release  # also write references/jump_box_to_platform.npz (--figures: copy the PNGs)
+python scripts/jump/plan_jump.py --jump box_to_platform --gap 0.05 # jump 2 for another box gap [m]
+python scripts/jump/box_gap_study.py --figures           # jump 2: plan + MuJoCo check for every box gap (~10 min, all cores)
+python -m pytest -q tests/test_jump_to.py                # leg math, scene, physics check, full solves, MuJoCo (~4 min)
+```
+Every planning run prints the physics check. Without Isaac Lab, `robot_params.py`
+reads the Go2 USD from the Isaac Sim 6.0 asset server address that Isaac Lab itself
+uses.
+
+**Code.** `go2_box_climb/skills/jump/to/`:
+- `robot_params.py`: robot numbers from the Go2 USD (geometry, link masses, center
+  of mass, inertia, collision shapes, joint limits).
+- `planar_model.py`: side-view leg math (forward and inverse kinematics, Jacobian,
+  torques, rotations).
+- `optimizer.py`: the jump problem and the solver.
+- `physics_check.py`: the independent physics check.
+- `reference.py`: solution → `JumpReference`.
+- `plots.py`: figures and animation.
+- `mujoco_model.py`: the MuJoCo Go2, box and platform, built from the USD and
+  `constants.py`, plus the export of the real visual meshes.
+- `mujoco_replay.py`: kinematic replay with the real meshes, the 3D check, and the videos.
+- `mujoco_sim.py`: the motor contract, the three controllers, the jump rules and the video.
+- `box_gap.py`: the jump-2 checks and box-position study: edge clearances in the plan; in
+  MuJoCo every touch (named), bounce after landing, and distances to the platform edge.
+
+Also `scripts/jump/plan_jump.py`, `scripts/jump/replay_mujoco.py`,
+`scripts/jump/simulate_mujoco.py`, `scripts/jump/box_gap_study.py` and `tests/test_jump_to.py`.
 
 ### 4.4 Jump policies (TO-guided RL and RL from scratch)
 _Not started._
