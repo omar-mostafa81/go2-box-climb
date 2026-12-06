@@ -56,21 +56,6 @@ Both computers must be on the same network (or VPN). If the client cannot
 connect, check that the firewall on the simulation computer allows ports
 **49100 (TCP)** and **47998 (UDP)**. Only one client can be connected at a time.
 
-## Push skill (MPPI)
-
-Each test scenario (`scripts/push_mppi/scenarios.py`: A–E at the platform, L1–L8 on open
-floor) sets the box start, goal, area, platform and timeout, so only its name is needed:
-
-```bash
-python scripts/push_mppi/run_push.py --scenario A                          # headless, 1 episode
-python scripts/push_mppi/run_push.py --scenario L7 --mode gui --debug_viz  # watch, with markers
-python scripts/push_mppi/run_push.py --scenario B --mode stream --episodes 5
-```
-
-Optional: `--episodes N`, `--seed S`, `--heading_mode always|near`,
-`--path_mode direct|dubins` (dubins is experimental). Details: section 4.5 of the
-[project report](docs/PROJECT_REPORT.md).
-
 ### Recording a video (`--video`)
 
 When you cannot watch live (for example on a cluster), add `--video` to a
@@ -87,6 +72,65 @@ Copy that file to your computer to watch it, for example with
 `scp <user>@<cluster>:<path to repo>/videos/*.mp4 .`. Recording works in
 `scripts/locomotion/play.py` and `play_keyboard.py` so far. Other scripts accept
 the flag but do not record yet.
+
+## Push skill (MPPI)
+
+Each test scenario (`scripts/push_mppi/scenarios.py`: A–E at the platform, L1–L8 on open
+floor) sets the box start, goal, area, platform and timeout, so only its name is needed:
+
+```bash
+python scripts/push_mppi/run_push.py --scenario A                          # headless, 1 episode
+python scripts/push_mppi/run_push.py --scenario L7 --mode gui --debug_viz  # watch, with markers
+python scripts/push_mppi/run_push.py --scenario B --mode stream --episodes 5
+```
+
+Optional: `--episodes N`, `--seed S`, `--heading_mode always|near`,
+`--path_mode direct|dubins` (dubins is experimental). Details: section 4.5 of the
+[project report](docs/PROJECT_REPORT.md).
+
+## Jump learned from scratch
+
+RL only, no reference motion, legs colliding from iteration 0. `policies/jump_from_scratch/double.pt` jumps
+ground → box → platform in one attempt; `downbox.pt` climbs back down by way of the box. Both read 108 inputs and
+trained with commands delayed 0 to 40 ms, random ground and box friction and shoves of up to 1 m/s; the climb's last
+stage adds a cost on each foot's height above its body, which lowered its feet's mean peak height from 0.17 m
+above the body to 0.01 m below it. [Video](docs/jump_from_scratch.mp4): training from
+iteration 0, then both policies in the warehouse, up and back down.
+
+![Success by condition](docs/figures/jump_from_scratch_success.png)
+
+The climb, `double.pt`: 1024 attempts per condition, 95 % intervals; a double counts with one clean leap per jump. The way
+down, `downbox.pt`, succeeds in 100 % of 1024 attempts without delay, 99.8 % at 20 ms, 96.2 % at 40 ms, 76.8 % on slippery
+ground and 74.9 % and 41.1 % under 0.5 and 1 m/s shoves.
+
+Stages run in order, each loading (`--load`) the previous one's last checkpoint; the way down loads 3300.
+Every stage runs `scripts/jump_from_scratch/train.py`.
+
+| Stage | `--jump` | `--variant` | `--seed` | `--max_iterations` | Ends at |
+| --- | --- | --- | --- | --- | --- |
+| Box, hip penalty | `ground_to_box` | `steps_selfcol_hipdev` | 5 | 2401 | 2400 |
+| Clean landing, side-touch cost | `ground_to_box` | `steps_selfcol_hipdev_fch` | 7 | 751 | 3150 |
+| One leap | `ground_to_box` | `steps_selfcol_hipdev_fch_gc` | 7 | 51 | 3200 |
+| Double | `double` | `leap_selfcol` | 7 | 101 | 3300 |
+| Delay | `double` | `leap_selfcol_s2r_hist` | 7 | 401 | 3700 |
+| Friction and shoves | `double` | `leap_drfs_selfcol_s2r_hist` | 7 | 301 | 4000 |
+| Feet low | `double` | `leap_drfs_low25_selfcol_s2r_hist` | 7 | 301 | 4300: `double.pt` |
+| Way down | `downbox` | `safe_selfcol_s2r_hist` | 11 | 201 | 3500 |
+| Stance band | `downbox` | `safe_selfcol_s2r_hist` | 7 | 201 | 3700 |
+| Upright, tilt bar | `downbox` | `dr_safe_upright_selfcol_s2r_hist` | 32 | 101 | 3800: `downbox.pt` |
+
+Delay, way down and stance band add `--delay_schedule 0:0,50:1,150:2`, friction and shoves, feet low and upright
+`--delay_schedule 0:2`. Stance band
+sets `JUMP_STAND_MIN_Z=0.24 JUMP_STAND_MAX_Z=0.34 JUMP_STAND_CALF_MARGIN=0.1`, upright adds `JUMP_STAND_MAX_TILT=8`;
+evaluating `downbox.pt` uses all four.
+
+```bash
+JUMP_SELF_COLLISION=1 python scripts/jump_from_scratch/eval.py --jump double --seed 2026 --condition nominal \
+    --checkpoint policies/jump_from_scratch/double.pt
+JUMP_SELF_COLLISION=1 python scripts/jump_from_scratch/play.py --jump double --checkpoint policies/jump_from_scratch/double.pt
+```
+
+Conditions: `nominal`, `delay_1`, `delay_2`, `fric_low`, `push_0.5`, `push_1.0`, `start_side`.
 
 ## Repository layout
 
