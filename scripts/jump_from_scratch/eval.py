@@ -1,7 +1,7 @@
 """Success rate of a from-scratch policy over --rounds x --num_envs attempts, each robot's first attempt counted.
 
 The policy acts with its mean action from full-range random starts, reseeded with --seed. A double counts with one clean
-leap per jump (leap_successes: no foot on the box side, the platform face, or back on the box). Writes, beside the checkpoint,
+leap per jump (leap_successes: no foot on the box side, the platform face, or back on the box). Writes, under logs/jump_from_scratch/
 eval/<model>_<jump>_<condition>_<time>_trials.csv (the shared trial log), _jumps.csv (outcome and events) and _summary.json.
 
     JUMP_SELF_COLLISION=1 python scripts/jump_from_scratch/eval.py --jump double --seed 2026 --condition nominal \
@@ -14,7 +14,7 @@ import csv
 from go2_box_climb.utils.launch import add_launch_args, close_app, launch
 
 parser = argparse.ArgumentParser(description="Evaluate the from-scratch jump policy (success rate).")
-parser.add_argument("--jump", choices=("double", "downbox"), required=True)
+parser.add_argument("--jump", choices=("ground_to_box", "double", "downbox"), required=True)
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--num_envs", type=int, default=256)
 parser.add_argument("--rounds", type=int, default=4)
@@ -38,7 +38,7 @@ from isaaclab_tasks.utils.hydra import resolve_presets  # noqa: E402
 from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
 from go2_box_climb.common.formats import append_trial_log  # noqa: E402
-from go2_box_climb.envs.jump_from_scratch.agents import JumpScratchPPORunnerCfg  # noqa: E402
+from go2_box_climb.envs.jump_from_scratch.agents import JumpScratchPPORunnerCfg, reads_history  # noqa: E402
 from go2_box_climb.envs.jump_from_scratch.scratch_env_cfg import COMMAND, JumpScratchEnvCfg, apply_condition  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_scratch.checks import EVENTS  # noqa: E402
 
@@ -58,7 +58,7 @@ def main():
     env_cfg = JumpScratchEnvCfg().configure(args.jump).eval_mode()
     env_cfg = resolve_presets(env_cfg)
     apply_condition(env_cfg, args.condition)
-    env_cfg.actions.joint_pos.hist = True  # both released policies read the 48 history inputs
+    env_cfg.actions.joint_pos.hist = reads_history(args.checkpoint)  # 108 inputs (double.pt, downbox.pt) or 54 (jump1.pt)
     env_cfg.scene.num_envs, env_cfg.sim.device, env_cfg.seed = args.num_envs, args.device, args.seed
     env = RslRlVecEnvWrapper(ManagerBasedRLEnv(cfg=env_cfg))
     u = env.unwrapped
@@ -70,7 +70,7 @@ def main():
     torch.manual_seed(args.seed)  # the same start conditions for every checkpoint
     runner.load(args.checkpoint)
     policy = runner.get_inference_policy(device=dev)
-    out_dir = Path(args.checkpoint).parent / "eval"
+    out_dir = Path("logs") / "jump_from_scratch" / "eval"  # run output stays in the ignored logs/
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = out_dir / f"{Path(args.checkpoint).stem}_{args.jump}_{args.condition}_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
     outcomes = [o for o in OUTCOMES if o in tm.active_terms]

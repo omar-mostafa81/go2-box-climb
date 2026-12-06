@@ -29,7 +29,7 @@ OTHER_LINKS = ("base", "Head_upper", "Head_lower") + tuple(
     f"{leg}_{part}" for part in ("hip", "thigh", "calf") for leg in ("FL", "FR", "RL", "RR")
 )
 DOWN_TARGET_AHEAD = 0.5  # [m] the way down ends on the ground this far beyond the box
-# the way down's stand bar (README.md), read at import: base height band [m], calves off their straight limit [rad], tilt [deg]
+# the way down's stand bar (policies/jump_from_scratch/README.md), read at import: base height band [m], calves off their straight limit [rad], tilt [deg]
 STAND_MIN_Z = float(os.environ.get("JUMP_STAND_MIN_Z", "0.22"))
 STAND_MAX_Z = float(os.environ.get("JUMP_STAND_MAX_Z", "0"))
 CALF_MARGIN = float(os.environ.get("JUMP_STAND_CALF_MARGIN", "0"))

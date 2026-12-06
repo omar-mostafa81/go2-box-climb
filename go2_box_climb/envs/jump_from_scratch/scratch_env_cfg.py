@@ -2,7 +2,7 @@
 
 Tasks (configure): ground_to_box is jump 1 alone (54 inputs), double jumps ground, box, platform and downbox goes back down
 by way of the box (60 inputs, 108 with _hist). Training variants (apply_variant) and evaluation conditions (CONDITIONS) are
-the ones README.md "Jump learned from scratch" uses.
+the ones policies/jump_from_scratch/README.md uses.
 """
 
 import os
@@ -176,7 +176,7 @@ def apply_variant(env_cfg: "JumpScratchEnvCfg", variant: str) -> None:
     suffixes = set(words[len(base.split("_")):])
     low = [s for s in suffixes if re.fullmatch(r"low\d+", s)]
     if VARIANT_TASK.get(base) != env_cfg.commands.jump_start.jump or not suffixes - set(low) <= SUFFIXES or len(low) > 1:
-        raise ValueError(f"Variant {variant!r} is not one of --jump {env_cfg.commands.jump_start.jump}'s: README.md lists them")
+        raise ValueError(f"Variant {variant!r} is not one of --jump {env_cfg.commands.jump_start.jump}'s: policies/jump_from_scratch/README.md lists them")
     cmd, rewards, terms = env_cfg.commands.jump_start, env_cfg.rewards, env_cfg.terminations
     if "s2r" in suffixes:
         cmd.obs_noise, cmd.pose_bias, cmd.gains_range = True, True, S2R_GAINS
@@ -263,7 +263,7 @@ class JumpScratchEnvCfg(ManagerBasedRLEnvCfg):
         self.viewer.lookat = (0.4, 0.0, 0.3)
 
     def configure(self, task: str) -> "JumpScratchEnvCfg":
-        """The task's attempt length, contact sensors and spoils (README.md)."""
+        """The task's attempt length, contact sensors and spoils (policies/jump_from_scratch/README.md)."""
         if task not in TASKS:
             raise ValueError(f"Unknown task {task!r}; expected one of {TASKS}")
         self.commands.jump_start.jump = task

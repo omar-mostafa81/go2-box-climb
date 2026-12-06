@@ -8,7 +8,7 @@ import argparse
 from go2_box_climb.utils.launch import add_launch_args, close_app, launch
 
 parser = argparse.ArgumentParser(description="Play the from-scratch jump policy.")
-parser.add_argument("--jump", choices=("double", "downbox"), required=True)
+parser.add_argument("--jump", choices=("ground_to_box", "double", "downbox"), required=True)
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--num_envs", type=int, default=16)
 parser.add_argument("--seed", type=int, default=7)
@@ -27,7 +27,7 @@ from isaaclab_tasks.utils.hydra import resolve_presets  # noqa: E402
 from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
 from go2_box_climb.common import constants as C  # noqa: E402
-from go2_box_climb.envs.jump_from_scratch.agents import JumpScratchPPORunnerCfg  # noqa: E402
+from go2_box_climb.envs.jump_from_scratch.agents import JumpScratchPPORunnerCfg, reads_history  # noqa: E402
 from go2_box_climb.envs.jump_from_scratch.scratch_env_cfg import JumpScratchEnvCfg  # noqa: E402
 
 
@@ -36,7 +36,7 @@ def main():
     env_cfg.play_mode()
     env_cfg.eval_mode()
     env_cfg = resolve_presets(env_cfg)
-    env_cfg.actions.joint_pos.hist = True  # both released policies read the 48 history inputs
+    env_cfg.actions.joint_pos.hist = reads_history(args.checkpoint)  # 108 inputs (double.pt, downbox.pt) or 54 (jump1.pt)
     env_cfg.scene.num_envs, env_cfg.sim.device, env_cfg.seed = args.num_envs, args.device, args.seed
     env = RslRlVecEnvWrapper(ManagerBasedRLEnv(cfg=env_cfg))
     u = env.unwrapped

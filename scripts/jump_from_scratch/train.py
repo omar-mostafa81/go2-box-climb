@@ -1,4 +1,4 @@
-"""Train one stage of the from-scratch jump with PPO (rsl_rl); README.md "Jump learned from scratch" lists the stages.
+"""Train one stage of the from-scratch jump with PPO (rsl_rl); policies/jump_from_scratch/README.md lists the stages.
 
     python scripts/jump_from_scratch/train.py --jump double --variant leap_selfcol --seed 7 --max_iterations 101 \
         --load <stage 3 run>/model_3200.pt

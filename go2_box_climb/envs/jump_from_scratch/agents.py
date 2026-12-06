@@ -38,3 +38,10 @@ class JumpScratchPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         max_grad_norm=1.0,
         symmetry_cfg=RslRlSymmetryCfg(use_data_augmentation=True, data_augmentation_func=augment_with_mirror),
     )
+
+
+def reads_history(checkpoint: str) -> bool:
+    """Whether a policy reads the 48 history inputs: 108 (double.pt, downbox.pt) or 102 inputs against 60 or 54 (jump1.pt)."""
+    import torch
+
+    return torch.load(checkpoint, map_location="cpu", weights_only=False)["actor_state_dict"]["mlp.0.weight"].shape[1] > 60
