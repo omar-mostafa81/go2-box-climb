@@ -56,6 +56,21 @@ Both computers must be on the same network (or VPN). If the client cannot
 connect, check that the firewall on the simulation computer allows ports
 **49100 (TCP)** and **47998 (UDP)**. Only one client can be connected at a time.
 
+## Push skill (MPPI)
+
+Each test scenario (`scripts/push_mppi/scenarios.py`: A–E at the platform, L1–L8 on open
+floor) sets the box start, goal, area, platform and timeout, so only its name is needed:
+
+```bash
+python scripts/push_mppi/run_push.py --scenario A                          # headless, 1 episode
+python scripts/push_mppi/run_push.py --scenario L7 --mode gui --debug_viz  # watch, with markers
+python scripts/push_mppi/run_push.py --scenario B --mode stream --episodes 5
+```
+
+Optional: `--episodes N`, `--seed S`, `--heading_mode always|near`,
+`--path_mode direct|dubins` (dubins is experimental). Details: section 4.5 of the
+[project report](docs/PROJECT_REPORT.md).
+
 ## Repository layout
 
 See "Repository layout" in [docs/PROJECT_REPORT.md](docs/PROJECT_REPORT.md).
