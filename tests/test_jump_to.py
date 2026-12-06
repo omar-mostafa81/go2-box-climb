@@ -5,10 +5,12 @@ import copy
 import numpy as np
 import pytest
 
-from go2_box_climb.common import constants as C
-from go2_box_climb.common.formats import JumpReference
-from go2_box_climb.skills.jump.to import planar_model as pm
-from go2_box_climb.skills.jump.to.reference import joints_12
+pytest.importorskip("casadi", reason="trajectory optimization needs the \"to\" extra: pip install -e \".[to]\"")
+
+from go2_box_climb.common import constants as C  # noqa: E402
+from go2_box_climb.common.formats import JumpReference  # noqa: E402
+from go2_box_climb.skills.jump.to import planar_model as pm  # noqa: E402
+from go2_box_climb.skills.jump.to.reference import joints_12  # noqa: E402
 
 # Made-up link lengths: these tests check the math, not the Go2's measurements.
 L1, L2 = 0.2, 0.25

@@ -3,10 +3,10 @@
 Isaac Sim is NOT needed (CasADi + MuJoCo). About 1-2 minutes per gap and CPU core.
 
 Examples (from the repository root):
-    python scripts/jump/box_gap_study.py                     # the default gaps, all CPU cores
-    python scripts/jump/box_gap_study.py --gaps 0.08,0.10,0.12
-    python scripts/jump/box_gap_study.py --figures           # also copy the figure to docs/figures/
-    python scripts/jump/box_gap_study.py --replot            # only redraw the figure from the saved results
+    python scripts/jump_to/box_gap_study.py                     # the default gaps, all CPU cores
+    python scripts/jump_to/box_gap_study.py --gaps 0.08,0.10,0.12
+    python scripts/jump_to/box_gap_study.py --figures           # also copy the figure to docs/figures/
+    python scripts/jump_to/box_gap_study.py --replot            # only redraw the figure from the saved results
 
 Output (ignored by git): outputs/jump_to/box_gap_study/
     results.txt (every clearance and contact), results.pkl, box_gap_study.png, jump2_gap_<cm>.pkl (each plan)

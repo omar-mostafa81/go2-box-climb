@@ -49,18 +49,18 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/envs/scene/` | The shared scenes, picked with `--scene`: `basic` (plain floor; jump training) and `warehouse` (final test world) |
 | `go2_box_climb/envs/locomotion/` | Walking training task: environment (stage A walking, stage B + steady push), PPO settings, push force and its ramp |
 | `go2_box_climb/envs/jump_from_tracking/` | Training env of the TO-guided jump policy (basic scene): one config for both jumps, start conditions and reference anchor, rewards, success termination, PPO settings, jump training plot, stress test |
-| `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policy (basic scene) _(empty for now)_ |
+| `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policies (basic scene): env config (`scratch_env_cfg.py`) for jump 1, the double jump and the way down, rewards and terminations (`mdp.py`), PPO settings (`agents.py`) |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
 | `go2_box_climb/skills/push_mppi/` | MPPI push skill (no simulator needed): planar robot-box model, cost, walking-distance field, MPPI planner, Dubins box path, `PushMPPISkill` and its two presets (`mppi_planner`, `mppi_only`) |
 | `go2_box_climb/skills/jump/to/` | Jump trajectory optimization (side-view model, CasADi + IPOPT), an independent physics check, a MuJoCo check (Go2 built from the same USD), conversion to `JumpReference`, plots and animation, and the box-position study for jump 2 (`box_gap.py`); runs on a laptop, no Isaac Sim needed |
-| `go2_box_climb/skills/jump/` | Jump skills: `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, left-right mirroring for training, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` (runs the trained from-scratch jump policy) _(empty for now)_ |
+| `go2_box_climb/skills/jump/` | Jump skills: `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, left-right mirroring for training, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` (Isaac-free: start conditions, success checks, the policy observation, rotations, command delay and observation history) |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
-| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump/plan_jump.py` (plan a jump, save the reference and plots); `jump/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump/simulate_mujoco.py` (run the plan in MuJoCo); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `chain.py` (jump 1 then jump 2), `stress_report.py`, `reference_clearance.py` (TO-guided jump policy) |
+| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump_to/plan_jump.py` (plan a jump, save the reference and plots); `jump_to/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump_to/simulate_mujoco.py` (run the plan in MuJoCo); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `chain.py` (jump 1 then jump 2), `stress_report.py`, `reference_clearance.py` (TO-guided jump policy); `jump_from_scratch/train.py`, `eval.py`, `play.py` (from-scratch jump policies) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
-| `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy; `jump_from_tracking/ground_to_box.pt` and `box_to_platform.pt` (+ `README.md`) are the TO-guided jump policies |
+| `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy; `jump_from_tracking/ground_to_box.pt` and `box_to_platform.pt` (+ `README.md`) are the TO-guided jump policies; `jump_from_scratch/double.pt` and `downbox.pt` (+ `README.md`) are the from-scratch jump policies |
 | `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies. `jump_ground_to_box.npz`, `jump_ground_to_box_edge_clearance.npz` (more room at the box edge) and `jump_box_to_platform.npz` (box 6 cm before the platform) are released |
-| `final_results/` | Final summary of the jump planning (`README.md`: method, results tables, plan figures) and two videos of the full climb (ground → box → platform) in MuJoCo, at normal speed and 6x slower with measurements |
+| `final_results/` | The team's final deliverables, one section per part in `README.md`: jump planning summary and full-climb MuJoCo videos (TO), the from-scratch jump video |
 | `logs/`, `outputs/`, `videos/` | Training/run output and recorded videos — ignored by git, never pushed |
 
 ## 4. Milestones
@@ -790,7 +790,7 @@ marked in the videos. A touch is explained, not just counted as a failure.
 
 *Where the box stands: its back face 6 cm before the platform face* (box center at
 x = 1.64 m instead of 1.70 m; `JUMP2_BOX_GAP` in `optimizer.py`). This was found with the
-box-position study (`box_gap.py`, `scripts/jump/box_gap_study.py`). For every gap, jump 2 is
+box-position study (`box_gap.py`, `scripts/jump_to/box_gap_study.py`). For every gap, jump 2 is
 planned again with the settings below, measured in the plan, and run in MuJoCo under 5 cases:
 nominal, trunk mass −5% and +5%, the robot starting 2 cm closer to the platform, and foot
 friction 0.8. In the plan the gap is treated as filled up to the box top: every robot part
@@ -917,21 +917,21 @@ head clearance and landing without a bounce under the jump environment's randomi
 video encoder for the MuJoCo check (`pip install casadi matplotlib usd-core mujoco
 imageio-ffmpeg`), but not Isaac Sim. It runs on any computer.
 ```bash
-python scripts/jump/plan_jump.py                         # edge-clearance plan, draft + plots to outputs/jump_to/ground_to_box_edge_clearance/
-python scripts/jump/plan_jump.py --version original      # the original plan, to outputs/jump_to/ground_to_box/
-python scripts/jump/plan_jump.py --start-distance 0.40   # another start distance (0.35-0.60 m)
-python scripts/jump/plan_jump.py --figures               # also copy the PNG figures to docs/figures/
-python scripts/jump/plan_jump.py --release               # also write references/jump_ground_to_box_edge_clearance.npz
-python scripts/jump/plan_jump.py --video                 # also write an MP4 animation for phones
-python scripts/jump/replay_mujoco.py                     # draw the plan with the real Isaac Sim Go2 (no physics) + 3D check + videos
-python scripts/jump/replay_mujoco.py --viewer            # also loop it in MuJoCo's 3D window
-python scripts/jump/simulate_mujoco.py                   # run the plan in MuJoCo (3 controllers, box 0.075 m from the platform) + figure + MP4 videos
-python scripts/jump/simulate_mujoco.py --gap 0           # another box-platform gap [m]; --version original for the old plan
-python scripts/jump/simulate_mujoco.py --viewer          # also watch it in MuJoCo's 3D window
-python scripts/jump/plan_jump.py --jump box_to_platform --mujoco   # jump 2 at the 6 cm gap, to outputs/jump_to/box_to_platform/, + MuJoCo cases
-python scripts/jump/plan_jump.py --jump box_to_platform --release  # also write references/jump_box_to_platform.npz (--figures: copy the PNGs)
-python scripts/jump/plan_jump.py --jump box_to_platform --gap 0.05 # jump 2 for another box gap [m]
-python scripts/jump/box_gap_study.py --figures           # jump 2: plan + MuJoCo check for every box gap (~10 min, all cores)
+python scripts/jump_to/plan_jump.py                         # edge-clearance plan, draft + plots to outputs/jump_to/ground_to_box_edge_clearance/
+python scripts/jump_to/plan_jump.py --version original      # the original plan, to outputs/jump_to/ground_to_box/
+python scripts/jump_to/plan_jump.py --start-distance 0.40   # another start distance (0.35-0.60 m)
+python scripts/jump_to/plan_jump.py --figures               # also copy the PNG figures to docs/figures/
+python scripts/jump_to/plan_jump.py --release               # also write references/jump_ground_to_box_edge_clearance.npz
+python scripts/jump_to/plan_jump.py --video                 # also write an MP4 animation for phones
+python scripts/jump_to/replay_mujoco.py                     # draw the plan with the real Isaac Sim Go2 (no physics) + 3D check + videos
+python scripts/jump_to/replay_mujoco.py --viewer            # also loop it in MuJoCo's 3D window
+python scripts/jump_to/simulate_mujoco.py                   # run the plan in MuJoCo (3 controllers, box 0.075 m from the platform) + figure + MP4 videos
+python scripts/jump_to/simulate_mujoco.py --gap 0           # another box-platform gap [m]; --version original for the old plan
+python scripts/jump_to/simulate_mujoco.py --viewer          # also watch it in MuJoCo's 3D window
+python scripts/jump_to/plan_jump.py --jump box_to_platform --mujoco   # jump 2 at the 6 cm gap, to outputs/jump_to/box_to_platform/, + MuJoCo cases
+python scripts/jump_to/plan_jump.py --jump box_to_platform --release  # also write references/jump_box_to_platform.npz (--figures: copy the PNGs)
+python scripts/jump_to/plan_jump.py --jump box_to_platform --gap 0.05 # jump 2 for another box gap [m]
+python scripts/jump_to/box_gap_study.py --figures           # jump 2: plan + MuJoCo check for every box gap (~10 min, all cores)
 python -m pytest -q tests/test_jump_to.py                # leg math, scene, physics check, full solves, MuJoCo (~4 min)
 ```
 Every planning run prints the physics check. Without Isaac Lab, `robot_params.py`
@@ -954,8 +954,8 @@ uses.
 - `box_gap.py`: the jump-2 checks and box-position study: edge clearances in the plan; in
   MuJoCo every touch (named), bounce after landing, and distances to the platform edge.
 
-Also `scripts/jump/plan_jump.py`, `scripts/jump/replay_mujoco.py`,
-`scripts/jump/simulate_mujoco.py`, `scripts/jump/box_gap_study.py` and `tests/test_jump_to.py`.
+Also `scripts/jump_to/plan_jump.py`, `scripts/jump_to/replay_mujoco.py`,
+`scripts/jump_to/simulate_mujoco.py`, `scripts/jump_to/box_gap_study.py` and `tests/test_jump_to.py`.
 
 ### 4.4 Jump policies (TO-guided RL and RL from scratch)
 
@@ -1319,7 +1319,50 @@ joint angles, in the nominal scene), so the plan and the policy can be compared.
 - `scripts/jump_from_tracking/`, `tests/test_jump_from_tracking.py`.
 
 #### RL from scratch
-_Not started._
+
+RL only, no reference motion, legs colliding from iteration 0. `policies/jump_from_scratch/double.pt` jumps
+ground → box → platform in one attempt; `downbox.pt` climbs back down by way of the box. Both read 108 inputs and
+trained with commands delayed 0 to 40 ms, random ground and box friction and shoves of up to 1 m/s; the climb's last
+stage adds a cost on each foot's height above its body, which lowered its feet's mean peak height from 0.17 m
+above the body to 0.01 m below it. [Video](../final_results/jump_from_scratch.mp4): training from
+iteration 0, then both policies in the warehouse, up and back down.
+
+![Success by condition](figures/jump_from_scratch_success.png)
+
+The climb, `double.pt`: 1024 attempts per condition, 95 % intervals; a double counts with one clean leap per jump. The way
+down, `downbox.pt`, succeeds in 100 % of 1024 attempts without delay, 99.8 % at 20 ms, 96.2 % at 40 ms, 76.8 % on slippery
+ground and 74.9 % and 41.1 % under 0.5 and 1 m/s shoves.
+
+Stages run in order, each loading (`--load`) the previous one's last checkpoint; the way down loads 3300.
+Every stage runs `scripts/jump_from_scratch/train.py`.
+
+| Stage | `--jump` | `--variant` | `--seed` | `--max_iterations` | Ends at |
+| --- | --- | --- | --- | --- | --- |
+| Box, hip penalty | `ground_to_box` | `steps_selfcol_hipdev` | 5 | 2401 | 2400 |
+| Clean landing, side-touch cost | `ground_to_box` | `steps_selfcol_hipdev_fch` | 7 | 751 | 3150 |
+| One leap | `ground_to_box` | `steps_selfcol_hipdev_fch_gc` | 7 | 51 | 3200 |
+| Double | `double` | `leap_selfcol` | 7 | 101 | 3300 |
+| Delay | `double` | `leap_selfcol_s2r_hist` | 7 | 401 | 3700 |
+| Friction and shoves | `double` | `leap_drfs_selfcol_s2r_hist` | 7 | 301 | 4000 |
+| Feet low | `double` | `leap_drfs_low25_selfcol_s2r_hist` | 7 | 301 | 4300: `double.pt` |
+| Way down | `downbox` | `safe_selfcol_s2r_hist` | 11 | 201 | 3500 |
+| Stance band | `downbox` | `safe_selfcol_s2r_hist` | 7 | 201 | 3700 |
+| Upright, tilt bar | `downbox` | `dr_safe_upright_selfcol_s2r_hist` | 32 | 101 | 3800: `downbox.pt` |
+
+Delay, way down and stance band add `--delay_schedule 0:0,50:1,150:2`, friction and shoves, feet low and upright
+`--delay_schedule 0:2`. Stance band
+sets `JUMP_STAND_MIN_Z=0.24 JUMP_STAND_MAX_Z=0.34 JUMP_STAND_CALF_MARGIN=0.1`, upright adds `JUMP_STAND_MAX_TILT=8`;
+evaluating `downbox.pt` uses all four.
+
+```bash
+JUMP_SELF_COLLISION=1 python scripts/jump_from_scratch/eval.py --jump double --seed 2026 --condition nominal \
+    --checkpoint policies/jump_from_scratch/double.pt
+JUMP_SELF_COLLISION=1 python scripts/jump_from_scratch/play.py --jump double --checkpoint policies/jump_from_scratch/double.pt
+```
+
+Conditions: `nominal`, `delay_1`, `delay_2`, `fric_low`, `push_0.5`, `push_1.0`, `start_side`.
+
+**Code.** `go2_box_climb/envs/jump_from_scratch/`, `go2_box_climb/skills/jump/jump_from_scratch/`, `scripts/jump_from_scratch/`, `tests/test_jump_from_scratch.py`. Released policies: `policies/jump_from_scratch/`.
 
 ### 4.5 Push skill (MPPI)
 

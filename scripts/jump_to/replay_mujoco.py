@@ -5,9 +5,9 @@ and MuJoCo only computes where the links are and renders the Go2's real visual m
 from the Isaac Sim USD. The plan itself already obeys the robot's dynamics and limits.
 
 Examples (from the repository root):
-    python scripts/jump/replay_mujoco.py                  # 3D check + side and 3/4 videos
-    python scripts/jump/replay_mujoco.py --viewer         # also watch it in MuJoCo's 3D window (loops)
-    python scripts/jump/replay_mujoco.py --replan         # solve the plan again first (~30 s)
+    python scripts/jump_to/replay_mujoco.py                  # 3D check + side and 3/4 videos
+    python scripts/jump_to/replay_mujoco.py --viewer         # also watch it in MuJoCo's 3D window (loops)
+    python scripts/jump_to/replay_mujoco.py --replan         # solve the plan again first (~30 s)
 
 Output (ignored by git): outputs/jump_to/ground_to_box_edge_clearance/replay_side.mp4, replay_three_quarter.mp4
 """

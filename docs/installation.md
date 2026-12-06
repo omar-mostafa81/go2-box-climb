@@ -72,7 +72,7 @@ immediately), from the `go2-box-climb` folder:
 
 ```bash
 cd ../go2-box-climb
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,to]"   # "to": packages for the jump trajectory optimization
 python -m pytest -q        # fast tests, no simulator needed; should all pass
 ```
 

@@ -5,10 +5,10 @@ project's motor contract (50 Hz targets, 200 Hz PD 25 / 0.5, DC-motor limit). Se
 go2_box_climb/skills/jump/to/mujoco_model.py and mujoco_sim.py.
 
 Examples (from the repository root):
-    python scripts/jump/simulate_mujoco.py                     # all three controllers + figure + video
-    python scripts/jump/simulate_mujoco.py --viewer            # also watch it in MuJoCo's 3D window
-    python scripts/jump/simulate_mujoco.py --replan            # solve the plan again first (~30 s)
-    python scripts/jump/simulate_mujoco.py --camera three_quarter
+    python scripts/jump_to/simulate_mujoco.py                     # all three controllers + figure + video
+    python scripts/jump_to/simulate_mujoco.py --viewer            # also watch it in MuJoCo's 3D window
+    python scripts/jump_to/simulate_mujoco.py --replan            # solve the plan again first (~30 s)
+    python scripts/jump_to/simulate_mujoco.py --camera three_quarter
 
 Output (ignored by git): outputs/jump_to/ground_to_box_edge_clearance/ (or ground_to_box/ for the original)
     mujoco_comparison.png, mujoco_<controller>.mp4

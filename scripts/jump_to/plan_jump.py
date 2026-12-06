@@ -3,14 +3,14 @@
 Isaac Sim is NOT started: this runs on any computer (CasADi + numpy + matplotlib).
 
 Examples (from the repository root):
-    python scripts/jump/plan_jump.py                          # ground -> box, draft to outputs/
-    python scripts/jump/plan_jump.py --start-distance 0.40    # start 0.40 m behind the box
-    python scripts/jump/plan_jump.py --figures                # also copy the figures to docs/figures/
-    python scripts/jump/plan_jump.py --release                # also write references/jump_ground_to_box_edge_clearance.npz
-    python scripts/jump/plan_jump.py --version original       # the first plan (references/jump_ground_to_box.npz)
-    python scripts/jump/plan_jump.py --video                  # also write an MP4 video (phones / WhatsApp)
-    python scripts/jump/plan_jump.py --jump box_to_platform --mujoco    # jump 2 (box 10 cm before the platform)
-    python scripts/jump/plan_jump.py --jump box_to_platform --release   # also write references/jump_box_to_platform.npz
+    python scripts/jump_to/plan_jump.py                          # ground -> box, draft to outputs/
+    python scripts/jump_to/plan_jump.py --start-distance 0.40    # start 0.40 m behind the box
+    python scripts/jump_to/plan_jump.py --figures                # also copy the figures to docs/figures/
+    python scripts/jump_to/plan_jump.py --release                # also write references/jump_ground_to_box_edge_clearance.npz
+    python scripts/jump_to/plan_jump.py --version original       # the first plan (references/jump_ground_to_box.npz)
+    python scripts/jump_to/plan_jump.py --video                  # also write an MP4 video (phones / WhatsApp)
+    python scripts/jump_to/plan_jump.py --jump box_to_platform --mujoco    # jump 2 (box 10 cm before the platform)
+    python scripts/jump_to/plan_jump.py --jump box_to_platform --release   # also write references/jump_box_to_platform.npz
 
 Jump 2 starts where jump 1 ends (references/jump_ground_to_box_edge_clearance.npz). --mujoco runs
 it in MuJoCo under 5 disturbances and lists every contact that is not a foot standing on a top.

@@ -72,14 +72,16 @@ value-based sequencer choosing the next skill. Full proposal:
      `git log origin/main..HEAD` (after `git fetch`). Warn about uncommitted
      changes or local commits that are not on GitHub yet.
 
-9. **Never push training output; only final policies and references.** Logs, intermediate
+9. **Never push training output; only final policies, references and results.** Logs, intermediate
    checkpoints, TensorBoard files, videos and other run output must always be
    in `.gitignore` (folders such as `logs/` and `outputs/`). Any new tool or
    script that writes output must write it to an ignored folder, and you add
    the folder to `.gitignore` if it is not covered yet. The only model files
    that go into git are **final, released policies** in `policies/`, each with
    a short note on how it was trained, and the **final jump reference
-   trajectories** in `references/`.
+   trajectories** in `references/`. Final videos and result summaries for the
+   report and demo go only in `final_results/` (one section per part in its
+   `README.md`).
 
 10. **Respect the shared contracts.** Never redefine robot settings (control
     time step, PD gains, action scale, default joint pose, joint order) or scene

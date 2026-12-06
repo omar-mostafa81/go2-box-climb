@@ -1,8 +1,14 @@
-# Final results: jump planning (ground → box → platform)
+# Final results
+
+The team's final deliverables: videos and summaries, one section per part. Only
+final files go here; run output (logs, checkpoints, drafts, test videos) goes to
+ignored folders (`logs/`, `outputs/`, `videos/`).
+
+## Jump planning (ground → box → platform)
 
 Full details: `docs/PROJECT_REPORT.md`, section 4.3.
 
-## Videos
+### Videos
 
 Both videos show the same single MuJoCo run. The robot jumps from the ground onto the box, stands for 0.2 s, then jumps onto the platform. The box stands 6 cm in front of the platform.
 
@@ -13,13 +19,13 @@ Both videos show the same single MuJoCo run. The robot jumps from the ground ont
   - the closest distance to the box edge (jump 1) or the platform edge (jump 2).
 - Result of this run: both jumps land, nothing but the feet touches, and there is no bounce on the platform.
 
-## Task
+### Task
 
 - A Unitree Go2 climbs a 0.5 m platform using a 0.25 m box.
 - Jump 1: ground → box. Jump 2: box → platform.
 - My part: plan both jumps with trajectory optimization, and test the plans in MuJoCo physics.
 
-## Planner
+### Planner
 
 - The robot's numbers (masses, link lengths, collision shapes, joint limits) come from the Go2 file Isaac Sim uses.
 - Side-view model: the trunk is one rigid body, and the front legs and rear legs each move as a pair.
@@ -34,7 +40,7 @@ Both videos show the same single MuJoCo run. The robot jumps from the ground ont
 - Cost: low forces, smooth motion, a natural final stance.
 - Solver: CasADi + IPOPT, about 30 s on a laptop.
 
-## Testing
+### Testing
 
 - An independent physics check of the plan.
 - MuJoCo, with the same robot, motors (Kp 25, Kd 0.5), friction rules and success rules as Isaac Lab.
@@ -42,7 +48,7 @@ Both videos show the same single MuJoCo run. The robot jumps from the ground ont
 - Disturbances: trunk mass ±3% and ±5%, foot friction 0.8 and 1.2, start position ±2 cm, box position ±1.25 cm.
 - What I measure: does it land, does it bounce, and does anything other than a foot touch.
 
-## Jump 1 results
+### Jump 1 results
 
 - Take-off 1.40 m/s forward and 1.87 m/s up; the whole jump takes 1.11 s.
 - Rear calves stay at least 5 cm from the box edge in the plan.
@@ -67,7 +73,7 @@ MuJoCo, box 6 cm in front of the platform. The plan has the feet touch down at 0
 - The touches are short brushes of a calf on the box top just after landing, as the legs fold to absorb the landing. None of them is on the box edge.
 - The simulated robot lands 0.04–0.07 s earlier than planned: the soft motors let it fly a little lower.
 
-## Jump 2: where the box should stand
+### Jump 2: where the box should stand
 
 - The gap between the box and the platform decides how hard the robot must push.
 - I tested gaps from 0 to 15 cm, re-planning the jump and running MuJoCo for each.
@@ -75,7 +81,7 @@ MuJoCo, box 6 cm in front of the platform. The plan has the feet touch down at 0
 - A close box (under about 4 cm): the head has no room beside the platform.
 - 6 cm is the only gap where every case lands without a bounce.
 
-## Jump 2 results (6 cm)
+### Jump 2 results (6 cm)
 
 - Take-off 1.58 m/s forward and 1.92 m/s up; the whole jump takes 1.45 s.
 - In MuJoCo all 11 cases land on time, with no bounce.
@@ -100,11 +106,17 @@ MuJoCo, box 6 cm in front of the platform. The plan has the feet touch down at 0
 | box 1.25 cm closer | yes | 0.85 s | no | none |
 | box 1.25 cm farther | yes | 0.84 s | no | none |
 
-## Tests
+### Tests
 
 - 36 automated tests pass.
 
-## Limits
+### Limits
 
 - These results are from MuJoCo, not Isaac Sim, and a simple controller stands in for the RL policy.
 - The second jump and the 6 cm box position still need Omar's approval.
+
+## Jump from scratch
+
+- [jump_from_scratch.mp4](jump_from_scratch.mp4): training from iteration 0, then
+  `double.pt` (ground → box → platform) and `downbox.pt` (back down) in the warehouse.
+  Details: `docs/PROJECT_REPORT.md`, section 4.4.

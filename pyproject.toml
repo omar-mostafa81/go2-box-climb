@@ -13,6 +13,8 @@ dependencies = ["numpy"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+# Jump trajectory optimization (skills/jump/to): the solver, plots, and the MuJoCo check + its videos
+to = ["casadi", "matplotlib", "mujoco", "imageio-ffmpeg"]
 
 [tool.setuptools.packages.find]
 include = ["go2_box_climb*"]
