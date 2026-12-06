@@ -395,6 +395,13 @@ def stand_after_jump(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
     return _stands(env, start_term(env, command_name)).float()
 
 
+def feet_above_base(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
+    """[m] summed over the feet, how far each rises above the base (world vertical): legs kicked up in flight."""
+    cmd = start_term(env, command_name)
+    feet_z = _t(cmd.robot.data.body_pos_w)[:, cmd.feet_cfg.body_ids, 2]
+    return (feet_z - _t(cmd.robot.data.root_pos_w)[:, 2:3]).clamp(min=0.0).sum(dim=1)
+
+
 def rule_event(env: ManagerBasedRLEnv, command_name: str, event: str) -> torch.Tensor:
     return update_jump_phase(env, command_name).now[event].clone()
 

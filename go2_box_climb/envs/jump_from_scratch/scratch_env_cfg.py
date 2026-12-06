@@ -6,6 +6,7 @@ the ones README.md "Jump learned from scratch" uses.
 """
 
 import os
+import re
 
 import isaaclab.envs.mdp as base_mdp
 import isaaclab.sim as sim_utils
@@ -129,6 +130,7 @@ class TerminationsCfg:
 #   _fch, _gc  FACE_COST_HEAVY per second of a foot on the box side, FACE_COST of one back on the ground, after the landing
 #   _s2r      input noise, poses read up to 2 cm and 3 degrees off, PD gains 80 to 100 %; the delay is --delay_schedule
 #   _hist     48 more inputs: the commands and joint angles of the steps before
+#   _lowN     N per meter per second on each foot's height above the base, world vertical (legs kicked up in flight)
 VARIANT_TASK = {"steps": "ground_to_box", "leap": "double", "safe": "downbox", "dr_safe": "downbox"}
 SUFFIXES = {"drfs", "upright", "selfcol", "hipdev", "fch", "gc", "s2r", "hist"}
 TRAIN_BOX_HEIGHTS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.25, 0.25, 0.25)  # [m] half of the envs at the real height
@@ -172,7 +174,8 @@ def apply_variant(env_cfg: "JumpScratchEnvCfg", variant: str) -> None:
     words = variant.split("_")
     base = "dr_safe" if words[:2] == ["dr", "safe"] else words[0]
     suffixes = set(words[len(base.split("_")):])
-    if VARIANT_TASK.get(base) != env_cfg.commands.jump_start.jump or not suffixes <= SUFFIXES:
+    low = [s for s in suffixes if re.fullmatch(r"low\d+", s)]
+    if VARIANT_TASK.get(base) != env_cfg.commands.jump_start.jump or not suffixes - set(low) <= SUFFIXES or len(low) > 1:
         raise ValueError(f"Variant {variant!r} is not one of --jump {env_cfg.commands.jump_start.jump}'s: README.md lists them")
     cmd, rewards, terms = env_cfg.commands.jump_start, env_cfg.rewards, env_cfg.terminations
     if "s2r" in suffixes:
@@ -191,6 +194,8 @@ def apply_variant(env_cfg: "JumpScratchEnvCfg", variant: str) -> None:
     if base in ("safe", "dr_safe"):
         rewards.reach.params["horizontal"] = True
         rewards.spoil = RewTerm(func=base_mdp.is_terminated_term, weight=-SPOIL_PENALTY, params={"term_keys": SPOILS_DOWNBOX})
+    if low:
+        rewards.feet_low = RewTerm(func=mdp.feet_above_base, weight=-float(low[0][3:]), params={"command_name": COMMAND})
     if "upright" in suffixes:
         rewards.upright = RewTerm(func=base_mdp.flat_orientation_l2, weight=UPRIGHT_WEIGHT)
     if base == "dr_safe" or "drfs" in suffixes:
