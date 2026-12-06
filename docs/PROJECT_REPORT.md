@@ -39,27 +39,29 @@ Each step starts where the previous one ended, so a small mistake early on
 | `docs/installation.md` | How to install the exact same Isaac Sim / Isaac Lab setup |
 | `docs/figures/` | Plots and images used in this report |
 | `env/isaaclab-requirements.lock.txt` | Exact versions of every Python package |
+| `env/torch/` | Running on the NYU Torch cluster: container launcher (`shell.sh`), conda startup script (`env.sh`), Vulkan fix (`nvidia_icd.json`), setup steps (`README.md`) |
 | `go2_box_climb/common/` | **Shared contracts** (Isaac-free): robot settings, scene geometry, state, skill interface, file formats |
-| `go2_box_climb/utils/launch.py` | Starts Isaac Sim in `headless`, `gui` or `stream` mode |
+| `go2_box_climb/utils/launch.py` | Starts Isaac Sim in `headless`, `gui` or `stream` mode; `--video` keeps a camera to record from, also headless |
+| `go2_box_climb/utils/video.py` | `VideoRecorder`: saves what the camera sees as an MP4 in `videos/` (the `--video` option) |
 | `go2_box_climb/utils/runs.py` | Where training runs are saved (`logs/rsl_rl/...` at the repository root) |
 | `go2_box_climb/utils/training_plots.py` | Draws training curves (PNG) from a run's TensorBoard log; redrawn live during training |
 | `go2_box_climb/assets/` | Robot, box and platform configurations; `warehouse.py` holds the warehouse look (delivery box, staging platform, decorations, building) and `spawners.py` the "cuboid physics, detailed look" spawner |
 | `go2_box_climb/envs/scene/` | The shared scenes, picked with `--scene`: `basic` (plain floor; jump training) and `warehouse` (final test world) |
 | `go2_box_climb/envs/locomotion/` | Walking training task: environment (stage A walking, stage B + steady push), PPO settings, push force and its ramp |
-| `go2_box_climb/envs/jump_from_tracking/` | Training env of the TO-guided jump policy (basic scene) _(empty for now)_ |
+| `go2_box_climb/envs/jump_from_tracking/` | Training env of the TO-guided jump policy (basic scene): one config for both jumps, start conditions and reference anchor, rewards, success termination, PPO settings, jump training plot, stress test |
 | `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policy (basic scene) _(empty for now)_ |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
 | `go2_box_climb/skills/push_mppi/` | MPPI push skill (no simulator needed): planar robot-box model, cost, walking-distance field, MPPI planner, Dubins box path, `PushMPPISkill` and its two presets (`mppi_planner`, `mppi_only`) |
 | `go2_box_climb/skills/jump/to/` | Jump trajectory optimization (side-view model, CasADi + IPOPT), an independent physics check, a MuJoCo check (Go2 built from the same USD), conversion to `JumpReference`, plots and animation, and the box-position study for jump 2 (`box_gap.py`); runs on a laptop, no Isaac Sim needed |
-| `go2_box_climb/skills/jump/` | Jump skills: `jump_from_tracking/`, `jump_from_scratch/` (run the trained jump policies) _(empty for now)_ |
+| `go2_box_climb/skills/jump/` | Jump skills: `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, left-right mirroring for training, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` (runs the trained from-scratch jump policy) _(empty for now)_ |
 | `go2_box_climb/sequencer/` | Value-based sequencer _(empty for now)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
-| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump/plan_jump.py` (plan a jump, save the reference and plots); `jump/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump/simulate_mujoco.py` (run the plan in MuJoCo) |
+| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump/plan_jump.py` (plan a jump, save the reference and plots); `jump/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump/simulate_mujoco.py` (run the plan in MuJoCo); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `chain.py` (jump 1 then jump 2), `stress_report.py`, `reference_clearance.py` (TO-guided jump policy) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
-| `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy |
+| `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy; `jump_from_tracking/ground_to_box.pt` and `box_to_platform.pt` (+ `README.md`) are the TO-guided jump policies |
 | `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies. `jump_ground_to_box.npz`, `jump_ground_to_box_edge_clearance.npz` (more room at the box edge) and `jump_box_to_platform.npz` (box 6 cm before the platform) are released |
 | `final_results/` | Final summary of the jump planning (`README.md`: method, results tables, plan figures) and two videos of the full climb (ground → box → platform) in MuJoCo, at normal speed and 6x slower with measurements |
-| `logs/`, `outputs/` | Training/run output — ignored by git, never pushed |
+| `logs/`, `outputs/`, `videos/` | Training/run output and recorded videos — ignored by git, never pushed |
 
 ## 4. Milestones
 
@@ -114,7 +116,33 @@ without a window and you watch from another computer with NVIDIA's streaming
 client, connecting to the IP address the script prints. The IP is detected
 automatically, so the same command works on every teammate's machine.
 
+**Recording videos (`--video`).** Watching live needs a screen or open network
+ports, which a cluster often does not give you. So the playback scripts
+(`scripts/locomotion/play.py` and `play_keyboard.py` for now) also take
+`--video`: they save what the camera sees as an MP4 in `videos/` (ignored by
+git). It works in every mode, also `--mode headless`. There the camera is
+rendered off screen (no window is opened) and you copy the file to your laptop.
+This is how we check a policy's movements while tuning its rewards.
+- One frame is saved per policy step (50 per second), so the video plays at
+  real speed. In `play_keyboard.py` the camera follows the robot.
+- The frames come from Isaac Lab's own viewport capture: `render_rgb_array()`
+  of the Kit visualizer, Isaac Lab's built-in viewer.
+- The file is written with OpenCV, which is already installed. Isaac Lab's own
+  recorder needs the `moviepy` package, which is not in our lock file, so using
+  it would change everyone's install.
+- Any script can record with three lines, using `VideoRecorder` from
+  `utils/video.py`: create it, call `capture()` after every step, and `close()`
+  at the end. If a script stops early (Ctrl+C), `close_app` still finishes the
+  file.
+
+```bash
+python scripts/locomotion/play_keyboard.py --mode headless --video --auto "0.3,0,0,8,0.27;0,0,0,2"
+python scripts/locomotion/play.py --stage a --mode headless --video --duration 10 --checkpoint logs/rsl_rl/go2_walk/<run>/model_999.pt
+```
+
 **How to test.** `python -m pytest -q` checks the contracts (6 tests).
+`tests/test_video.py` checks the video recorder without the simulator: it writes
+a short MP4 and reads it back (2 tests).
 
 ### 4.1 Isaac Lab scenes (basic and warehouse)
 
@@ -930,6 +958,367 @@ Also `scripts/jump/plan_jump.py`, `scripts/jump/replay_mujoco.py`,
 `scripts/jump/simulate_mujoco.py`, `scripts/jump/box_gap_study.py` and `tests/test_jump_to.py`.
 
 ### 4.4 Jump policies (TO-guided RL and RL from scratch)
+
+#### TO-guided jump policy (jump from tracking)
+
+**Status.** Jump 1 (ground → box) is trained on the real reference from 4.3. In
+simulation it succeeds in 2047 of 2048 evaluation attempts, with no falls and no
+front-leg kick after landing (see Results). Jump 2 (box → platform) uses the same
+pipeline and waits for its reference.
+
+**What it does.** One PPO policy per jump (ground → box, box → platform) turns the
+robot's state and the jump's **reference** into 12 joint targets at 50 Hz. The
+reference is the jump planned by trajectory optimization + IK (a `JumpReference`
+file in `references/`): base position and orientation, joint angles and foot
+contacts over time, for the ideal case (box flush, centered, square). The policy is
+trained to follow it from imperfect starts and to land. After training it jumps on
+its own; trajectory optimization is not run at deployment.
+
+**Design choices.**
+- *Phase clock.* The reference time is the time since the attempt started
+  (`episode_length × 0.02 s`). Every episode is one attempt and starts at reference
+  time 0, with the robot placed in the reference's first pose. After the reference
+  ends, its last pose is held, so the policy learns to settle.
+- *Anchoring.* The reference is planned for the nominal scene, but in every attempt the
+  robot starts somewhere else and the box sits somewhere else. So the reference's
+  horizontal path is placed in the actual scene. At the start it begins where the robot
+  actually stands (shifted and turned to its start position and heading). From the
+  landing on, it is placed relative to the actual landing target: the box for jump 1
+  (its position and rotation), the platform for jump 2 (it never moves). In between, it
+  blends smoothly from one to the other until the planned touch-down. The heading stays
+  the robot's own, and heights are not moved, because they are measured from the ground.
+  *Why:* the planned jump has little room on the box (rear feet 7 cm inside its front
+  edge, head 1 cm from the platform face). Shifting the whole jump with the start, which
+  varies by up to 15 cm, would ask the robot to land off the box or into the platform.
+- *Calm landing* (`landing.py`). At the end of the flight the reference stretches the
+  front legs far forward, so the front feet come onto the box from above. Right after the
+  planned touch-down it swings them back under the body (front thigh angle about 0 rad
+  at landing, about 0.87 rad 0.16 s later). A policy that copies this on a clock keeps
+  sweeping when its front feet touch down a little early, which looks like a kick. So,
+  once a front foot is down again after the front feet were really in the air, both
+  front legs are asked for the reference's **final pose** (standing on the box) instead
+  of the rest of the sweep. The rear legs keep following the reference. Each front leg is
+  also scored on its own (reward "front legs hold the final pose" below): one score over
+  all 12 joints hardly changes when a single leg swings, so it cannot tell a calm leg
+  from a kicking one.
+  *Why only rewards:* a penalty that starts at the landing makes landing costly, so the
+  policy learns to avoid landing. A reward that starts at the landing makes landing more
+  attractive instead.
+- *Left-right mirroring* (`mirror.py`). The jump is left-right symmetric: the robot, the
+  reference (planned in a side view, so the left and right legs move the same way), the
+  box and platform, and the random start ranges. A policy can still learn a one-sided
+  habit, such as kicking with one front leg only. So PPO also trains on the mirror image
+  of every sample: the same situation reflected left to right (y → −y), with the
+  mirrored action. Vectors become (x, −y, z), angular velocities (−x, y, −z), the left
+  and right legs swap and the hip angles change sign, and the left and right feet swap.
+  `train.py` checks that the reference really is mirror-symmetric before it trains this way.
+- *One observation function.* The observation is built by one Isaac-free function,
+  used both in training and by the skill that runs the policy, so the two always match.
+- *Placeholder.* Until the real references exist, `make_placeholder_reference.py`
+  writes a smooth fake jump in the same format to the git-ignored `outputs/`: crouch,
+  push off, flight, land, settle. The feet sit exactly on the start and target surfaces
+  (from the leg geometry of the Go2 model). It is not physically planned; it only lets
+  every part be built and checked.
+
+**Start conditions** (every attempt, ranges from `common/constants.py`, the same as
+the box-placement study):
+
+| What | Range |
+| --- | --- |
+| Box gap to the platform face (to the box's nearest corner, so a rotated box never overlaps the platform) | 0–0.15 m |
+| Box sideways offset / rotation | ±0.15 m / ±15° |
+| Robot heading: jump 1 relative to +x (the jump direction); jump 2 relative to the box (so all feet stay on a rotated box) | ±10° |
+| Jump 1: base behind the middle of the box's front face | 0.35–0.60 m |
+| Jump 2: base on the box, where the reference starts relative to the box | — |
+
+The robot starts in the reference's first pose (joint angles, base height, body tilt),
+standing still.
+
+**Observations (77).** No scaling; "body frame" = the robot's current base frame.
+
+| Inputs | Size |
+| --- | --- |
+| base linear velocity [m/s], angular velocity [rad/s], gravity direction (body frame) | 3 + 3 + 3 |
+| joint angles − default pose [rad], joint velocities [rad/s], previous action | 12 + 12 + 12 |
+| phase: time / reference duration, clipped to [0, 1] | 1 |
+| reference at the next step: joint angles − default pose [rad] | 12 |
+| reference at the next step: base position − current base position (body frame) [m] | 3 |
+| reference at the next step: orientation relative to the current one (quaternion) | 4 |
+| reference at the next step: planned foot contacts (1 = on a surface) | 4 |
+| box center relative to the base (body frame) [m]; box heading relative to the robot (cos, sin) | 3 + 2 |
+| platform front edge relative to the base (body frame) [m] | 3 |
+
+"Next step" (0.02 s ahead): the action chosen now is applied until then, and the
+tracking rewards compare the robot with the reference at that time.
+
+**Actions (12).** Joint targets = default pose + 0.25 × action, PD control (Kp 25,
+Kd 0.5, 200 Hz): the shared robot contract.
+
+**Rewards** (the values of the trained jump-1 policy). Tracking terms are
+exp(−error²/std²), 1 when perfect.
+
+| Term | Weight | std | Purpose |
+| --- | --- | --- | --- |
+| base height | +2.0 | 0.15 m | actually jump: leave the ground, land at the right height |
+| base horizontal position | +2.0 | 0.3 m | follow the path onto the actual box |
+| base orientation (rotation angle) | +1.0 | 0.4 rad | keep the planned body attitude |
+| joint angles (sum of the 12 squared errors; after the front landing, the front legs' target is the final pose) | +1.0 | 0.6 rad | follow the planned leg motion |
+| front legs hold the final pose, after the front landing (one score per front leg, averaged) | +1.0 | 0.5 rad per leg | calm landing, each front leg on its own |
+| foot contacts match the plan (fraction of feet) | +0.5 | — | take off and land on time |
+| feet on the target surface (fraction), from the planned landing on | +1.0 | — | be on the box (platform) after the landing |
+| success (once) | +250 | — | land and settle |
+| fall (once) | −250 | — | avoid falls |
+| action change², torque², joint acceleration², joint limits | −0.01, −2e-4, −2.5e-7, −5.0 | — | smooth, low effort |
+
+Isaac Lab multiplies every term by 0.02 s, so the one-time success bonus and fall
+penalty are worth ±5. The body's path weighs more than the joint angles and its widths
+are generous: copying the leg motion while staying on the ground must not pay off, and
+getting closer to the planned path must still be rewarded when the robot is far from it.
+
+**Training aids** (training only; evaluation and playback switch them off with
+`eval_mode()` and judge with the shared rules alone):
+- *Early stop:* an attempt ends when the base is more than 0.3 m from the reference.
+  An attempt that has given up on the jump ends at once instead of collecting tracking
+  reward for its legs.
+- *Starts part-way through the jump* (reference state initialization): half of the
+  attempts start at a random time of the reference, in its pose and with its velocities
+  (2 cm higher, so never inside the box). The policy practices the flight and the landing
+  from the beginning instead of having to discover the take-off first.
+- *Curriculum:* the start and box ranges below grow from the nominal values (planned
+  start, box flush, centered, square, robot straight) to the full shared ranges between
+  iterations 200 and 1000. The plan has little room for error, so the policy first learns
+  the nominal jump.
+
+**Episode end** (shared jump rules in `common/constants.py`, the same as the
+from-scratch policy):
+- *Success:* for 1.0 s without a break, the body tilt stays below 20°, the base speed
+  below 0.2 m/s, and all 4 feet are on the target surface (box top or platform top):
+  within 3 cm of its height and inside its outline. "All 4 feet" is this part's reading
+  of the shared rule.
+- *Fall:* trunk or head touches anything, or the body tilts more than 60°.
+- *Time limit:* 3.0 s.
+
+**Randomization.** Start conditions above (with the curriculum); body friction
+0.4–1.25 (as in walking) and base mass ±10%. The mass range is narrower than walking's
+±25%, because the TO part's MuJoCo check found the planned jump sensitive to the mass.
+The ground and the platform have friction 1.0, so the feet get 0.4–1.25 there. The box
+has friction 0.5 (shared contract) and its material multiplies the two values, so the feet
+get only 0.2–0.63 on the box top. `eval.py --stress box_friction=<level>` evaluates with a
+grippier box (feet on the box: robot friction × level).
+
+**Training.** PPO (rsl_rl) with the walking policy's settings as the start: 4096 robots,
+24 steps per robot per update, actor and critic MLPs 512-256-128 (ELU), learning rate
+1e-3 (adaptive, target KL 0.01), γ 0.99, λ 0.95, clip 0.2, entropy 0.01, 5 epochs × 4
+mini-batches, 1500 iterations (about 1.6 h on one A100). Every update also uses the mirror
+image of each sample (rsl_rl's symmetry data augmentation, see *Left-right mirroring*), so
+it learns from twice the samples. Episodes are not started at random
+lengths, because each one must begin at its own reference time. Besides the shared plots,
+each run draws `plots/jump.png`: how the attempts end (success, contact fall, tilt fall,
+time limit, early stop), the curriculum level, the joint and base tracking errors, and the
+episode length. The training success rate includes the attempts started part-way through
+the jump; the real measure is `eval.py`.
+
+**Checks without training.** `play.py --open_loop` and `eval.py --open_loop` drive the
+motors straight from the reference's joint angles, with no policy. This tests the
+environment end to end, shows what the reference alone achieves, and checks the leg
+kinematics (`kinematics.py`) against the simulator's foot positions.
+
+**Results: jump 1 (ground → box).** Trained on the reference `jump_ground_to_box.npz`
+from 4.3, final checkpoint `model_1499.pt` (run `2026-11-29_19-35-02_full_v5`).
+
+*Evaluation* (`eval.py`): two evaluations of 1024 attempts each (4 rounds × 256 robots,
+new random start conditions every round), full start and box ranges, no training aids,
+and the policy's mean action (no random exploration).
+
+| Outcome | Evaluation 1 | Evaluation 2 |
+| --- | --- | --- |
+| Success | 99.9% | 100% |
+| Fall (contact or tilt) | 0% | 0% |
+| Time limit | 0.1% (1 attempt) | 0% |
+
+*Training curves.* During training the success rate stays below 1% and almost every
+attempt reaches the time limit. This is most likely because training actions include
+PPO's random exploration noise: the body shakes, so it rarely stays below 0.2 m/s for a
+full second. The same policy without the noise succeeds in almost every attempt, so
+`eval.py` is the measure. At the end of training the base is 3.4 cm from the reference on
+average and the joint error is 0.38 rad (length of the 12-joint error vector, about
+0.11 rad per joint), both measured with the exploration noise on. The symmetry loss stays
+small (0.007 at the end). It measures how far the policy's action in the mirrored
+situation is from the mirrored action, so a small value means the policy acts the same
+to both sides.
+
+![Jump 1: how attempts end, curriculum level, tracking errors](figures/jump_tracking_ground_to_box_attempts.png)
+![Jump 1: reward, losses, entropy, action noise, learning rate](figures/jump_tracking_ground_to_box_training.png)
+![Jump 1: reward terms](figures/jump_tracking_ground_to_box_rewards.png)
+
+*Motion check* (`eval.py --motion`, the two evaluations above; each row names the
+evaluation it comes from):
+
+| Measure | Result |
+| --- | --- |
+| Front legs after landing: joint error to the final pose, mean and largest per attempt (averaged over the attempts; evaluation 1) | left 0.10 and 0.22 rad, right 0.11 and 0.23 rad |
+| Kicks: a front leg more than 0.8 rad from the final pose after landing (evaluations 1 and 2) | 0 of 1024 in each, on either leg |
+| A thigh or calf touches anything (evaluation 2) | front legs: 0 of 1024 attempts; rear legs: 766 of 1024, about 57 ms each |
+| Rear feet at their first touch after the front landing (evaluation 2) | on average 5.4 cm inside the box's near edge (plan: 7 cm); 2043 of 2048 on the box top, 5 short of the edge |
+| Rear feet before the planned front lift-off (evaluation 1) | both in the air for 74–125 ms, 18–26 cm forward (plan: on the ground) |
+
+The 0.8 rad kick threshold lies between a calm leg (largest error about 0.2–0.4 rad,
+mostly the touch-down itself) and a leg that swings forward after landing (about 1.2 rad).
+
+What this means:
+- *Calm, symmetric landing.* Both front legs land and stay in the final pose, the left
+  and right legs alike. Their largest error after landing is about 0.2 rad, far below
+  the kick threshold. With 0 kicks in 1024 attempts, the chance of a kick in one
+  attempt is below about 0.3% (95% confidence).
+- *A short hop before the take-off.* The reference keeps the rear feet on the ground
+  until the flight, but the policy makes a quick hop that brings them 18–26 cm closer to
+  the box first. It happens even when the anchoring hardly moves the path (21 cm for
+  shifts within ±5 cm), and it grows with the forward shift (correlation 0.97 between
+  the shift and the distance). So it is the policy's own way of starting the jump closer
+  to the box. It is quick and does not cost any success.
+- *A brief rear-calf touch.* In 3 of 4 attempts a rear calf brushes the box's near edge
+  for about 57 ms right after touch-down; the robot then stands with all four feet on
+  the box. The cause is the plan's tight landing, which the policy's small landing error
+  then uses up. The Go2's rear knees point backwards. In the reference the rear feet land
+  7.2 cm inside the near edge, while the rear knees hang 14 cm behind it and only 3.5–4.5 cm
+  above the box top, so each rear calf lies almost flat across the edge.
+  - *Plan* (`reference_clearance.py`): the calf's center line passes only 2.6–3.2 cm from
+    the edge during the first 0.12 s after the landing.
+  - *Policy* (`eval.py --motion`): it lands the rear feet about 2 cm closer to the edge
+    (5.4 cm inside), and the calf's center line comes within 0.4 cm of the edge on average.
+    It is 0.1 cm in the attempts with a touch and 1.0 cm in those without, so a calf touches
+    once its center line is within about 1 cm (about the calf's radius).
+
+  The plan therefore leaves only about 1.5 cm of free space, less than the policy's landing
+  error. Removing the touch needs more room in the reference (4.3): rear feet further inside
+  the box, or rear legs folded less so the knees stay higher.
+
+*Video check* (`play.py --video`, rendered on an L40S GPU, because the A100s cannot
+render): the robot lands on the box, a rear calf briefly touches the box's near edge,
+and the robot then settles with all four feet on the box.
+
+*Limits.* Simulation only, with the same start/box ranges and friction/mass
+randomization as in training. The stress test below measures harder conditions.
+
+**Stress test.** The normal evaluation uses the shared ranges and a robot that starts
+standing still in the reference's first pose, centered on the box, with perfect sensing
+and no disturbances. The stress test (`stress.py`) makes one of these harder at a time,
+at growing levels, and measures the success rate (1024 attempts per level, evaluation
+rules). It shows which condition breaks the jump first and how much margin there is.
+The push comes only during the jump (crouch, take-off or flight): nobody pushes the robot
+in the task, and a push during the 1 s of standing still that success needs would only
+restart that second. `stress_report.py --breakdown` splits one run's attempts by start
+condition, to show which condition the failures come from.
+
+| Condition | Normal | Levels tested |
+| --- | --- | --- |
+| Start/box ranges widened around their nominal values (gap never below 0, start never closer than 0.35 m) | 1× | 1.25×, 1.5×, 2× |
+| Robot off-center sideways on the box face (as after an imperfect push) | 0 | ±0.05, ±0.10, ±0.15 m |
+| Start joint angles off the reference's first pose | 0 | ±0.05, ±0.10, ±0.20 rad |
+| Robot already moving at the start (x and y) | 0 | ±0.1, ±0.2, ±0.4 m/s |
+| One sudden push (velocity change in a random horizontal direction) at a random time during the jump, before the planned landing | none | 0.25, 0.5, 1.0 m/s |
+| Sensor noise on the observation: × (lin. vel. 0.1 m/s, ang. vel. 0.2 rad/s, gravity 0.05, joint angle 0.01 rad, joint vel. 1.5 rad/s, box and platform position 2 cm) | 0 | 0.5×, 1×, 2× |
+| Base mass range (1/level to level) | 1.1 | 1.15, 1.25, 1.4 |
+| Lowest friction (top stays 1.25) | 0.4 | 0.3, 0.2 |
+
+*Stress-test results* (jump 1, `model_1499.pt`, 1024 attempts per setting; the normal
+evaluation, with every condition at "Normal", succeeds 100%):
+
+| Condition | Success at each level |
+| --- | --- |
+| Start/box ranges widened | 1.25×: 99.7%, 1.5×: 95.8%, 2×: 73.9% |
+| Robot off-center sideways | 0.05 m: 100%, 0.10 m: 100%, 0.15 m: 99.2% |
+| Start joint angles off the first pose | 0.05 rad: 100%, 0.10 rad: 100%, 0.20 rad: 99.8% |
+| Robot already moving at the start | 0.1 m/s: 99.8%, 0.2 m/s: 100%, 0.4 m/s: 99.5% |
+| One push during the jump | 0.25 m/s: 99.7%, 0.5 m/s: 98.3%, 1.0 m/s: 52.4% |
+| Sensor noise | 0.5×: 99.9%, 1×: 99.9%, 2×: 96.7% |
+| Base mass range | 1.15: 100%, 1.25: 100%, 1.4: 100% |
+| Lowest friction | 0.3: 99.7%, 0.2: 99.8% |
+
+![Jump 1 stress test: success rate when one condition gets harder](figures/jump_tracking_ground_to_box_stress.png)
+
+What this means:
+- The jump does not care about a robot that starts off-center, in a slightly different
+  pose or already moving, about a lighter or heavier body, or about slippery feet: every
+  level stays at 99% or more.
+- Sensor noise at the level used by Isaac Lab's walking tasks (1×) does not matter. At
+  2× the success drops to 96.7%, mostly by the time limit: the noisy actions make the
+  robot shake, so it rarely stands still for the full second.
+- Pushes up to 0.5 m/s during the jump hardly matter (98.3%). A 1.0 m/s push fails about
+  half the attempts: 28% falls and 19% time limits.
+- Widening the start/box ranges to 1.5× still gives 95.8%, and 2× gives 73.9%.
+
+*Which conditions the 2× failures come from* (`--breakdown` of the 2× run; each row is
+a quarter of that condition's values, with all other conditions also at 2×):
+
+| Condition (shared range) | Success, from the smallest to the largest quarter |
+| --- | --- |
+| Box gap to the platform (0–0.15 m) | 0–0.075 m: 98.0%, 0.075–0.15 m: 96.5%, 0.15–0.22 m: 75.2%, 0.22–0.30 m: 27.3% |
+| Box rotation (±15°) | 0–7.5°: 90.6%, 7.5–15°: 81.1%, 15–22.5°: 71.5%, 22.5–30°: 53.9% |
+| Box sideways offset, robot heading, start distance | 70–78% in every quarter |
+
+The failures come from two conditions outside the shared ranges: a box more than
+0.15 m from the platform, and a box turned by more than 15°. While the gap stays inside
+its shared range, the jump succeeds 96.5–98% even with every other condition at 2×.
+Sideways offset, robot heading and start distance make no difference.
+
+*Limits of the stress test.* Each condition is made harder alone, never several at once
+(except in the widened-range rows, where all start/box ranges grow together). The jump
+is only robust inside the gap and rotation ranges it was trained on, so a push skill
+that leaves the box farther than 0.15 m from the platform or turned by more than 15°
+needs a jump trained on wider ranges.
+
+**How to run.**
+```bash
+python -m pytest -q tests/test_jump_from_tracking.py                       # fast checks, no simulator
+python scripts/jump_from_tracking/make_placeholder_reference.py            # placeholder references -> outputs/
+REF=outputs/jump_from_tracking/placeholder_jump_ground_to_box.npz          # omit --reference once references/ has the real file
+python scripts/jump_from_tracking/play.py --jump ground_to_box --open_loop --mode headless --duration 6 --reference $REF
+python scripts/jump_from_tracking/eval.py --jump ground_to_box --open_loop --rounds 1 --reference $REF
+python scripts/jump_from_tracking/train.py --jump ground_to_box --reference $REF       # --max_iterations 20 for a quick check
+python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --checkpoint logs/rsl_rl/go2_jump_track_ground_to_box/<run>/model_1499.pt
+python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --motion --checkpoint <run>/model_1499.pt   # + motion measures
+python scripts/jump_from_tracking/reference_clearance.py --jump ground_to_box --reference $REF   # the plan's rear knees and calves at the box edge (no simulator)
+python scripts/jump_from_tracking/play.py --jump ground_to_box --reference $REF --mode headless --video --duration 6 --checkpoint <run>/model_1499.pt
+# stress test: one eval per setting, then the table and plot
+for s in $(python scripts/jump_from_tracking/stress_report.py --plan); do
+  python scripts/jump_from_tracking/eval.py --jump ground_to_box --reference $REF --num_envs 512 --rounds 2 --stress $s --checkpoint <run>/model_1499.pt
+done
+python scripts/jump_from_tracking/stress_report.py --dir <run>/eval/stress
+python scripts/jump_from_tracking/stress_report.py --breakdown <run>/eval/stress/<...>_range_scale-2_<...>_trials.csv
+python scripts/jump_from_tracking/play.py --jump ground_to_box --reference $REF --num_envs 1 --stress push=0.5 --mode headless --video --duration 20 --checkpoint <run>/model_1499.pt
+```
+The same commands with `--jump box_to_platform` train and check jump 2. `eval.py` writes
+one shared trial-log row per attempt (`common/formats.py`) to `<run>/eval/`, plus a
+summary JSON; stress runs go to `<run>/eval/stress/`, with the setting in the file names.
+With `--motion` it also writes `<...>_motion.csv` (`motion_check.py`), one row per attempt:
+how far the anchoring shifts the planned path, how long both rear feet are in the air
+and how far they move forward before the planned front lift-off, each front leg's
+joint error to the final pose after landing (mean and maximum), how long a front or rear
+thigh or calf touches anything (only the feet should), and where each rear foot first
+touches after the front landing (how far inside the target's near edge, and whether it is
+on the target top), and how close each rear calf comes to that edge after the front
+landing. That one is the shortest side-view distance from the edge to the calf's
+center line (knee to foot), without the calf's thickness. It also measures each foot's slip
+after the landing: from its first touch to the end of the attempt, how far it slid while
+it stayed down, and how far it moved in all (more than it slid means it stepped). It also
+prints a short summary.
+`reference_clearance.py` computes the same distances for the reference itself (from its
+joint angles, in the nominal scene), so the plan and the policy can be compared.
+
+**Code.**
+- `go2_box_climb/envs/jump_from_tracking/`: `jump_env_cfg.py` (environment, reward
+  weights), `mdp.py` (reference and start-condition command, observation, rewards,
+  success termination, open-loop actions), `agents.py` (PPO), `plots.py` (jump plot),
+  `stress.py` (stress-test conditions and the sweep summary, Isaac-free).
+- `go2_box_climb/skills/jump/jump_from_tracking/` (Isaac-free): `reference.py`,
+  `start.py`, `kinematics.py`, `checks.py`, `observation.py`, `jump_math.py`,
+  `landing.py` (calm front-leg landing), `mirror.py` (left-right mirror image for training),
+  `motion_check.py` (motion measures for `eval.py --motion`),
+  `jump_policy.py` and `jump_skill.py` (`JumpTrackingSkill`, the `Skill` for the sequencer).
+- `scripts/jump_from_tracking/`, `tests/test_jump_from_tracking.py`.
+
+#### RL from scratch
 _Not started._
 
 ### 4.5 Push skill (MPPI)
