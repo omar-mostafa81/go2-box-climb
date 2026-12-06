@@ -32,6 +32,10 @@ policy is judged with the shared jump rules only):
     * early stop when the base is more than FAR_FROM_REFERENCE_M from the reference
     * early stop when the attempt breaks the jump rule (landing.py; mdp.jump_rule_broken;
       training rules "jump" only)
+    * ``add_tilt_stop()`` (train.py --tilt_stop, off by default): early stop when the body's
+      tilt is more than TILT_STOP_RAD from the plan's (mdp.tilt_off_reference)
+    * ``add_rear_hop_stop()`` (train.py --rear_hop_stop, off by default): early stop when the
+      rear feet hop before the flight (both up, a front foot down, over REAR_HOP_S; mdp.RearHopBeforeJump)
     * RSI_PROB of the attempts start part-way through the jump (reference state initialization)
     * curriculum: the start/box ranges grow from nominal to the full shared ranges between
       RANDOMIZATION_RAMP_ITERATIONS
@@ -41,6 +45,8 @@ policy is judged with the shared jump rules only):
 evaluation, for the stress test (stress.py): wider ranges, imperfect starts, a push
 during the jump, sensor noise, mass and friction.
 """
+
+import math
 
 import isaaclab.envs.mdp as base_mdp
 from isaaclab.envs import ManagerBasedRLEnvCfg
@@ -120,6 +126,14 @@ FEET_BODIES = SceneEntityCfg("robot", body_names=list(mdp.FEET), preserve_order=
 
 # ---- Training aids (see the module docstring) ------------------------------------------
 FAR_FROM_REFERENCE_M = 0.3  # early stop when the base is farther than this from the reference [m]
+# Early stop when the body's tilt is farther than this from the plan's (train.py --tilt_stop, off by default)
+# [rad]. In the plan's flight (eval.py --motion) a plan-like body stays within 17 deg of the plan in every
+# attempt (v7b), while a policy that skips the take-off nose-up and dives later is 52-66 deg off at its worst
+TILT_STOP_RAD = math.radians(30.0)
+# Early stop when, before the flight, both rear feet have been in the air while a front foot was down for more
+# than this in total (train.py --rear_hop_stop, off by default) [s]. The plan: 0. A rear hop seen in evaluation:
+# 124-159 ms on average. 4 policy steps leave room for a start that drops 2 cm (part-way starts, about 64 ms)
+REAR_HOP_S = 0.08
 RSI_PROB = 0.5  # share of attempts that start part-way through the jump
 RANDOMIZATION_RAMP_ITERATIONS = (200, 1000)  # start/box ranges: nominal before, full after
 BASE_MASS_RANGE = (1 / 1.1, 1.1)  # base mass scale (TO's MuJoCo check: the plan is sensitive to mass)
@@ -281,6 +295,8 @@ class TerminationsCfg:
         func=mdp.far_from_reference, params={"command_name": COMMAND, "max_distance": FAR_FROM_REFERENCE_M}
     )
     jump_rule_broken = DoneTerm(func=mdp.jump_rule_broken, params={"command_name": COMMAND})
+    tilt_off_reference: DoneTerm | None = None  # off unless JumpTrackEnvCfg.add_tilt_stop()
+    rear_hop: DoneTerm | None = None  # off unless JumpTrackEnvCfg.add_rear_hop_stop()
 
 
 @configclass
@@ -353,11 +369,36 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
         )
         return self
 
+    def add_tilt_stop(self) -> "JumpTrackEnvCfg":
+        """Training-only early stop (train.py --tilt_stop): the body's tilt is more than TILT_STOP_RAD away
+        from the plan's at the same time (mdp.tilt_off_reference). Off by default; eval_mode removes it."""
+        self.terminations.tilt_off_reference = DoneTerm(
+            func=mdp.tilt_off_reference, params={"command_name": COMMAND, "max_angle": TILT_STOP_RAD}
+        )
+        return self
+
+    def add_rear_hop_stop(self) -> "JumpTrackEnvCfg":
+        """Training-only early stop (train.py --rear_hop_stop): before the flight, both rear feet in the air
+        while a front foot is down for more than REAR_HOP_S in total (mdp.RearHopBeforeJump). Off by default;
+        eval_mode removes it."""
+        self.terminations.rear_hop = DoneTerm(
+            func=mdp.RearHopBeforeJump,
+            params={
+                "command_name": COMMAND,
+                "sensor_cfg": FEET_SENSOR,
+                "threshold": FOOT_CONTACT_FORCE,
+                "max_air_s": REAR_HOP_S,
+            },
+        )
+        return self
+
     def eval_mode(self) -> "JumpTrackEnvCfg":
         """Judge with the shared jump rules only (eval.py, play.py): no early stop on drifting from the
         reference, every attempt from the start, full start/box ranges."""
         self.terminations.far_from_reference = None
         self.terminations.jump_rule_broken = None  # eval.py reports the jump rule per attempt instead
+        self.terminations.tilt_off_reference = None
+        self.terminations.rear_hop = None
         self.commands.jump_reference.rsi_prob = 0.0
         self.commands.jump_reference.randomization_ramp_steps = None
         self.events.box_material = None  # the shared box friction (stress box_friction checks others)

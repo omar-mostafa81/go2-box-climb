@@ -34,7 +34,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (
     settle_steps,
     success_now,
 )
-from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle
+from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle, tilt_between
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     JumpState,
     check_rules,
@@ -44,6 +44,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     update_feet_down,
     update_front_landing,
     update_jump,
+    update_rear_hop,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.motion_check import flight_pose_score
 from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observation
@@ -188,6 +189,11 @@ class JumpReferenceCommand(CommandTerm):
         """(N,) True once the attempt has broken the jump rule (landing.py)."""
         self._update_jump()
         return self.jump.void
+
+    def jump_state(self) -> JumpState:
+        """The attempt's jump state (landing.JumpState), advanced to this policy step."""
+        self._update_jump()
+        return self.jump
 
     def jump_ok(self) -> torch.Tensor:
         """(N,) True once the attempt has made a real jump: all four feet came down on the target top (landing.py)."""
@@ -499,6 +505,54 @@ def far_from_reference(env: ManagerBasedRLEnv, command_name: str, max_distance: 
     ref = reference_term(env, command_name).targets()
     p = _t(env.scene["robot"].data.root_pos_w) - env.scene.env_origins
     return torch.linalg.norm(p - ref.base_pos, dim=-1) > max_distance
+
+
+def tilt_off_reference(env: ManagerBasedRLEnv, command_name: str, max_angle: float) -> torch.Tensor:
+    """Training only (train.py --tilt_stop): the body is tilted more than ``max_angle`` [rad] away from the
+    reference's tilt at the same time (roll and pitch together, heading ignored: jump_math.tilt_between).
+
+    Measured against the plan, not against level: the plan itself pitches about 34 deg nose-up at
+    take-off. Ends attempts whose body rotation leaves the plan (e.g. no nose-up at take-off, then a
+    nose-down dive in the flight), so such a take-off stops paying at once, as for the jump rule.
+    Not used in evaluation.
+    """
+    ref = reference_term(env, command_name).targets()
+    return tilt_between(_t(env.scene["robot"].data.root_quat_w), ref.base_quat) > max_angle
+
+
+class RearHopBeforeJump(ManagerTermBase):
+    """Training only (train.py --rear_hop_stop): before the flight, both rear feet have been in the air while
+    a front foot was down for more than ``max_air_s`` in total (landing.update_rear_hop).
+
+    The plan keeps its rear feet down until its flight. A policy that hops its rear feet forward first
+    (one did, 13-34 cm, even from the planned start) breaks no jump rule, because the front feet stay
+    down; this stop ends such an attempt, as the jump-rule stop does for a full hop. Not used in evaluation.
+    """
+
+    def __init__(self, cfg: TerminationTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.air = torch.zeros(env.num_envs, device=env.device)
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        if env_ids is None:
+            self.air[:] = 0.0
+        else:
+            self.air[torch.as_tensor(env_ids, device=self.air.device, dtype=torch.long)] = 0.0
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        command_name: str,
+        sensor_cfg: SceneEntityCfg,
+        threshold: float,
+        max_air_s: float,
+    ) -> torch.Tensor:
+        jump = reference_term(env, command_name).jump_state()
+        f = _t(env.scene.sensors[sensor_cfg.name].data.net_forces_w)[:, sensor_cfg.body_ids, :]
+        contact = torch.linalg.norm(f, dim=-1) > threshold
+        before = (env.episode_length_buf > 0) & jump.grounded & ~jump.used  # this attempt's data, before the flight
+        update_rear_hop(self.air, before, contact, env.step_dt)
+        return self.air > max_air_s
 
 
 def jump_rule_broken(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:

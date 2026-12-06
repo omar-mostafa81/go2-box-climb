@@ -69,6 +69,21 @@ def tilt_of(q: torch.Tensor) -> torch.Tensor:
     return torch.acos((1.0 - 2.0 * (x * x + y * y)).clamp(-1.0, 1.0))
 
 
+def tilt_between(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """How differently two orientations are tilted (roll and pitch together) [rad], in [0, pi].
+
+    Each orientation's heading is removed first, then the angle between the two up axes is taken,
+    so the same roll and pitch at another heading gives 0.
+    """
+
+    def level(q: torch.Tensor) -> torch.Tensor:  # q with its heading taken out
+        return quat_mul(quat_from_yaw(-yaw_of(q)), q)
+
+    up = torch.tensor([0.0, 0.0, 1.0], dtype=a.dtype, device=a.device).expand(a.shape[:-1] + (3,))
+    cos = torch.sum(quat_rotate(level(a), up) * quat_rotate(level(b), up), dim=-1)
+    return torch.acos(cos.clamp(-1.0, 1.0))
+
+
 def roll_pitch_of(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Roll (about the body x axis) and pitch (about y) of q [rad], as in yaw-pitch-roll angles.
 

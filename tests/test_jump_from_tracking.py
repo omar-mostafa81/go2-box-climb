@@ -69,6 +69,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     update_feet_down,
     update_front_landing,
     update_jump,
+    update_rear_hop,
 )
 from go2_box_climb.skills.jump.jump_from_tracking.mirror import (
     augment_with_mirror,
@@ -159,6 +160,16 @@ def test_quaternion_helpers():
     assert M.quat_angle(_yaw_quat(0.3), _yaw_quat(-0.2)).item() == pytest.approx(0.5, abs=1e-4)
     assert M.tilt_of(_yaw_quat(1.0)).item() == pytest.approx(0.0, abs=1e-6)
     assert M.tilt_of(_pitch_quat(math.pi / 2)).item() == pytest.approx(math.pi / 2, abs=1e-5)
+
+
+def test_tilt_between():
+    nose_up, nose_down = _pitch_quat(math.radians(-34.0)), _pitch_quat(math.radians(20.0))
+    assert M.tilt_between(nose_up, nose_down).item() == pytest.approx(math.radians(54.0), abs=1e-5)
+    assert M.tilt_between(_yaw_quat(0.4), _yaw_quat(-0.3)).item() == pytest.approx(0.0, abs=1e-6)  # heading only
+    turned = M.quat_mul(_yaw_quat(0.4), nose_down)  # the same tilt with another heading
+    assert M.tilt_between(turned, nose_down).item() == pytest.approx(0.0, abs=1e-3)
+    rolled = torch.tensor([[math.sin(0.1), 0.0, 0.0, math.cos(0.1)]])  # 0.2 rad about +x
+    assert M.tilt_between(rolled, _pitch_quat(0.0)).item() == pytest.approx(0.2, abs=1e-5)
 
 
 # --- reference lookup ----------------------------------------------------------------
@@ -820,6 +831,25 @@ def test_feet_stay_after_landing():
     assert feet_moved_cost(down, down_xy, xy + 10.0, 0.1).item() == pytest.approx(1.0)
 
 
+def test_rear_hop():
+    """Only both rear feet up while a front foot is down, before the flight, adds up (one row per case)."""
+    dt = C.POLICY_DT
+    contact = torch.tensor(
+        [
+            [True, True, False, False],  # rear hop
+            [True, False, False, False],  # rear hop, one front foot down
+            [True, True, True, False],  # one rear foot up: a step, not a hop
+            [False, False, False, False],  # all four up: a flight, not a rear hop
+            [True, True, False, False],  # rear hop, but not before the flight
+        ]
+    )
+    before = torch.tensor([True, True, True, True, False])
+    air = torch.zeros(5)
+    for _ in range(3):
+        update_rear_hop(air, before, contact, dt)
+    assert air.tolist() == pytest.approx([3 * dt, 3 * dt, 0.0, 0.0, 0.0])
+
+
 # --- motion measures (eval.py --motion) ------------------------------------------------------
 
 
@@ -968,7 +998,7 @@ def test_take_off_summary():
     assert take_off_summary(rows[2:]) == []
 
 
-def _pitch_quat(pitch: float) -> list[float]:
+def _pitch_xyzw(pitch: float) -> list[float]:
     """(x, y, z, w) of a rotation by pitch [rad] about +y (> 0: nose down)."""
     return [0.0, math.sin(pitch / 2), 0.0, math.cos(pitch / 2)]
 
@@ -976,7 +1006,7 @@ def _pitch_quat(pitch: float) -> list[float]:
 def test_flight_pose():
     q = torch.as_tensor(C.DEFAULT_JOINT_POS, dtype=torch.float64).repeat(2, 1)
     q[1, list(REAR_THIGHS)] = torch.tensor([1.2, 1.4], dtype=torch.float64)
-    p = flight_pose(torch.tensor([_pitch_quat(0.0), _pitch_quat(0.3)], dtype=torch.float64), q)
+    p = flight_pose(torch.tensor([_pitch_xyzw(0.0), _pitch_xyzw(0.3)], dtype=torch.float64), q)
     assert p["pitch"].tolist() == pytest.approx([0.0, 0.3])
     assert p["rear_thigh"][1].item() == pytest.approx(1.3)  # mean of left and right
     assert p["rear_calf"][1].item() == pytest.approx(q[1, list(REAR_CALVES)].mean().item())
@@ -984,7 +1014,7 @@ def test_flight_pose():
     # level body, default pose: the rear feet are as high as in the base frame, relative to the front feet
     feet_z = foot_positions_base(q[:1])[0, :, 2]
     assert p["rear_over_front"][0].item() == pytest.approx((feet_z[2:].mean() - feet_z[:2].mean()).item(), abs=1e-9)
-    nose_down = flight_pose(torch.tensor([_pitch_quat(0.3)], dtype=torch.float64), q[:1])
+    nose_down = flight_pose(torch.tensor([_pitch_xyzw(0.3)], dtype=torch.float64), q[:1])
     assert nose_down["rear_over_front"].item() > p["rear_over_front"][0].item() + 0.05  # the rear end goes up
 
 
@@ -1037,7 +1067,7 @@ def _flight_track() -> ReferenceTrack:
     ref = JumpReference(
         t=t,
         base_pos=np.stack([t, np.zeros_like(t), np.full_like(t, 0.3)], axis=1),
-        base_quat=np.array([_pitch_quat(x - 0.4) for x in t]),
+        base_quat=np.array([_pitch_xyzw(x - 0.4) for x in t]),
         joint_pos=np.tile(C.DEFAULT_JOINT_POS, (len(t), 1)),
         foot_contact=contact,
     )
@@ -1064,7 +1094,7 @@ def test_flight_pose_score():
     rear = list(REAR_THIGHS + REAR_CALVES)
     q[2, rear] += 1.0  # every rear thigh/calf 1 rad off
     q[3, :4] += 0.5  # the hips are not part of the score
-    quat = torch.tensor([_pitch_quat(0.0), _pitch_quat(0.35), _pitch_quat(0.0), _pitch_quat(0.0), _pitch_quat(0.0)])
+    quat = torch.tensor([_pitch_xyzw(0.0), _pitch_xyzw(0.35), _pitch_xyzw(0.0), _pitch_xyzw(0.0), _pitch_xyzw(0.0)])
     time = torch.tensor([0.4, 0.4, 0.4, 0.4, 0.1])  # the last one is before the flight window
     s = flight_pose_score(time, track, quat, q, std_pitch=0.35, std_rear=1.0)
     e = math.exp(-1.0)

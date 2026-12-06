@@ -18,6 +18,10 @@ Real training (no window), with the final reference in references/:
 and rear thigh/calf angles close to the plan (jump_env_cfg.add_flight_pose). eval.py --motion
 measures the same in its "Flight" lines.
 
+--tilt_stop ends a training attempt when the body is tilted more than 30 deg away from the plan's tilt at
+the same time (jump_env_cfg.add_tilt_stop; off by default, never in evaluation). --rear_hop_stop ends it when
+the rear feet hop before the flight while a front foot stays down (jump_env_cfg.add_rear_hop_stop; same).
+
 --load <checkpoint> continues training from a trained policy (fine-tuning, e.g. after a reward
 change), with the full start ranges from the first iteration (no curriculum); --max_iterations
 then counts the extra iterations.
@@ -58,6 +62,16 @@ parser.add_argument(
     action="store_true",
     help="Add the flight-look reward: body pitch and rear legs close to the plan in its flight (off by default).",
 )
+parser.add_argument(
+    "--tilt_stop",
+    action="store_true",
+    help="Training-only early stop: the body tilted more than 30 deg away from the plan's tilt (off by default).",
+)
+parser.add_argument(
+    "--rear_hop_stop",
+    action="store_true",
+    help="Training-only early stop: the rear feet hop (both up, a front foot down) before the flight (off by default).",
+)
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
@@ -89,6 +103,10 @@ def main():
     env_cfg = JumpTrackEnvCfg().configure(args.jump, str(reference)).set_rules(args.rules)
     if args.flight_pose:
         env_cfg.add_flight_pose()
+    if args.tilt_stop:
+        env_cfg.add_tilt_stop()
+    if args.rear_hop_stop:
+        env_cfg.add_rear_hop_stop()
     env_cfg = resolve_presets(env_cfg)
     if args.load:  # the loaded policy already handles the full start ranges: no curriculum from nominal again
         env_cfg.commands.jump_reference.randomization_ramp_steps = None
@@ -114,6 +132,8 @@ def main():
     print(f"[INFO] Jump {args.jump}: {args.num_envs} robots, {agent_cfg.max_iterations} iterations")
     print(f"[INFO] Training rules: {args.rules} ({RULES[args.rules]})")
     print(f"[INFO] Flight-look reward (--flight_pose): {'on' if args.flight_pose else 'off'}")
+    print(f"[INFO] Tilt early stop (--tilt_stop): {'on' if args.tilt_stop else 'off'}")
+    print(f"[INFO] Rear-hop early stop (--rear_hop_stop): {'on' if args.rear_hop_stop else 'off'}")
     print(f"[INFO] Reference: {reference}")
     print(f"[INFO] Logging to: {log_dir}")
 

@@ -82,8 +82,9 @@ FRONT_LEG_JOINTS = tuple(i for i, name in enumerate(C.JOINT_NAMES) if name.start
 FRONT_LEFT_JOINTS = tuple(i for i, name in enumerate(C.JOINT_NAMES) if name.startswith("FL_"))
 FRONT_RIGHT_JOINTS = tuple(i for i, name in enumerate(C.JOINT_NAMES) if name.startswith("FR_"))
 
-#: Indices of the front feet in FEET order.
+#: Indices of the front feet and of the rear feet in FEET order.
 FRONT_FEET = (FEET.index("FL"), FEET.index("FR"))
+REAR_FEET = (FEET.index("RL"), FEET.index("RR"))
 
 #: A flight needs nothing touching for this many policy steps in a row (one step can be a contact flicker).
 MIN_FLIGHT_STEPS = 2
@@ -452,3 +453,17 @@ def feet_moved_cost(down: torch.Tensor, down_xy: torch.Tensor, feet_xy: torch.Te
     cost = 1.0 - torch.exp(-torch.sum(torch.square(feet_xy - down_xy), dim=-1) / std**2)
     n = down.float().sum(dim=-1)
     return torch.where(down, cost, torch.zeros_like(cost)).sum(dim=-1) / n.clamp(min=1.0)
+
+
+def update_rear_hop(air: torch.Tensor, before: torch.Tensor, foot_contact: torch.Tensor, dt: float) -> None:
+    """Add up, in place, the time with both rear feet in the air while a front foot is down, before the
+    flight: a rear hop (the plan keeps its rear feet down until its flight; training stop
+    jump_env_cfg.add_rear_hop_stop). All four feet up is a flight (the jump rule judges it), not a rear hop.
+
+    air: (N,) [s], changed in place; before: (N,) bool, the robot has stood on something since the reset
+    and its one flight has not started (JumpState.grounded & ~used, contact data from this attempt);
+    foot_contact: (N, 4) bool, FEET order; dt: policy time step [s].
+    """
+    rear_up = ~foot_contact[:, list(REAR_FEET)].any(dim=-1)
+    front_down = foot_contact[:, list(FRONT_FEET)].any(dim=-1)
+    air.add_((before & rear_up & front_down).float() * dt)
