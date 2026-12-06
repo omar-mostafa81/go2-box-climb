@@ -131,8 +131,6 @@ class JumpStartCommand(CommandTerm):
     def _resample_command(self, env_ids: Sequence[int]):
         ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
         n = len(ids)
-        if n == 0:
-            return
         for k in EVENTS:
             self.last[k][ids] = self.ever[k][ids].float()
             self.ever[k][ids] = False
@@ -147,7 +145,7 @@ class JumpStartCommand(CommandTerm):
                 self.push_v[ids] = v * (torch.rand(n, device=self.device, generator=self.push_gen) < c.push_prob)
             self.pushed[ids] = False
         scale = self.randomization_scale()
-        s = sample_start(self.task, n, self.device, scale, self.box_size[ids], c.start_distance, c.start_side)
+        s = sample_start(self.task, n, self.device, scale, self.box_size[ids], c.start_side)
         self.attempt.reset(ids)
         self.ok_steps[ids] = 0
         origins = self._env.scene.env_origins[ids]
@@ -207,8 +205,7 @@ class JumpStartCommandCfg(CommandTermCfg):
     jump: str = "double"  # checks.TASKS
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)  # only at resets: each reset is a new attempt
     randomization_ramp_steps: tuple[int, int] | None = None  # curriculum in env steps; None = full ranges
-    start_distance: tuple[float, float] | None = None  # [m] robot behind the box face (variant dr)
-    start_side: tuple[float, float] | None = None  # [m] robot sideways of the face's middle, either side (condition, dr)
+    start_side: tuple[float, float] | None = None  # [m] robot sideways of the face's middle, either side (condition start_side)
     push_speed: float = 0.0  # [m/s] one push per attempt (condition)
     push_time_range: tuple[float, float] = (0.0, 1.5)  # [s] after the attempt's start
     box_sizes: tuple[tuple[float, float, float], ...] | None = None  # the spawner's boxes, one per env round-robin
@@ -287,7 +284,6 @@ class PairJointPositionAction(JointPositionAction):
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         self._processed_actions = self._offset.clone()  # hold the default pose until the first action
-        self._env = env
         self.delay = None
         span = (0, max(d for _, d in cfg.delay_schedule)) if cfg.delay_schedule else tuple(cfg.delay_steps)
         if span != (0, 0):
@@ -301,9 +297,10 @@ class PairJointPositionAction(JointPositionAction):
 
     def process_actions(self, actions: torch.Tensor):
         self._raw_actions[:] = actions
+        actions = expand_pair_actions(self._raw_actions)
         if self.history is not None:  # once per policy step, in last_action's form
-            self.history.push(expand_pair_actions(self._raw_actions))
-        target = expand_pair_actions(self._raw_actions) * self._scale + self._offset
+            self.history.push(actions)
+        target = actions * self._scale + self._offset
         self._processed_actions = target if self.delay is None else self.delay(target)
 
     def reset(self, env_ids: Sequence[int] | None = None) -> None:

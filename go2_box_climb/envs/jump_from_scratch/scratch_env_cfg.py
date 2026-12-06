@@ -138,7 +138,6 @@ SPOILS_DOWNBOX = ["early_touch", "obstacle_contact", "fall_contact", "fall_tilt"
 UPRIGHT_WEIGHT = -5.0
 S2R_GAINS = (0.8, 1.0)
 DR_PUSH_SPEED, DR_PUSH_PROB = (0.0, 1.0), 0.5  # [m/s] one push in half the attempts, at a uniform time and direction
-DR_START_SIDE, DR_START_DISTANCE = (0.0, 0.20), (0.35, 0.80)  # [m]
 DR_BOX_TOPS = (0.50, 0.525, 0.55, 0.575, 0.60)  # [m] square tops, BOX_SIZE's height
 DR_BOX_FRICTION, DR_GROUND_FRICTION = (0.3, 1.0), (0.5, 1.5)  # the ground is one plane, so the bodies' range carries it
 
@@ -198,7 +197,6 @@ def apply_variant(env_cfg: "JumpScratchEnvCfg", variant: str) -> None:
         cmd.push_prob, cmd.push_speed_range = DR_PUSH_PROB, DR_PUSH_SPEED
         cmd.push_time_range = (0.0, time_limit(cmd.jump))
         if base == "dr_safe":
-            cmd.start_side, cmd.start_distance = DR_START_SIDE, DR_START_DISTANCE
             _boxes(env_cfg, [(top, top, C.BOX_SIZE[2]) for top in DR_BOX_TOPS])
         friction = (BODY_FRICTION[0] * DR_GROUND_FRICTION[0], BODY_FRICTION[1] * DR_GROUND_FRICTION[1])
         env_cfg.events.physics_material.params["static_friction_range"] = friction

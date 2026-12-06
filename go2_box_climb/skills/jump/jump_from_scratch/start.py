@@ -54,16 +54,14 @@ def box_half_extent_x(box_yaw: torch.Tensor, box_size: torch.Tensor) -> torch.Te
     return box_size[:, 0] / 2 * torch.cos(box_yaw).abs() + box_size[:, 1] / 2 * torch.sin(box_yaw).abs()
 
 
-def sample_start(task: str, n: int, device, scale: float, box_size, start_distance=None, start_side=None) -> StartConditions:
+def sample_start(task: str, n: int, device, scale: float, box_size, start_side=None) -> StartConditions:
     """The box pushed at the platform with placement errors; the robot on the ground before it, or (downbox) on the platform
-    top facing it. start_distance and start_side (lo, hi) [m] change the ground start; its draws keep the nominal order."""
+    top facing it. start_side (lo, hi) [m] moves the ground start sideways, drawn after the nominal draws."""
     gap = _u(n, _scaled(C.BOX_GAP_RANGE, 0.0, scale), device)  # platform face to the box's nearest corner
     offset_y = _u(n, _scaled(C.BOX_LATERAL_RANGE, 0.0, scale), device)
     turn = _u(n, _scaled(C.BOX_YAW_RANGE, 0.0, scale), device)
     lo, hi = _scaled(C.JUMP1_START_DISTANCE, NOMINAL_START_DISTANCE, scale)
     lo = max(lo, float(C.JUMP1_START_DISTANCE[0]))  # head never inside the box
-    if start_distance is not None and task != "downbox":
-        lo, hi = start_distance
     distance = _u(n, (lo, hi), device)
     yaw = _u(n, _scaled(C.JUMP_START_YAW, 0.0, scale), device)
     box_pos = torch.zeros(n, 3, device=device)
