@@ -365,8 +365,8 @@ _Not started._
 with a training note in its `README.md`. Jump 1 (ground → box) follows the edge-clearance
 reference from 4.3 (`jump_ground_to_box_edge_clearance.npz`). On a box with friction 1.0 it
 succeeds in all 1024 evaluation attempts, and every success is one clean jump (see Results).
-Both jumps in a row also succeed in all 1024 attempts. Jump 2 (box → platform) uses the
-same pipeline; its training and results are in the policies' `README.md`.
+Jump 2 (box → platform) uses the same pipeline and succeeds in all 1024 attempts on the
+same box. Both jumps in a row also succeed in all 1024 attempts.
 
 **What it does.** One PPO policy per jump (ground → box, box → platform) turns the
 robot's state and the jump's **reference** into 12 joint targets at 50 Hz. The
@@ -411,6 +411,12 @@ its own; trajectory optimization is not run at deployment.
   jump: one flight from the ground straight onto the box top, every foot's first touch on
   the box top, all four feet down within 0.3 s, and no leg or body part touching anything.
   In training, an attempt that breaks this rule ends at once (see Training aids).
+  Jump 2 trains with looser *landing rules* (`train.py --rules landing`): the landing
+  rewards need a flight whose every first touch is on the platform top, the success bonus
+  is paid for any success, and no attempt ends for breaking a rule. *Why:* a jump-2 policy
+  trained with the strict rule did not learn to land (0% success, it fell after landing).
+  The evaluation judges both jumps by the same shared success rule and reports the strict
+  rule for each attempt.
 - *Feet stay where they land* (`landing.py`). After the landing, the base-position reward
   still pulls the robot toward the plan's final position. A robot that lands a little
   short could step its front feet forward to get there. So from the robot's front landing
@@ -438,19 +444,24 @@ its own; trajectory optimization is not run at deployment.
   (from the leg geometry of the Go2 model). It is not physically planned; it only lets
   every part be built and checked.
 
-**Start conditions** (every attempt, ranges from `common/constants.py`, the same as
-the box-placement study):
+**Start conditions** (every attempt, ranges from `common/constants.py`; jump 1's are the
+same as the box-placement study):
 
-| What | Range |
-| --- | --- |
-| Box gap to the platform face (to the box's nearest corner, so a rotated box never overlaps the platform) | 0–0.15 m |
-| Box sideways offset / rotation | ±0.15 m / ±15° |
-| Robot heading: jump 1 relative to +x (the jump direction); jump 2 relative to the box (so all feet stay on a rotated box) | ±10° |
-| Jump 1: base behind the middle of the box's front face | 0.35–0.60 m |
-| Jump 2: base on the box, where the reference starts relative to the box | — |
+| What | Jump 1 (ground → box) | Jump 2 (box → platform) |
+| --- | --- | --- |
+| Box gap to the platform face (to the box's nearest corner, so a rotated box never overlaps the platform) | 0–0.15 m | 6 cm, fixed |
+| Box sideways offset | ±0.15 m | ±0.15 m |
+| Box rotation | ±15° | none (square to the platform) |
+| Robot heading, relative to the jump direction | ±10° | ±10° |
+| Robot start | base 0.35–0.60 m behind the middle of the box's front face | on the box, where jump 2's plan starts (the final pose of jump 1's plan), moved along x by up to ±1 cm and sideways with the box |
 
 The robot starts in the reference's first pose (joint angles, base height, body tilt),
-standing still.
+standing still. *Why jump 2's start is so narrow:* the box position and the start come
+from the TO part's box-position study (4.3). At 6 cm every checked case lands without a
+bounce. Starting closer, the head meets the platform face while the robot crouches;
+starting farther, the jump is longer than the motors can push for. Jump 2 therefore
+needs jump 1 to end where its plan ends, and the push skill to leave the box 6 cm from
+the platform, square to it (the team leader still has to approve this box position).
 
 **Observations (77).** No scaling; "body frame" = the robot's current base frame.
 
@@ -472,8 +483,8 @@ tracking rewards compare the robot with the reference at that time.
 **Actions (12).** Joint targets = default pose + 0.25 × action, PD control (Kp 25,
 Kd 0.5, 200 Hz): the shared robot contract.
 
-**Rewards** (the values of the trained jump-1 policy). Tracking terms are
-exp(−error²/std²), 1 when perfect.
+**Rewards** (the same for both jumps, except where the table says otherwise). Tracking
+terms are exp(−error²/std²), 1 when perfect.
 
 | Term | Weight | std | Purpose |
 | --- | --- | --- | --- |
@@ -485,8 +496,8 @@ exp(−error²/std²), 1 when perfect.
 | foot contacts match the plan (fraction of feet) | +0.5 | — | take off and land on time |
 | feet on the target surface (fraction), from the planned landing on | +1.0 | — | be on the box (platform) after the landing |
 | feet that touch something do not slide (their horizontal speed) | +1.0 | 0.2 m/s | no sliding feet |
-| feet moved from where they came down, from the robot's front landing on | −3.0 | 0.1 m | no step forward after the landing |
-| flight look: body pitch and rear thigh/calf angles close to the plan, in the plan's flight (`--flight_pose`) | +5.0 | 0.35 rad (pitch), 1.0 rad (rear legs) | fly like the plan |
+| feet moved from where they came down, from the robot's front landing on (jump 2: second training stage only) | −3.0 | 0.1 m | no step forward after the landing |
+| flight look: body pitch and rear thigh/calf angles close to the plan, in the plan's flight (`--flight_pose`; jump 1 only) | +5.0 | 0.35 rad (pitch), 1.0 rad (rear legs) | fly like the plan |
 | success (once, only after one real jump) | +250 | — | land and settle |
 | fall (once) | −250 | — | avoid falls |
 | action change², torque², joint acceleration², joint limits | −0.01, −2e-4, −2.5e-7, −5.0 | — | smooth, low effort |
@@ -548,6 +559,12 @@ leader's approval.
 (action std) starting at 1.0, 5 epochs × 4 mini-batches. Jump 1 trains for 2000 iterations
 from scratch (about 2.2 h on one A100), with the flight-look reward and the tilt and
 rear-hop stops on (`train.py --flight_pose --tilt_stop --rear_hop_stop --max_iterations 2000`).
+Jump 2 trains in two stages, both with the landing rules and without the flight-look
+reward or the tilt and rear-hop stops: 1500 iterations from scratch, then 500 more from
+that policy with the cost for feet that move after the landing (`feet_moved`) added.
+*Why two stages:* after the first stage the front feet landed early and then moved about
+41 cm forward on the platform, and only about 61% of the attempts succeeded. The extra
+500 iterations fixed both (see Results).
 Every update also uses the mirror
 image of each sample (rsl_rl's symmetry data augmentation, see *Left-right mirroring*), so
 it learns from twice the samples. Episodes are not started at random
@@ -580,11 +597,6 @@ On a box with friction 0.5 the feet get only 0.2–0.63 friction on the box top,
 attempt in five fails, mostly by tipping over. The friction sweep in the stress test below
 gives 64.6% at 0.5 and at least 98.5% from 0.6 up, so the jump needs a box at least that
 grippy.
-
-*Both jumps in a row* (`chain.py`, box friction 1.0, 1024 attempts): jump 2 starts wherever
-jump 1 ended, with no reset in between. 100% of the attempts end on the platform. Jump 1 ends
-on average 0.1 cm from where jump 2's plan starts (5–95%: 1.2 cm closer to the platform to
-1.7 cm farther), because jump 2's plan starts in the final pose of the edge-clearance plan.
 
 *Training curves.* The success rate during training stays low and almost every attempt
 reaches the time limit. This is most likely because training actions include PPO's random
@@ -625,10 +637,9 @@ What this means:
   feet move 9–13 cm forward, while the plan keeps them in place. Both rear feet are off the
   ground together for only 15–27 ms (about one policy step), so this is no longer a hop.
 
-*Video check* (`play.py --video` for jump 1 alone and `chain.py --video` for both jumps,
-rendered on an L40S GPU, because the A100s cannot render): the videos show the same clean
-jump as the numbers: one flight onto the box top, no leg touching the edge, and a calm
-stand. In the chain the robot then jumps on to the platform.
+*Video check* (`play.py --video`, rendered on an L40S GPU, because the A100s cannot
+render): the video shows the same clean jump as the numbers: one flight onto the box top,
+no leg touching the edge, and a calm stand.
 
 *Limits.* Simulation only, with the same start/box ranges and friction/mass
 randomization as in training. The stress test below measures harder conditions.
@@ -707,6 +718,77 @@ The first two are outside the shared ranges; the last one is inside them (they s
 is at box friction 1.0, the value the released jumps are made for; the shared value is
 still 0.5.
 
+**Results: jump 2 (box → platform).** Trained on the reference `jump_box_to_platform.npz`
+from 4.3 (box 6 cm from the platform face; it starts in the final pose of the edge-clearance
+jump 1). Stage 1: run `2026-12-04_00-32-06_to6cm_landing` (`model_1499.pt`). Stage 2:
+run `2026-12-05_11-34-14_to6cm_feetstay_ft_landing`, final checkpoint `model_1998.pt`,
+released as `policies/jump_from_tracking/box_to_platform.pt`.
+
+*Evaluation* (`eval.py`, 1024 attempts per box friction, the same rules as for jump 1):
+
+| Policy | Box friction 1.0 | Box friction 0.5 (today's shared value) |
+| --- | --- | --- |
+| After stage 1 (1500 iterations, no `feet_moved` cost) | about 61% | about 61% |
+| After stage 2 (the released policy) | 100% | 71.1% |
+
+*Feet after the landing* (`eval.py --motion`, box friction 1.0): after the first stage the
+front feet land early and then move about 41 cm forward on the platform. After the second
+stage they move 1.5 cm on average after touch-down, about as much as they slide (1.6 cm):
+the robot no longer steps after the landing, it stays where it lands.
+
+*Training curves.* In stage 1, most early attempts end by the early stop (base more than
+0.3 m from the reference). From about iteration 300 on, almost every attempt reaches the
+time limit, for the same reason as in jump 1 (the exploration noise keeps the body
+shaking). By the end of stage 1 the base tracking error falls from about 0.10 m to about
+0.04 m, and the joint error from about 1.0 to 0.32 rad. Stage 2 starts with the full start
+ranges. Adding the `feet_moved` cost unsettles the policy for its first 30 or so
+iterations (base error up to 0.13 m), after which the base error settles at about
+0.025 m, lower than at the end of stage 1.
+
+![Jump 2, stage 1: how attempts end, curriculum level, tracking errors](figures/jump_tracking_box_to_platform_attempts_stage1.png)
+![Jump 2, stage 1: reward, losses, entropy, action noise, learning rate](figures/jump_tracking_box_to_platform_training_stage1.png)
+![Jump 2, stage 2: how attempts end, tracking errors](figures/jump_tracking_box_to_platform_attempts_stage2.png)
+
+*Stress test* (`stress.py`, box friction 1.0, 1024 attempts per setting). The conditions
+are the same as for jump 1, with two differences. Jump 2's box always sits 6 cm from the
+platform, square to it, so widening the ranges only widens the box's sideways offset and
+the robot heading. And instead of starting off-center on the box face, the start moves
+along x, as after a jump 1 that lands short or long.
+
+| Condition | Success |
+| --- | --- |
+| Start/box ranges widened 1.25× / 1.5× / 2× | 100% each |
+| Start off the plan's start along x, ±2 / ±4 / ±6 cm (normal: ±1 cm) | 100 / 98.8 / 80.8% |
+| Start joint angles off the first pose, 0.20 rad | 99.7% |
+| Robot already moving at the start, 0.4 m/s | 100% |
+| One push during the jump, 0.25 / 0.5 / 1.0 m/s | 99.7 / 94.1 / 64.5% |
+| Sensor noise 2× | 98.9% |
+| Base mass range 1.4 | 100% |
+| Lowest robot friction 0.2 | 95.9% |
+| Box friction | at least 95% from 0.6 to 2.0, 75.6% at 0.5 |
+
+![Jump 2 stress test: success rate when one condition gets harder](figures/jump_tracking_box_to_platform_stress.png)
+
+What this means:
+- Jump 2 does not care about the start pose, a moving start, the body mass or sensor noise,
+  and it handles pushes better than jump 1 (94.1% at 0.5 m/s).
+- Its one sensitive condition is where it starts. The stress breakdown shows at
+  least 95% success while the robot starts 0.40–0.50 m from the platform face (planned:
+  0.437 m). Closer than about 0.40 m, the head hits the platform face and the jump fails.
+- The box must be grippy enough, as for jump 1: at least 95% from box friction 0.6 up, but
+  only 71.1–75.6% at 0.5.
+
+*Limits.* Jump 2 is trained only with the box 6 cm from the platform and square to it,
+so the push skill must leave the box exactly there.
+
+**Results: both jumps in a row** (`chain.py`, box friction 1.0, 1024 attempts). The box
+sits where jump 2 needs it (6 cm from the platform, square to it). Jump 1 runs first; jump 2
+starts wherever jump 1 ended, with no reset or walking in between. 100% of the attempts end
+on the platform. Jump 1 ends on average 0.1 cm from where jump 2's plan starts (5–95%:
+1.2 cm closer to the platform to 1.7 cm farther), well inside the ±2 cm where jump 2 always
+succeeds, because jump 2's plan starts in the final pose of jump 1's edge-clearance plan.
+The video of the chain (`chain.py --video`, L40S) shows both jumps one after the other.
+
 **How to run.**
 ```bash
 python -m pytest -q tests/test_jump_from_tracking.py                       # fast checks, no simulator
@@ -735,7 +817,16 @@ for f in 0.5 0.6 0.7 1.0 1.5 2.0; do   # box friction sweep
 done
 python scripts/jump_from_tracking/play.py --jump ground_to_box --num_envs 1 --stress push=0.5 --stress box_friction=1.0 --mode headless --video --duration 20 --checkpoint $CK
 ```
-The same commands with `--jump box_to_platform` train and check jump 2. `eval.py` writes
+The same commands with `--jump box_to_platform` check jump 2 (its stress sweep moves the
+start along x, `jump2_shift`, instead of `robot_lateral`). Jump 2 trains in two stages:
+```bash
+# stage 1 at commit ab9fcbd (before the feet_moved cost existed; later code always adds it)
+python scripts/jump_from_tracking/train.py --jump box_to_platform --rules landing
+# stage 2 at commit 402d84e or later, from stage 1's last checkpoint
+python scripts/jump_from_tracking/train.py --jump box_to_platform --rules landing \
+    --max_iterations 500 --load <stage 1 run>/model_1499.pt --run_name to6cm_feetstay_ft
+```
+`eval.py` writes
 one shared trial-log row per attempt (`common/formats.py`) to `<run>/eval/`, plus a
 summary JSON; stress runs go to `<run>/eval/stress/`, with the setting in the file names.
 With `--motion` it also writes `<...>_motion.csv` (`motion_check.py`), one row per attempt:
