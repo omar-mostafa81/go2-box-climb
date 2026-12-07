@@ -66,7 +66,7 @@ class JumpTrackingPolicy:
             jump: "ground_to_box" or "box_to_platform".
             policy_path: exported TorchScript policy.pt or a training checkpoint model_<N>.pt
                 (default: the released policy in policies/jump_from_tracking/).
-            reference_path: the reference the policy was trained with (default: references/).
+            reference_path: the reference the policy was trained with (default: reference.DEFAULT_REFERENCE_FILES).
         """
         self.jump = check_jump(jump)
         self.device = device

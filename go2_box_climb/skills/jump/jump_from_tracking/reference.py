@@ -43,7 +43,7 @@ import numpy as np
 import torch
 
 from go2_box_climb.common import constants as C
-from go2_box_climb.common.formats import REFERENCE_FILES, JumpReference
+from go2_box_climb.common.formats import REFERENCE_FILES, REFERENCES_DIR, JumpReference
 from go2_box_climb.utils.runs import REPO_ROOT
 
 from .jump_math import quat_from_yaw, quat_mul, yaw_of
@@ -51,6 +51,11 @@ from .landing import flight_start_time, front_liftoff_time
 
 #: The two jumps, named like the keys of REFERENCE_FILES.
 JUMPS = tuple(REFERENCE_FILES)  # ("ground_to_box", "box_to_platform")
+
+#: The reference each released policy follows (policies/jump_from_tracking/): the default of the skill
+#: and of every script. Jump 1 uses the TO part's edge-clearance plan (more room for the rear calves at the
+#: box edge; jump 2's plan starts where it ends), not the shared REFERENCE_FILES["ground_to_box"].
+DEFAULT_REFERENCE_FILES = {**REFERENCE_FILES, "ground_to_box": REFERENCES_DIR / "jump_ground_to_box_edge_clearance.npz"}
 
 #: Where make_placeholder_reference.py writes the placeholders (git-ignored folder).
 PLACEHOLDER_DIR = REPO_ROOT / "outputs" / "jump_from_tracking"
@@ -67,9 +72,9 @@ def check_jump(jump: str) -> str:
 
 
 def reference_file(jump: str, path: str | Path | None = None) -> Path:
-    """The reference file to use: ``path`` if given, else the final one in references/."""
+    """The reference file to use: ``path`` if given, else the released policy's one (DEFAULT_REFERENCE_FILES)."""
     check_jump(jump)
-    p = Path(path) if path else REFERENCE_FILES[jump]
+    p = Path(path) if path else DEFAULT_REFERENCE_FILES[jump]
     if not p.exists():
         raise FileNotFoundError(
             f"Jump reference not found: {p}\n"
