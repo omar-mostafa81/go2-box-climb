@@ -1,4 +1,4 @@
-% Method slides: rewards, costs, randomization and training of each finalized part.
+% Method slides: rewards, costs and randomization of each finalized part (about 1 minute per part).
 % Build: cd docs/method_slides && latexmk -pdf method.tex   (two passes: the arrows need them)
 \documentclass[aspectratio=169,10pt]{beamer}
 \usetheme{metropolis}
@@ -6,26 +6,25 @@
 \usepackage{tikz}
 \usetikzlibrary{tikzmark,arrows.meta,positioning,calc}
 
-\definecolor{accA}{HTML}{C0392B}  % rewards / costs labels
+\definecolor{accA}{HTML}{C0392B}  % rewards / box terms
 \definecolor{accB}{HTML}{1F618D}  % penalties / robot terms
 \definecolor{accC}{HTML}{1E8449}  % randomization
 \setbeamercolor{frametitle}{bg=black!80}
 \setbeamersize{text margin left=6mm,text margin right=6mm}
 
-% term label: an arrow from the marked term to its name
-%   \lab{node}{x shift}{y shift}{text}   (y < 0: label below, y > 0: label above)
 \tikzset{lab/.style={font=\scriptsize\sffamily,align=center,inner sep=1pt,text width=24mm},
          arr/.style={-{Stealth[length=2mm]},thick}}
+% \lab[color]{node}{x shift}{y shift}{text}: arrow from a term to its name (y < 0: below, y > 0: above)
 \newcommand{\lab}[5][accA]{%
   \draw[arr,#1] (#2.\ifdim#4pt<0pt south\else north\fi) -- ++(#3,#4)
     node[lab,text=#1,\ifdim#4pt<0pt below\else above\fi] {#5};}
-\newcommand{\mk}[2]{\tikzmarknode{#1}{#2}}
-% \labr{node}{label column}{text}: arrow from the term's right end to its label, labels aligned at one x
+% \labr[color]{node}{label column}{text}: arrow from a term's right end to its name, names aligned at one x
 \newcommand{\labr}[4][accB]{%
   \draw[arr,#1] ([xshift=1mm]#2.east) -- (#2.east -| #3) node[right,font=\scriptsize\sffamily,text=#1,inner sep=2pt] {#4};}
+\newcommand{\mk}[2]{\tikzmarknode{#1}{#2}}
 
 \title{Go2 box climb: method}
-\subtitle{Rewards, costs, randomization and training of each part}
+\subtitle{Rewards, costs and randomization}
 \date{}
 
 \begin{document}
@@ -51,41 +50,10 @@ Pushing uses the lowest body height, $h = 0.25$ m, so the head meets the 0.25 m 
 \end{frame}
 
 % =====================================================================
-\section{Walking policy}
-
-\begin{frame}{Walking policy: inputs and outputs}
-\begin{columns}[T]
-\column{0.55\textwidth}
-\textbf{Observations (49)}, body frame\\[1mm]
-\small
-\begin{tabular}{@{}lr@{}}
-\toprule
-base linear / angular velocity & 3 + 3\\
-gravity direction (tilt) & 3\\
-command $v_x, v_y, \omega_z$ & 3\\
-joint angles $-$ default pose, joint velocities & 12 + 12\\
-previous action & 12\\
-body height command, $(h-0.32)\times 20$ & 1\\
-\bottomrule
-\end{tabular}
-\column{0.42\textwidth}
-\textbf{Actions (12)}\\[1mm]
-\small joint targets $q^{*} = q_0 + 0.25\,a$\\[3mm]
-\textbf{Commands in training}\\[1mm]
-\begin{tabular}{@{}ll@{}}
-$v_x$ & $\pm 1$ m/s\\
-$v_y$ & $\pm 0.6$ m/s\\
-$\omega_z$ & $\pm 1$ rad/s\\
-$h$ & 0.25 -- 0.34 m (30\,\% at 0.32)\\
-stand still & 20\,\% of commands\\
-new command & every 5 s\\
-\end{tabular}\\[3mm]
-\textbf{Episode end:} trunk or head touches the ground, or 20 s.
-\end{columns}
-\end{frame}
-
-\begin{frame}{Walking policy: rewards (follow the command, trot)}
-\vspace{6mm}
+\begin{frame}{Walking policy: rewards}
+\small Command $(v_x, v_y, \omega_z, h)$ + body state (49 inputs) $\;\rightarrow\;$ 12 joint targets.
+PPO, 4096 robots on flat ground.
+\vspace{9mm}
 \[
 r^{+} =
 \mk{t1}{2.0\, e^{-\|v^{*}_{xy}-v_{xy}\|^2/0.25^2}}
@@ -105,28 +73,44 @@ r^{+} =
 \end{tikzpicture}
 \vfill
 \small Tracking terms are $e^{-\text{error}^2/\text{std}^2}$: 1 when perfect, falling smoothly with the error.
-Isaac Lab multiplies every term by the 0.02 s step.
 \end{frame}
 
-\begin{frame}{Walking policy: penalties (steady, smooth, still when told)}
-\vspace{-2mm}
-\begin{align*}
-r^{-} = \;& \mk{p1}{-0.25\, \textstyle\sum_{\text{feet down}} \|v_{\text{foot}}\|}\\[-1mm]
-& \mk{p2}{-0.3\, \|q_{\text{hip}}-q_{\text{hip},0}\|_1}\\[-1mm]
-& \mk{p3}{-0.5\, \|q-q_{\text{stand}}(h)\|_1\,[\text{stand}]}\\[-1mm]
-& \mk{p4}{-1.0\, n_{\text{feet up}}\,[\text{stand}]}\\[-1mm]
-& \mk{p5}{-2.0\, v_z^2}\\[-1mm]
-& \mk{p6}{-0.05\, \|\omega_{xy}\|^2}\\[-1mm]
-& \mk{p7}{-2.5\, \|g_{xy}\|^2}\\[-1mm]
-& \mk{p8}{-0.02\, \|a_t-a_{t-1}\|^2}\\[-1mm]
-& \mk{p9}{-2.5{\cdot}10^{-7} \|\ddot q\|^2}\\[-1mm]
-& \mk{p10}{-2{\cdot}10^{-4} \|\tau\|^2}
-\end{align*}
+\begin{frame}{Walking policy: penalties and randomization}
+\begin{columns}[T]
+\column{0.6\textwidth}
+\vspace{-3mm}
+\begin{flalign*}
+r^{-} = \;& \mk{p1}{-0.25\, \textstyle\sum_{\text{feet down}} \|v_{\text{foot}}\|}\\[-1.2mm]
+& \mk{p2}{-0.3\, \|q_{\text{hip}}-q_{\text{hip},0}\|_1}\\[-1.2mm]
+& \mk{p3}{-0.5\, \|q-q_{\text{stand}}(h)\|_1\,[\text{stand}]}\\[-1.2mm]
+& \mk{p4}{-1.0\, n_{\text{feet up}}\,[\text{stand}]}\\[-1.2mm]
+& \mk{p5}{-2.0\, v_z^2}\\[-1.2mm]
+& \mk{p6}{-0.05\, \|\omega_{xy}\|^2}\\[-1.2mm]
+& \mk{p7}{-2.5\, \|g_{xy}\|^2}\\[-1.2mm]
+& \mk{p8}{-0.02\, \|a_t-a_{t-1}\|^2}\\[-1.2mm]
+& \mk{p9}{-2.5{\cdot}10^{-7} \|\ddot q\|^2}\\[-1.2mm]
+& \mk{p10}{-2{\cdot}10^{-4} \|\tau\|^2} &&
+\end{flalign*}
+\column{0.37\textwidth}
+\textbf{\color{accC}Randomization}\\[1mm]
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+foot friction & 0.4 -- 1.25\\
+base mass & $\times$\,0.8 -- 1.25\\
+center of mass & $\pm$5 cm\\
+start pose, speed & $\pm$0.5 m, $\pm$0.5 m/s\\
+shoves & $\pm$0.5 m/s, every 10 -- 15 s\\
+push on the head & $\pm$40 N fwd, $\pm$15 N side\\
+ & (the box pushing back)\\
+\bottomrule
+\end{tabular}
+\end{columns}
 \begin{tikzpicture}[overlay,remember picture]
-  \coordinate (L) at ($(current page.center)+(3.0,0)$);
+  \coordinate (L) at ($(current page.center)+(-1.6,0)$);
   \labr{p1}{L}{no foot sliding}
   \labr{p2}{L}{legs under the body}
-  \labr{p3}{L}{standing pose for the commanded height}
+  \labr{p3}{L}{stand in the pose for $h$}
   \labr{p4}{L}{feet planted when standing}
   \labr{p5}{L}{no bouncing}
   \labr{p6}{L}{no rolling / pitching}
@@ -136,112 +120,16 @@ r^{-} = \;& \mk{p1}{-0.25\, \textstyle\sum_{\text{feet down}} \|v_{\text{foot}}\
   \labr{p10}{L}{low effort}
 \end{tikzpicture}
 \vfill
-\small $[\text{stand}]$ = 1 only when the command is ``stand still''. $q_{\text{stand}}(h)$ comes from the leg geometry of the robot model.
-\end{frame}
-
-\begin{frame}{Walking policy: randomization}
-\centering
-\begin{tikzpicture}[x=1cm,y=0.78cm,font=\small\sffamily]
-  \foreach \y/\what/\range/\when [count=\i] in {
-    0/foot friction/{0.4 -- 1.25 (ground 1.0, multiplied)}/start of training,
-    -1/base mass/{$\times$\,0.8 -- 1.25}/start of training,
-    -2/center of mass/{$\pm$5 cm (x, y), $\pm$1 cm (z)}/start of training,
-    -3/start pose \& speed/{$\pm$0.5 m, any heading, $\pm$0.5 m/s}/every reset,
-    -4/shoves/{$\pm$0.5 m/s}/every 10 -- 15 s,
-    -5/steady push on the head/{$\pm$40 N fwd/back, $\pm$15 N sideways}/every 2 -- 5 s (25\,\% none)} {
-    \fill[accC!12] (-0.2,\y-0.42) rectangle (14.2,\y+0.42);
-    \node[anchor=west,font=\small\bfseries\sffamily] at (0,\y) {\what};
-    \node[anchor=west,text=accC!70!black] at (4.3,\y) {\range};
-    \node[anchor=west,text=black!60] at (10.3,\y) {\when};
-  }
-  \node[anchor=west,font=\scriptsize\bfseries\sffamily,text=black!50] at (0,0.75) {WHAT};
-  \node[anchor=west,font=\scriptsize\bfseries\sffamily,text=black!50] at (4.3,0.75) {RANGE};
-  \node[anchor=west,font=\scriptsize\bfseries\sffamily,text=black!50] at (10.3,0.75) {WHEN};
-\end{tikzpicture}
-
-\vspace{2mm}
-\small The steady head push stands in for the box pushing back. It grows from 0 to its full size during training.
-\end{frame}
-
-\begin{frame}{Walking policy: training}
-\begin{columns}[T]
-\column{0.48\textwidth}
-\textbf{PPO} (rsl\_rl)\\[1mm]
-\small
-\begin{tabular}{@{}ll@{}}
-robots & 4096, flat ground\\
-steps per robot per update & 24\\
-actor / critic & MLP 512-256-128, ELU\\
-learning rate & $10^{-3}$, adaptive (KL 0.01)\\
-$\gamma$, $\lambda$, clip & 0.99, 0.95, 0.2\\
-entropy & 0.01\\
-epochs $\times$ mini-batches & 5 $\times$ 4\\
-\end{tabular}
-\column{0.48\textwidth}
-\textbf{Two stages}\\[1mm]
-\small
-\textbf{A} (1000 iterations): walking. No height command, no head push, no feet-planted term.\\[2mm]
-\textbf{B} (1500 iterations): continues from A with everything on this deck. The height input
-starts with zero weight, so B starts from A's behavior.\\[3mm]
-\textbf{Result:} tracks 0.3 -- 1.0 m/s within 0.01 m/s, turns, walks at 0.25 -- 0.34 m height,
-stands still with feet planted. No falls.
-\end{columns}
+\small $[\text{stand}]$ = 1 only when the command is ``stand still''.
 \end{frame}
 
 % =====================================================================
-\section{Push: MPPI}
-
-\begin{frame}{MPPI: what it plans with}
-\begin{columns}[T]
-\column{0.5\textwidth}
-\textbf{State} $x = (x_r, y_r, \psi_r,\; x_b, y_b, \psi_b)$: robot base and box poses.\\[1mm]
-\textbf{Control} $u = (v_x, v_y, \omega_z)$, the walking command; $h = 0.25$ m.\\[3mm]
-\textbf{Planar model}, one step of 0.1 s:
+\begin{frame}{Push: MPPI and the box cost}
 \small
-\begin{enumerate}
-\item robot moves with the command;
-\item the \emph{head point} (0.338 m ahead of the base) presses a box side: the box slides by the depth and turns if the push is off-center;
-\item the box stops at the platform face.
-\end{enumerate}
-\column{0.47\textwidth}
-\textbf{Each update} (every 0.1 s)\\[1mm]
-\small
-\begin{tabular}{@{}ll@{}}
-horizon & 30 steps (3 s)\\
-samples $K$ & 512 (one is the last plan)\\
-noise std & (0.15, 0.1, 0.3)\\
-limits & $v_x$ $-0.4$..0.6, $v_y$ $\pm$0.4, $\omega_z$ $\pm$0.8\\
-\end{tabular}\\[2mm]
-\[
-w_k \propto e^{-(S_k-\min S)/\lambda},\quad \lambda = 1
-\]
-\[
-U \leftarrow \textstyle\sum_k w_k\, U_k
-\]
-A cheaper rollout gets more weight. Send the first command; shift the plan.
-\end{columns}
-\end{frame}
-
-\begin{frame}{MPPI: quantities used by the cost}
-\small
-\begin{tabular}{@{}p{0.28\textwidth}p{0.66\textwidth}@{}}
-\toprule
-target $(x_g,y_g,\psi_g)$ & the carrot on the planned box path; the goal in the last 0.5 m\\
-$e$ & box distance to the target\\
-$e_{\text{long}}, e_{\text{lat}}$ & box offset along / across the goal's axes\\
-$s = e^{-e_{\text{long}}/1.0\,\text{m}}$ & 0 far from the goal, 1 at the goal: far = aim the box, near = square it\\
-push direction $d$ & toward the target far away, along the goal axis near it\\
-push point $p^{*}$ & where $-d$ leaves the box outline (push like a shopping cart)\\
-walk & walking distance from the head to $p^{*}$, around the box\\
-readiness $g$ & $\text{clip}\big((0.40-\text{walk})/0.20,\,0,\,1\big)$: 0 walking, 1 at the push point\\
-near-goal $n$ & $\text{clip}\big((0.40-e)/0.25,\,0,\,1\big)$: 1 within 0.15 m of the target\\
-$C_{\text{box}}$ & box\_pos + aim + yaw + line (next slide)\\
-\bottomrule
-\end{tabular}
-\end{frame}
-
-\begin{frame}{MPPI cost: the box terms}
-\vspace{8mm}
+Every 0.1 s: try \textbf{512 random 3 s futures} of walking commands on a planar robot + box model,
+score each with the cost, \textbf{average them weighted by $e^{-\text{cost}}$}, send the first command.
+The box moves when the robot's head presses one of its sides.
+\vspace{11mm}
 \[
 C_{\text{box}} =
 \mk{c1}{50\, e^2 + 20\, e}
@@ -250,139 +138,55 @@ C_{\text{box}} =
 \;+\;\mk{c4}{50\, s\, e_{\text{lat}}^2}
 \]
 \begin{tikzpicture}[overlay,remember picture]
-  \lab{c1}{0}{-1.0}{bring the box to the target (stays strong at a few cm)}
+  \lab{c1}{0}{-1.0}{bring the box to the target}
   \lab{c2}{0}{0.9}{far: box faces the way it is pushed}
   \lab{c3}{0}{-1.0}{near: box square to the goal}
   \lab{c4}{0}{0.9}{near: box on the goal's line}
 \end{tikzpicture}
 \vfill
-\small Box angles are taken modulo 90$^\circ$: the box is square, any side may face the platform.
+\footnotesize
+$e$: box distance to the target (a carrot on a planned box path) \quad
+$s = e^{-e_{\text{long}}/1\,\text{m}}$: 0 far, 1 at the goal \quad
+$d$: push direction \quad $e_{\text{lat}}$: box offset across the goal's line
 \end{frame}
 
-\begin{frame}{MPPI cost: the robot terms (running cost)}
-\vspace{-2mm}
+\begin{frame}{Push: the robot cost}
 \begin{minipage}{0.62\textwidth}
+\vspace{-2mm}
 \begin{align*}
-c_t = C_{\text{box}} \;& \mk{r1}{+\,w_a\,\text{walk}}\\[-0.5mm]
-& \mk{r2}{+\,w_h\,\angle(\psi_r,\ \text{route}\to d)^2}\\[-0.5mm]
-& \mk{r3}{+\,1000\,\text{overlap}(\text{body},\text{box})^2}\\[-0.5mm]
-& \mk{r4}{+\,1000\,[\text{at platform}]}\\[-0.5mm]
-& \mk{r5}{+\,(1-g)(1-n)\max\!\big(0,\,C_{\text{box}}(x_0)-C_{\text{box}}\big)}\\[-0.5mm]
-& \mk{r6}{+\,5\,\|\dot p_b\|^2\,[\text{near goal}]}\\[-0.5mm]
-& \mk{r7}{+\,0.5\,v_x^2+0.5\,v_y^2+0.3\,\omega_z^2}\\[-0.5mm]
-& \mk{r8}{+\,2\,\|u_t-u_{t-1}\|^2}
+c_t = C_{\text{box}} \;& \mk{r1}{+\,w_a\,\text{walk}}\\[-0.8mm]
+& \mk{r2}{+\,w_h\,\angle(\psi_r,\ \text{route}\to d)^2}\\[-0.8mm]
+& \mk{r3}{+\,1000\,\text{overlap}(\text{body},\text{box})^2}\\[-0.8mm]
+& \mk{r4}{+\,1000\,[\text{at platform}]}\\[-0.8mm]
+& \mk{r5}{+\,(1-g)(1-n)\max\!\big(0,\,C_{\text{box}}(x_0)-C_{\text{box}}\big)}\\[-0.8mm]
+& \mk{r6}{+\,5\,\|\dot p_b\|^2\,[\text{near goal}]}\\[-0.8mm]
+& \mk{r7}{+\,0.5\,v_x^2+0.5\,v_y^2+0.3\,\omega_z^2}\\[-0.8mm]
+& \mk{r8}{+\,2\,\|u_t-u_{t-1}\|^2}\\[2mm]
+c_T = \;& \mk{e1}{50\, C_{\text{box}}(x_T)}\\[-0.8mm]
+& \mk{e2}{+\,50\,(1-g_T)(1-n_T)\max\!\big(0,\,C_{\text{box}}(x_0)-C_{\text{box}}(x_T)\big)}\\[-0.8mm]
+& \mk{e3}{+\,50\, w_a\, \text{walk}_T}
 \end{align*}
 \end{minipage}
 \begin{tikzpicture}[overlay,remember picture]
-  \coordinate (L) at ($(current page.center)+(1.9,0)$);
+  \coordinate (L) at ($(current page.center)+(2.3,0)$);
   \labr{r1}{L}{walk to the push point}
   \labr{r2}{L}{face the route, then the push direction}
   \labr{r3}{L}{body stays out of the box}
   \labr{r4}{L}{head and body never at the platform}
-  \labr{r5}{L}{no credit for moving the box before the push point}
+  \labr{r5}{L}{no reward for moving the box early}
   \labr{r6}{L}{arrive gently (box within 3 cm)}
   \labr{r7}{L}{low effort}
   \labr{r8}{L}{smooth commands}
+  \labr[accA]{e1}{L}{final box pose counts most}
+  \labr[accA]{e2}{L}{same rule at the end of the plan}
+  \labr[accA]{e3}{L}{end the plan at the push point}
 \end{tikzpicture}
 \vfill
-\small $w_a = 15$ and $w_h = 15$, both fading to 5 as $n \to 1$. In the body term the box is grown by $0.10\,(1-g)(1-n)$ m while walking.
-\end{frame}
-
-\begin{frame}{MPPI cost: end of the plan}
-\vspace{8mm}
-\[
-c_T =
-\mk{e1}{50\, C_{\text{box}}(x_T)}
-\;+\;\mk{e2}{50\,(1-g_T)(1-n_T)\max\!\big(0,\,C_{\text{box}}(x_0)-C_{\text{box}}(x_T)\big)}
-\;+\;\mk{e3}{50\, w_a\, \text{walk}_T}
-\]
-\begin{tikzpicture}[overlay,remember picture]
-  \lab{e1}{0}{-1.0}{where the box ends up counts most}
-  \lab{e2}{0}{0.9}{same rule at the end: push only from the push point}
-  \lab{e3}{0}{-1.0}{end the 3 s plan at the push point}
-\end{tikzpicture}
-\vfill
-\small Total cost of a rollout: $S = \sum_{t=1}^{30} c_t + c_T$.
-\end{frame}
-
-\begin{frame}{MPPI: path planning and the two versions}
-\begin{columns}[T]
-\column{0.44\textwidth}
-\textbf{Box path (Dubins):} shortest curve from the box to the goal with turning radius 0.59 m.
-The target is a carrot 0.4 m ahead on it. Replanned when the box is 0.10 m off the path.\\[3mm]
-\textbf{Walking-distance field:} on a 6 m grid with 5 cm cells, the walking distance from every point
-to the push point, around the box. It gives ``walk'' and the route direction.
-\column{0.53\textwidth}
 \footnotesize
-\begin{tabular}{@{}lcc@{}}
-\toprule
- & \textbf{with planner} & \textbf{MPPI only}\\
-\midrule
-box path & Dubins & straight\\
-walk & around the box & straight\\
-$w_a$ & 15 & 5\\
-$w_h$ & 15 & 5\\
-end-of-plan walk term & on & off\\
-grown box while walking & 0.10 m & 0.08 m\\
-fade near the goal & yes & no\\
-\bottomrule
-\end{tabular}
-\end{columns}
-\vfill
-\small The full task uses the version with planner.
-\end{frame}
-
-\begin{frame}{MPPI: success, failure and test starts}
-\begin{columns}[T]
-\column{0.42\textwidth}
-\small
-\textbf{Success:} box within 5 cm and 7$^\circ$ of the goal, everything still, for 1 s.
-Inside the tolerance the robot stands still.\\[2mm]
-\textbf{Failure:}
-\begin{itemize}
-\item stuck: still and outside the tolerance for 3 s;
-\item no contact or timeout (40 s);
-\item fell.
-\end{itemize}
-\textbf{Randomness in MPPI:} only its sampling noise; the model has none.\\[2mm]
-\textbf{Warehouse test (6 random starts):} with planner 6/6 in 12 -- 21 s; MPPI only 5/6.
-\column{0.56\textwidth}
-\centering
-\begin{tikzpicture}[scale=0.82,font=\scriptsize\sffamily]
-  \draw[thick] (-2,-2) rectangle (2,2);
-  \fill[black!25] (2,-1.5) rectangle (2.5,1.5);
-  \node[rotate=90] at (2.25,0) {platform};
-  \fill[accC!25] (-1.6,-0.4) rectangle (-1.2,0.4);
-  \node[align=center] at (-1.4,-0.85) {robot\\$\pm$20$^\circ$};
-  \draw[arr] (-1.4,0) -- (-0.9,0);
-  \fill[accC!25] (-0.8,1.2) rectangle (1.0,1.6);
-  \fill[accC!25] (-0.8,-1.6) rectangle (1.0,-1.2);
-  \node at (0.1,1.83) {box, left (yaw $\pm$30$^\circ$)};
-  \node at (0.1,-1.83) {box, right (yaw $\pm$30$^\circ$)};
-  \draw[accA,thick,dashed] (1.34,-0.3) rectangle (1.94,0.3);
-  \node[accA,align=center] at (1.0,-0.65) {goal\\6 cm gap};
-  \draw[<->] (-2,-2.35) -- node[below]{4 m} (2,-2.35);
-\end{tikzpicture}
-\end{columns}
-\end{frame}
-
-\begin{frame}[fragile]{Where the code is}
-\small
-\begin{tabular}{@{}ll@{}}
-\toprule
-walking environment, rewards, PPO settings & \texttt{go2\_box\_climb/envs/locomotion/}\\
-walking skill (no simulator) & \texttt{go2\_box\_climb/skills/locomotion/}\\
-released walking policy & \texttt{policies/walking/policy.pt}\\
-MPPI: model, cost, planner, skill & \texttt{go2\_box\_climb/skills/push\_mppi/}\\
-push runs and test scenarios & \texttt{scripts/push\_mppi/}\\
-\bottomrule
-\end{tabular}
-
-\vspace{4mm}
-\begin{verbatim}
-python scripts/locomotion/play_keyboard.py --scene warehouse --mode gui
-python scripts/push_mppi/run_push.py --scenario W --mode gui --episodes 6 --debug_viz
-\end{verbatim}
+walk: walking distance from the head to the push point, around the box \quad
+$g$: 1 once the head is at the push point \quad $n$: 1 near the goal \quad
+$w_a = w_h = 15$, fading to 5 near the goal\\
+\textbf{Warehouse test, 6 random starts:} 6/6 pushes in 12 -- 21 s.
 \end{frame}
 
 \end{document}
