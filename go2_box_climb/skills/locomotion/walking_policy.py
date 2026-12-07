@@ -37,7 +37,7 @@ COMMAND_LIMITS = {
     "h": (0.25, 0.34),  # body (base) height above the ground [m]  (stage B policies only)
 }
 DEFAULT_BODY_HEIGHT = 0.32  # normal walking height [m]
-PUSH_BODY_HEIGHT = 0.27  # height to command while pushing the box [m]: head center ~0.22 m, below the 0.25 m box top
+PUSH_BODY_HEIGHT = COMMAND_LIMITS["h"][0]  # push at the lowest trained height (0.25 m) so the head, not the chest/legs, meets the 0.25 m box
 OBS_DIM = 49  # stage B: 48 + body-height command (stage A policies have 48 and no height input)
 # The height command is fed to the network as (h - DEFAULT_BODY_HEIGHT) * HEIGHT_OBS_SCALE, so it
 # varies by about +-1 like the other inputs (raw h only varies by a few cm and was ignored).

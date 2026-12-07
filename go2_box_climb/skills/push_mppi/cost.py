@@ -70,7 +70,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .model import PlanarParams, body_overlap, facing_wall, head_point, wrap_angle, wrap_yaw90
+from .model import PlanarParams, body_at_wall, body_overlap, facing_wall, head_point, wrap_angle, wrap_yaw90
 
 
 @dataclass
@@ -80,7 +80,7 @@ class CostWeights:
     yaw: float = 40.0  # s * wrap90(box yaw - goal yaw)^2                 [1/rad^2]
     aim: float = 20.0  # (1 - s) * wrap90(box yaw - angle(d))^2           [1/rad^2]
     line: float = 50.0  # s * e_lat^2: get onto one of the goal's axes before arriving [1/m^2]
-    blend_length: float = 0.5  # L in s = exp(-e_long / L)              [m]
+    blend_length: float = 1.0  # L in s = exp(-e_long / L) [m]; 1.0 (was 0.5): the box is squared up and on the lane earlier, in open space
     approach: float = 5.0  # distance from the head to the push point    [1/m]
     heading: float = 5.0  # wrap(robot yaw - angle(d))^2                [1/rad^2]
     # heading_mode "always" (default): the full term everywhere; "near": heading term x
@@ -107,7 +107,7 @@ class CostWeights:
     effort_vy: float = 0.5  # vy^2                                       [s^2/m^2]
     effort_wz: float = 0.3  # wz^2                                       [s^2/rad^2]
     smooth: float = 2.0  # ||u_t - u_{t-1}||^2                           [mixed]
-    platform: float = 1000.0  # head at or past the platform face (indicator) [-]
+    platform: float = 1000.0  # head or body rectangle at or past the platform face (indicator) [-]
     body: float = 1000.0  # (overlap depth of the robot body rectangle with the box)^2 [1/m^2]
     terminal_scale: float = 50.0  # terminal cost = this x (box_pos + aim + yaw + line) at the last state
     box_path_mode: str = "direct"  # direct | field (copied from PushConfig by the skill)
@@ -324,8 +324,9 @@ def running_cost(
         "box_speed": w.box_speed * box_speed**2 * near_goal,
         "effort": w.effort_vx * u[:, 0] ** 2 + w.effort_vy * u[:, 1] ** 2 + w.effort_wz * u[:, 2] ** 2,
         "smooth": w.smooth * np.sum((u - u_prev) ** 2, axis=1),
-        "platform": w.platform * ((head_point(x, p.head_x)[:, 0] >= p.wall_x)
-                                  & facing_wall(head_point(x, p.head_x)[:, 1], p)) * p.platform,  # 0 with platform off
+        # head or body at the platform face (the body too: else rollouts swing the robot through the platform)
+        "platform": w.platform * (((head_point(x, p.head_x)[:, 0] >= p.wall_x) & facing_wall(head_point(x, p.head_x)[:, 1], p))
+                                  | body_at_wall(x, p)) * p.platform,  # 0 with platform off
         # robot body (not the head) inside the box (grown by walk_clearance while not ready)
         "body": w.body * body_overlap(x, p, w.walk_clearance * (1 - g) * (1 - m) if w.walk_clearance else 0.0) ** 2,
     }

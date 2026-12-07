@@ -27,3 +27,15 @@ dist/
 .vscode/
 .idea/
 .DS_Store
+
+# --- LaTeX build files (docs/method_slides: keep only the .tex and the .pdf) ---
+docs/**/*.aux
+docs/**/*.log
+docs/**/*.nav
+docs/**/*.out
+docs/**/*.snm
+docs/**/*.toc
+docs/**/*.vrb
+docs/**/*.fls
+docs/**/*.fdb_latexmk
+docs/**/*.synctex.gz

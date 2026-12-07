@@ -167,6 +167,19 @@ def body_overlap(x: np.ndarray, p: PlanarParams, grow=0.0) -> np.ndarray:
     return np.maximum(body_separation(x, p, grow), 0.0)
 
 
+def body_at_wall(x: np.ndarray, p: PlanarParams) -> np.ndarray:
+    """True (K,) where the robot body rectangle reaches the platform face (its front-most point at or past
+    wall_x, overlapping the face in y). Always False with platform off or no body rectangle."""
+    if not p.platform or p.body_half_len <= 0 or p.body_half_wid <= 0:
+        return np.zeros(len(x), dtype=bool)
+    c, s = np.abs(np.cos(x[:, 2])), np.abs(np.sin(x[:, 2]))
+    cx = x[:, 0] + p.body_offset_x * np.cos(x[:, 2])
+    cy = x[:, 1] + p.body_offset_x * np.sin(x[:, 2])
+    ext_x = p.body_half_len * c + p.body_half_wid * s  # half-extents of the turned rectangle along world x, y
+    ext_y = p.body_half_len * s + p.body_half_wid * c
+    return (cx + ext_x >= p.wall_x) & facing_wall(cy, p, ext_y)
+
+
 def body_separation(x: np.ndarray, p: PlanarParams, grow=0.0) -> np.ndarray:
     """Signed SAT value delta (K,) of the body rectangle and the box grown by ``grow`` [m]:
     > 0 overlap depth; < 0 the shapes are apart by at least -delta (the separating-axis gap,

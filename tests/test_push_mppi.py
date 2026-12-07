@@ -165,7 +165,7 @@ def _gf(box, goal):
 def test_blend_s_is_1_at_goal_and_0_far_away():
     goal = (1.0, 0.5, np.deg2rad(30.0))
     assert np.isclose(_gf((1.0, 0.5, 0.0), goal)[0]["s"][0], 1.0)
-    assert _gf((6.0, -4.0, 0.0), goal)[0]["s"][0] < 1e-4
+    assert _gf((1.0 + 12 * W.blend_length, -4.0, 0.0), goal)[0]["s"][0] < 1e-4  # far = many blend lengths away
     s_mid = _gf((1.5, 0.5, 0.0), goal)[0]["s"][0]
     assert 0 < s_mid < 1
 
@@ -282,7 +282,7 @@ def test_commands_stay_in_limits_and_plan_shifts():
     lo, hi = cfg.bounds()
     u = pl.plan(np.array([0.0, 0.0, 0.0, *BOX]))
     assert (u >= lo - 1e-12).all() and (u <= hi + 1e-12).all()
-    assert hi[0] <= 0.4  # slow push
+    assert hi[0] <= 0.6  # push speed cap
     assert np.allclose(pl.U[-1], pl.U[-2])  # warm start: last step repeated after the shift
     assert set(pl.last_terms) >= {"box_pos", "approach", "terminal"}
 
@@ -388,7 +388,7 @@ def _at(dx=0.0, dyaw_deg=0.0):
 
 def test_default_tolerance():
     cfg = PushConfig()
-    assert np.isclose(cfg.tol_pos, 0.05) and np.isclose(cfg.tol_yaw, np.deg2rad(5.0))
+    assert np.isclose(cfg.tol_pos, 0.05) and np.isclose(cfg.tol_yaw, np.deg2rad(7.0))
     assert not hasattr(cfg, "hold_pos") and not hasattr(cfg, "hold_yaw")  # one tolerance for hold and success
     assert (cfg.success_time, cfg.stuck_time, cfg.timeout) == (1.0, 3.0, 40.0)
 
@@ -400,7 +400,7 @@ def test_hold_mode_exactly_while_within_tolerance():
     assert mon.hold
     mon.update(_at(0.0, 4.0), 0.0, 0.1, 0.0, 0.1)
     assert mon.hold
-    assert mon.update(_at(0.0, 6.0), 0.0, 0.1, 0.0, 0.1) and not mon.hold  # yaw left the tolerance: back to MPPI
+    assert mon.update(_at(0.0, 8.0), 0.0, 0.1, 0.0, 0.1) and not mon.hold  # yaw left the tolerance: back to MPPI
     assert np.isclose(mon.hold_time, 0.2)
 
 
@@ -414,10 +414,10 @@ def test_hold_mode_commands_zero_velocity_at_push_height(walk):
 
 def test_success_needs_tolerance_and_everything_still_for_1s():
     assert _run_mon(_mon(), _at(0.04, 4.0), 0.9) is None
-    assert _run_mon(_mon(), _at(0.04, 4.0), 1.0) == "success"  # within 5 cm / 5 deg, all still
+    assert _run_mon(_mon(), _at(0.04, 4.0), 1.0) == "success"  # within 5 cm / 7 deg, all still
     for moving in [dict(box_speed=0.02), dict(robot_speed=0.06), dict(yaw_rate=0.15)]:
         assert _run_mon(_mon(), _at(0.04), 2.0, **moving) is None, moving
-    assert _run_mon(_mon(), _at(0.0, 6.0), 2.0) is None  # yaw outside the tolerance: no success
+    assert _run_mon(_mon(), _at(0.0, 8.0), 2.0) is None  # yaw outside the tolerance: no success
 
 
 def test_stuck_when_outside_tolerance_and_still_for_3s():
@@ -495,7 +495,8 @@ def test_yaw_error_wrap90_vs_goal_yaw(goal_deg, box_deg, err_deg):
 def test_aim_and_yaw_blend_smoothly():
     # far: mostly aim; near: mostly yaw; no jump anywhere along the way
     p = PlanarParams(dt=0.1, head_x=HEAD_X, goal=(1.7, 0.0, 0.0))
-    xs = np.array([[0.0, 0.0, 0.0, 1.7 - t, 0.3 * t, 0.3] for t in np.linspace(3.0, 0.0, 301)])
+    far = 6.0 * W.blend_length  # far enough that the blend s is small
+    xs = np.array([[0.0, 0.0, 0.0, 1.7 - t, 0.3 * t, 0.3] for t in np.linspace(far, 0.0, 601)])
     terms = goal_costs(xs, p, W)
     assert terms["aim"][0] > 50 * terms["yaw"][0] and terms["yaw"][-1] > 0 and terms["aim"][-1] < 1e-12
     for k in ("aim", "yaw", "line"):
@@ -1238,3 +1239,25 @@ def test_mppi_only_builds_no_field_and_gives_the_same_cost(walk):
     assert np.array_equal(c_g, c_f)
     path = p_guide.field.trace(x0[:2])  # debug view: straight segment to p_pre
     assert np.allclose(path[0], x0[:2]) and np.allclose(path[-1], p_guide.field.p_pre)
+
+
+def test_temperature_hits_the_target_ess():
+    from go2_box_climb.skills.push_mppi.mppi import temperature_for_ess
+
+    costs = np.random.default_rng(0).gamma(2.0, 500.0, size=512)  # spread like the push costs (1e2-1e4)
+    lam = temperature_for_ess(costs, 0.1)
+    w = np.exp(-(costs - costs.min()) / lam)
+    w /= w.sum()
+    assert 1.0 / np.sum(w**2) == pytest.approx(51.2, rel=0.05)
+    assert temperature_for_ess(np.full(8, 3.0), 0.1) == 1.0
+
+
+def test_body_at_the_platform_face_costs():
+    from go2_box_climb.skills.push_mppi.model import body_at_wall
+
+    p = PlanarParams(dt=0.1, head_x=HEAD_X, body_half_len=0.3, body_half_wid=0.15)
+    wall = p.wall_x
+    # robot turned sideways (yaw 90 deg) next to the platform: head far from the face, body side on it
+    x = np.array([[wall - 0.1, 0.5, np.pi / 2, 0, 0, 0], [wall - 0.5, 0.5, np.pi / 2, 0, 0, 0]])
+    assert body_at_wall(x, p).tolist() == [True, False]
+    assert not body_at_wall(x, PlanarParams(dt=0.1, head_x=HEAD_X, body_half_len=0.3, body_half_wid=0.15, platform=False)).any()

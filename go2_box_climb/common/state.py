@@ -43,3 +43,8 @@ class TaskState:
     box_ang_vel: np.ndarray = field(default_factory=lambda: _zeros(3))
     # Time since the episode started [s]
     time: float = 0.0
+    # Feet, in common/formats.py FEET order (FL, FR, RL, RR). Optional: filled by code that runs the
+    # simulator (from the feet bodies and the contact sensor); None when unknown. Skills that need
+    # contacts (the from-scratch jumps detect their landings with them) require them.
+    foot_pos: np.ndarray | None = None  # (4, 3) foot centers, env frame [m]
+    foot_contact: np.ndarray | None = None  # (4,) bool: the foot touches something (> 1 N)

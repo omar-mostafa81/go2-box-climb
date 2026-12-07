@@ -6,7 +6,12 @@ Each replan:
        Sample 0 is the plan itself without noise, so a good plan is never lost.
     3. Roll every copy out on the planar model and add up its cost S_k.
     4. New plan = weighted average of the samples with weights exp(-(S_k - min S) / lambda):
-       cheap rollouts count much more than expensive ones.
+       cheap rollouts count much more than expensive ones. With the costs' range (1e2-1e4), the
+       fixed lambda = 1 gives nearly all the weight to the best sample (effective sample size
+       1 / sum(w_k^2) ~ 1-2 of K). ess_target (off by default) picks lambda per update for an
+       effective sample size of ess_target x K instead; in the warehouse scenarios that did worse
+       (10 %: 3/6, 2 %: 3/6, fixed: 5/6 pushes): averaging samples that pass the box on opposite
+       sides drives the robot into it.
     5. Send the plan's first command; shift the plan one step left for next time.
 Before step 2, each replan builds the approach guide for the current push point with the given
 builder (push_skill.make_field_builder): the walking-distance field (distance_field.py), or in
@@ -25,6 +30,23 @@ from .cost import CostWeights, box_cost, goal_frame, push_point, running_cost, t
 from .model import DEFAULT_GOAL, PlanarParams, head_point, rollout
 
 
+def temperature_for_ess(costs: np.ndarray, ess_share: float, iters: int = 40) -> float:
+    """lambda (> 0) for which the MPPI weights exp(-(S - min S) / lambda) have an effective sample size
+    1 / sum(w^2) of about ess_share x K (bisection on log lambda; the ESS grows with lambda)."""
+    d = costs - costs.min()
+    spread = float(d.max())
+    if spread <= 0:  # all equal: any lambda gives the full ESS
+        return 1.0
+    target = ess_share * len(costs)
+    lo, hi = np.log(spread * 1e-6), np.log(spread * 1e3)
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        w = np.exp(-d / np.exp(mid))
+        ess = w.sum() ** 2 / np.sum(w**2)
+        lo, hi = (mid, hi) if ess < target else (lo, mid)
+    return float(np.exp(hi))
+
+
 def _limits(lo_hi: tuple[float, float], key: str) -> tuple[float, float]:
     """Intersect a push limit with the walking policy's trained range."""
     lo, hi = COMMAND_LIMITS[key]
@@ -37,11 +59,14 @@ class MPPIConfig:
     horizon: int = 30  # steps (3 s)
     num_samples: int = 512  # K
     noise_std: tuple[float, float, float] = (0.15, 0.1, 0.3)  # (vx, vy, wz)
-    temperature: float = 1.0  # lambda
+    temperature: float = 1.0  # lambda, used only when ess_target is None
+    ess_target: float | None = None  # if set: lambda per update for an effective sample size of this share of K
     # Push commands stay slow (the walking policy then tracks them closely).
-    vx_limits: tuple[float, float] = (-0.3, 0.4)  # [m/s]
-    vy_limits: tuple[float, float] = (-0.3, 0.3)  # [m/s]
-    wz_limits: tuple[float, float] = (-0.6, 0.6)  # [rad/s]
+    # Raised from (-0.3, 0.4) / 0.3 / 0.6: at the old caps MPPI sat at the forward cap 30-57 % of the
+    # approach and the push took ~15 s to reach the goal; the walking policy follows up to 1 m/s.
+    vx_limits: tuple[float, float] = (-0.4, 0.6)  # [m/s]
+    vy_limits: tuple[float, float] = (-0.4, 0.4)  # [m/s]
+    wz_limits: tuple[float, float] = (-0.8, 0.8)  # [rad/s]
     seed: int = 0
     weights: CostWeights = field(default_factory=CostWeights)
 
@@ -142,7 +167,8 @@ class MPPIPlanner:
         samples = np.clip(self.U + noise, self.lo, self.hi)
 
         costs, _, _ = evaluate(x0, samples, self.u_prev, self.params, cfg.weights)
-        weights = np.exp(-(costs - costs.min()) / cfg.temperature)
+        lam = cfg.temperature if cfg.ess_target is None else temperature_for_ess(costs, cfg.ess_target)
+        weights = np.exp(-(costs - costs.min()) / lam)
         weights /= weights.sum()
         self.last_ess = float(1.0 / np.sum(weights**2))
         self.U = np.einsum("k,ktc->tc", weights, samples)

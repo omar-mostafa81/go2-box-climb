@@ -6,7 +6,9 @@ reason (success, stuck, no_contact, fell, timeout; see push_skill.py); then the 
 
 --scenario NAME (scripts/push_mppi/scenarios.py, default A) gives everything else: the box start
 pose and the goal, the area, whether the planner models the platform wall, and the timeout.
-Area "normal": the robot starts at the env origin and the box is moved to the scenario pose.
+Area "normal": the robot starts at the scenario's robot pose (default: the env origin) and the box is
+moved to the scenario pose. Warehouse scenarios WL / WR / W draw new random starts every episode
+(scenarios.sample_starts, seeded with the episode's seed, so a rerun repeats them).
 Area "open" (L1-L8): after each reset the robot and the box are teleported to an empty region
 of the floor (origin OPEN_ORIGIN = (-5, 0)); the poses are relative to it. The distance from the
 platform to the robot / box is checked every step (warning below 1 m).
@@ -75,6 +77,7 @@ from scenarios import (  # scripts/push_mppi/scenarios.py, next to this script
     OPEN_ORIGIN,
     SCENARIOS,
     box_corners,
+    sample_starts,
     check_open_clearance,
     platform_distance,
 )
@@ -231,7 +234,6 @@ def main():
     mppi.seed = base_seed
     # scenario poses (yaw in rad); open area: shifted by the area origin into the env frame
     offset = np.array([*OPEN_ORIGIN, 0.0]) if OPEN_AREA else np.zeros(3)
-    box_rel = np.array([SC.box[0], SC.box[1], np.deg2rad(SC.box[2])])
     goal_rel = np.array(DEFAULT_GOAL) if SC.goal is None else np.array([SC.goal[0], SC.goal[1], np.deg2rad(SC.goal[2])])
     goal = goal_rel + offset
     overrides = {k: getattr(args, k) for k in ("path_mode", "heading_mode", "push_mode", "approach_weight",
@@ -284,13 +286,19 @@ def main():
             time=t,
         )
 
-    def reset_world():
+    def reset_world(robot_rel: np.ndarray, box_rel: np.ndarray):
         for asset in (robot, box):
             pose = (asset.data.default_root_pose.torch if hasattr(asset.data.default_root_pose, "torch")
                     else asset.data.default_root_pose).clone()  # fmt: skip
             pose[:, :3] += scene.env_origins + torch.tensor(offset, device=sim.device, dtype=torch.float32)
             asset.write_root_pose_to_sim_index(root_pose=pose)
             asset.write_root_velocity_to_sim_index(root_velocity=torch.zeros(1, 6, device=sim.device))
+        # move the robot to the scenario pose (default height), turned by its yaw
+        rx, ry, ryaw = robot_rel + offset
+        robot_pose = torch.tensor([[rx, ry, C.ROBOT_START_POS[2], 0.0, 0.0, np.sin(ryaw / 2), np.cos(ryaw / 2)]],
+                                  device=sim.device, dtype=torch.float32)  # fmt: skip
+        robot_pose[:, :3] += scene.env_origins
+        robot.write_root_pose_to_sim_index(root_pose=robot_pose)
         robot.write_joint_state_to_sim_index(
             position=default_q.unsqueeze(0), velocity=torch.zeros(1, C.NUM_JOINTS, device=sim.device)
         )
@@ -322,7 +330,8 @@ def main():
     for ep in range(args.episodes):
         if not simulation_app.is_running():
             break
-        reset_world()
+        robot_start, box_start = sample_starts(SC, np.random.default_rng(base_seed + ep))
+        reset_world(*(np.array([x, y, np.deg2rad(yaw)]) for x, y, yaw in (robot_start, box_start)))
         state = read_state(0.0)
         mppi.seed = base_seed + ep  # episode k: seed + k (MPPIPlanner.reset re-seeds from it)
         skill.reset(state)

@@ -11,6 +11,12 @@ L1-L8    open-floor scenarios (area "open", platform off, timeout 45 s; L7 60 s)
          RELATIVE to the open-area origin OPEN_ORIGIN, robot at (0, 0) facing +x.
 S1-S8    open-floor study scenarios (same frame as L1-L8; timeout 45 s; S2, S3, S4 60 s):
          short / long / awkward start layouts for comparing path and heading modes.
+W*       warehouse scenarios (area "normal", platform on, timeout 60 s): a square room
+         (WAREHOUSE_ROOM) with the platform on its far wall; the robot starts by the opposite wall
+         facing the platform, the box by a side wall (left or right), and the goal is the full task's
+         box target (sequencer.BOX_TARGET: 6 cm from the platform, centered, square). W1/W2 are fixed
+         layouts; WL / WR / W draw new random starts every episode (left / right / either side,
+         sample_starts) from WAREHOUSE_ROBOT and WAREHOUSE_BOX.
 
 Run this file to check every open-floor scenario (box start clear of the robot's head
 point and body box; box start and goal > 1 m from the platform):
@@ -33,6 +39,8 @@ class Scenario:
     area: str = "normal"  # "normal": env frame; "open": relative to OPEN_ORIGIN (empty floor)
     platform: bool = True  # the planner models the platform wall
     timeout: float = 40.0  # [s]
+    robot: Pose = (0.0, 0.0, 0.0)  # robot start (x [m], y [m], yaw [deg]), same frame as box
+    random_side: str | None = None  # "left" | "right" | "either": random warehouse starts (sample_starts)
 
 
 def _open(box: Pose, goal: Pose, timeout: float = 45.0) -> Scenario:
@@ -71,8 +79,45 @@ STUDY = {  # open-floor study scenarios, relative to OPEN_ORIGIN
     "S8": _open((1.0, 0.0, 30.0), (2.5, 0.5, -30.0)),  # rotated box and goal: 1.5 m x, 0.5 m y, 30 -> -30 deg
 }
 
+# ---------------- warehouse: square room, platform on the far wall ----------------
+WAREHOUSE_ROOM = (-2.0, 2.0, -2.0, 2.0)  # room (x min, x max = platform face, y min, y max), env frame [m]
+WAREHOUSE_ROBOT = {"x": (-1.6, -1.2), "y": (-0.4, 0.4), "yaw_deg": (-20.0, 20.0)}  # by the wall opposite the platform
+WAREHOUSE_BOX = {"x": (-0.8, 1.0), "abs_y": (1.2, 1.6), "yaw_deg": (-30.0, 30.0)}  # by a side wall (|y|), 0.1-0.5 m from it
+
+
+def _goal() -> Pose:
+    from go2_box_climb.sequencer import BOX_TARGET  # the full task's target, so the push is tested for what it must do
+
+    return (BOX_TARGET[0], BOX_TARGET[1], float(np.degrees(BOX_TARGET[2])))
+
+
+def _warehouse(robot: Pose, box: Pose, random_side: str | None = None) -> Scenario:
+    return Scenario(box, _goal(), area="normal", platform=True, timeout=60.0, robot=robot, random_side=random_side)
+
+
+WAREHOUSE = {
+    "W1": _warehouse((-1.4, 0.0, 0.0), (0.2, 1.4, 0.0)),  # box by the left wall, level with the room's middle
+    "W2": _warehouse((-1.4, 0.2, 10.0), (-0.5, -1.5, 25.0)),  # box by the right wall, behind the middle, turned 25 deg
+    "WL": _warehouse((-1.4, 0.0, 0.0), (0.2, 1.4, 0.0), "left"),  # random: box by the left wall
+    "WR": _warehouse((-1.4, 0.0, 0.0), (0.2, -1.4, 0.0), "right"),  # random: box by the right wall
+    "W": _warehouse((-1.4, 0.0, 0.0), (0.2, 1.4, 0.0), "either"),  # random: either wall
+}
+
+
+def sample_starts(sc: Scenario, rng: np.random.Generator) -> tuple[Pose, Pose]:
+    """(robot, box) start poses (x, y, yaw [deg]) of one episode: the scenario's own poses, or for a random
+    warehouse scenario a fresh draw from WAREHOUSE_ROBOT / WAREHOUSE_BOX on the scenario's side."""
+    if sc.random_side is None:
+        return sc.robot, sc.box
+    u = lambda r: float(rng.uniform(*r))  # noqa: E731
+    robot = (u(WAREHOUSE_ROBOT["x"]), u(WAREHOUSE_ROBOT["y"]), u(WAREHOUSE_ROBOT["yaw_deg"]))
+    side = {"left": 1.0, "right": -1.0}.get(sc.random_side) or float(rng.choice([-1.0, 1.0]))
+    box = (u(WAREHOUSE_BOX["x"]), side * u(WAREHOUSE_BOX["abs_y"]), u(WAREHOUSE_BOX["yaw_deg"]))
+    return robot, box
+
+
 OPEN_AREA = {**OPEN, **STUDY}  # every open-floor scenario
-SCENARIOS = {**PLATFORM, **OPEN, **STUDY}
+SCENARIOS = {**PLATFORM, **OPEN, **STUDY, **WAREHOUSE}
 
 # ---------------- clearance from the platform ----------------
 PLATFORM_XY = (C.PLATFORM_FRONT_X, C.PLATFORM_FRONT_X + C.PLATFORM_SIZE[0], -C.PLATFORM_SIZE[1] / 2,

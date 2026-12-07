@@ -7,7 +7,7 @@ platform wall in the planner's model (and its cost term) on or off; use off on o
 Per policy step (POLICY_DT = 0.02 s):
     every ``replan_every`` steps: state -> planar state -> MPPI -> (vx, vy, wz)
     (vx, vy, wz, h = PUSH_BODY_HEIGHT) -> WalkSkill (the walking policy) -> 12 joint actions
-The body height is the push height (0.27 m) for the whole skill.
+The body height is the push height (0.25 m, the lowest trained) for the whole skill.
 
 Errors vs the goal: position error = |box xy - goal xy|, x / y error = box - goal,
 yaw error = wrap90(box yaw - goal yaw) (the box is square, so mod 90 deg).
@@ -70,7 +70,9 @@ class PushConfig:
     # Tolerance: box within this -> hold mode (stop MPPI, stand still), and the success limit.
     # Provisional, until the box-placement study gives what the jumps really need.
     tol_pos: float = 0.05  # |box xy - goal xy| [m]
-    tol_yaw: float = np.deg2rad(5.0)  # |wrap90(box yaw - goal yaw)| [rad]
+    # 7 deg (was 5): turning a box by the last 1-2 deg is the hardest part of a push (pushes got stuck at 6-7 deg
+    # with the box in place); the jumps train with the box turned up to +-15 deg (TO jump 2: square).
+    tol_yaw: float = np.deg2rad(7.0)  # |wrap90(box yaw - goal yaw)| [rad]
     # "Still": all three below their limit
     still_box_speed: float = 0.01  # box xy speed [m/s]
     still_robot_speed: float = 0.05  # robot base xy speed [m/s]
