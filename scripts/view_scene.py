@@ -35,7 +35,7 @@ import isaaclab.sim as sim_utils  # noqa: E402
 from isaaclab.scene import InteractiveScene  # noqa: E402
 
 from go2_box_climb.common import constants as C  # noqa: E402
-from go2_box_climb.envs.scene import get_scene_cfg_class  # noqa: E402
+from go2_box_climb.envs.scene import get_scene_cfg_class, set_robot_friction  # noqa: E402
 
 
 def main():
@@ -49,6 +49,7 @@ def main():
     sim.reset()
 
     robot, box = scene["robot"], scene["box"]
+    set_robot_friction(robot)  # the shared ROBOT_FRICTION (Isaac would use 0.5)
     # Safety check: the simulator's joint order must match the shared contract
     assert list(robot.joint_names) == list(C.JOINT_NAMES), f"Joint order mismatch: {robot.joint_names}"
     print(f"[INFO] Robot joints (in order): {robot.joint_names}")

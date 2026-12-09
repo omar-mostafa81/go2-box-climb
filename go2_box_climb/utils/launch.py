@@ -111,17 +111,21 @@ def close_app(app, timeout_s: float = 30.0) -> None:
 
     ``SimulationApp.close()`` sometimes never returns (and then ignores Ctrl+C /
     ``timeout``), leaving the process holding GPU memory. A watchdog ends the
-    process after ``timeout_s`` seconds in that case.
+    process after ``timeout_s`` seconds in that case. The watchdog is a separate OS
+    process (not a Python thread): a hung close can hold Python's global lock, and
+    then a thread never gets to run.
     """
     import os
-    import threading
+    import subprocess
 
     from go2_box_climb.utils.video import close_all_videos
 
     close_all_videos()  # finish any MP4 first: the watchdog below may end the process abruptly
     sys.stdout.flush()
-    watchdog = threading.Timer(timeout_s, lambda: os._exit(0))
-    watchdog.daemon = True
-    watchdog.start()
-    app.close()
-    watchdog.cancel()
+    sys.stderr.flush()
+    watchdog = subprocess.Popen(["sh", "-c", f"sleep {timeout_s}; kill -9 {os.getpid()}"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        app.close()
+    finally:
+        watchdog.kill()

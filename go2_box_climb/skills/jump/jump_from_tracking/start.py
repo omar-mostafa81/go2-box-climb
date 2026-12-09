@@ -3,19 +3,16 @@
 Drawn from the shared ranges in common/constants.py (the same ranges as the
 box-placement study), in env frame:
 
-    box     pushed against the platform with placement errors: sideways offset
-            BOX_LATERAL_RANGE, and
-                ground_to_box:   gap to the platform face drawn from BOX_GAP_RANGE,
-                                 rotation from BOX_YAW_RANGE
-                box_to_platform: gap always JUMP2_BOX_GAP, no rotation (square to the
-                                 platform): the agreed start of jump 2, fixed
+    box     pushed against the platform with placement errors (both jumps): gap to the
+            platform face from BOX_GAP_RANGE, sideways offset BOX_LATERAL_RANGE, rotation
+            BOX_YAW_RANGE (nominal: JUMP2_BOX_GAP, centered, square)
             The gap is measured from the platform face to the box's NEAREST corner, so a
             rotated box never overlaps the platform.
     robot   in the reference's first pose (joint angles, base height, body tilt), with a
             heading offset drawn from JUMP_START_YAW, placed
                 ground_to_box:   JUMP1_START_DISTANCE behind the middle of the box's front
-                                 face (along -x), centered on it sideways; heading
-                                 relative to +x (the jump direction)
+                                 face (along -x), JUMP1_START_LATERAL sideways of it;
+                                 heading relative to +x (the jump direction)
                 box_to_platform: on the box, where the reference starts relative to the box
                                  it is planned with (reference.planned_box_pos): jump 1's
                                  final pose and landing spot. Moved along x by up to
@@ -23,8 +20,8 @@ box-placement study), in env frame:
                                  offset; heading relative to the box's (the same as to +x:
                                  the box is square)
 
-``scale`` (0..1) narrows every range around its nominal value (box centered and square,
-jump 1's box flush; robot at the reference's own start distance (jump 1: clipped to its
+``scale`` (0..1) narrows every range around its nominal value (box JUMP2_BOX_GAP from the
+platform, centered and square; robot at the reference's own start distance (jump 1: clipped to its
 start range), heading straight): 0 = always nominal, 1 = the full shared ranges. Training
 widens it gradually (a curriculum); evaluation always uses 1. The stress test
 (envs/jump_from_tracking/stress.py) also uses ``scale`` > 1, ranges WIDER than the shared
@@ -33,7 +30,7 @@ never goes below 0 (the box would overlap the platform) and jump 1's start dista
 below JUMP1_START_DISTANCE[0] (the head would be inside the box).
 
 ``robot_lateral`` (stress test, jump 1 only) moves the robot sideways off the middle of
-the box face by up to +-``robot_lateral`` [m], as after an imperfect push.
+the box face by up to +-``robot_lateral`` [m] instead of JUMP1_START_LATERAL.
 
 ``jump2_shift`` (stress test, jump 2 only) moves jump 2's start along x by up to
 +-``jump2_shift`` [m] instead of JUMP2_START_SHIFT, as after a jump 1 that lands short of
@@ -129,9 +126,9 @@ def sample_start(
         raise ValueError("jump2_box is for ground_to_box only (jump 2 always has its box there)")
     if jump2_shift is not None and jump != "box_to_platform":
         raise ValueError("jump2_shift is for box_to_platform only (it moves jump 2's start)")
-    # jump 2 starts with the box where the team agreed: JUMP2_BOX_GAP from the platform, square to it
-    random_box = jump == "ground_to_box" and not jump2_box
-    gap = _u(n, _scaled(C.BOX_GAP_RANGE, 0.0, scale), device) if random_box else _const(n, C.JUMP2_BOX_GAP, device)
+    random_box = not jump2_box
+    gap = _u(n, _scaled(C.BOX_GAP_RANGE, C.JUMP2_BOX_GAP, scale), device) if random_box else _const(n, C.JUMP2_BOX_GAP, device)
+    gap = gap.clamp(min=0.0)  # (stress scale > 1) never into the platform
     offset_y = _u(n, _scaled(C.BOX_LATERAL_RANGE, 0.0, scale), device)
     box_yaw = _u(n, _scaled(C.BOX_YAW_RANGE, 0.0, scale), device) if random_box else _const(n, 0.0, device)
     box_pos = torch.zeros(n, 3, device=device)
@@ -150,15 +147,15 @@ def sample_start(
         lo, hi = _scaled(C.JUMP1_START_DISTANCE, reference_start_distance(track), scale)
         distance = _u(n, (max(lo, float(C.JUMP1_START_DISTANCE[0])), hi), device)  # head never inside the box
         robot_pos[:, 0] = face[:, 0] - distance
-        robot_pos[:, 1] = face[:, 1]
-        if robot_lateral:  # (drawn only when used, so normal runs keep the same random numbers)
-            robot_pos[:, 1] += _u(n, (-robot_lateral, robot_lateral), device)
-    else:  # on the box, where the plan starts: moved up to the shared shift (JUMP2_START_SHIFT; stress: jump2_shift)
+        side = C.JUMP1_START_LATERAL if not robot_lateral else (-robot_lateral, robot_lateral)
+        robot_pos[:, 1] = face[:, 1] + _u(n, _scaled(side, 0.0, scale), device)
+    else:  # on the box, where the plan starts relative to it, moved by JUMP2_START_SHIFT (stress: jump2_shift)
         shift = C.JUMP2_START_SHIFT if jump2_shift is None else (-jump2_shift, jump2_shift)
         lo, hi = _scaled(shift, 0.0, min(scale, 1.0))
-        distance = reference_start_distance(track, jump) + _u(n, (lo, hi), device)
-        robot_pos[:, 0] = C.PLATFORM_FRONT_X - distance
-        robot_pos[:, 1] = box_pos[:, 1] + (ref0.base_pos[:, 1] - planned_box_pos(jump)[1])  # moves with the box
+        planned = planned_box_pos(jump)
+        robot_pos[:, 0] = box_pos[:, 0] + (ref0.base_pos[:, 0] - planned[0]) - _u(n, (lo, hi), device)
+        robot_pos[:, 1] = box_pos[:, 1] + (ref0.base_pos[:, 1] - planned[1])  # moves with the box
+        distance = C.PLATFORM_FRONT_X - robot_pos[:, 0]
         yaw = box_yaw + yaw  # heading relative to the box (see the module docstring)
     robot_pos[:, 2] = ref0.base_pos[:, 2]
     robot_quat = quat_mul(quat_from_yaw(yaw - track.start_yaw), ref0.base_quat)

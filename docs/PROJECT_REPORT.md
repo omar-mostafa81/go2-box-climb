@@ -38,7 +38,7 @@ Each step starts where the previous one ended, so a small mistake early on
 | `docs/PROJECT_REPORT.md` | This report |
 | `docs/installation.md` | How to install the exact same Isaac Sim / Isaac Lab setup |
 | `docs/figures/` | Plots and images used in this report |
-| `docs/method_slides/` | `method.tex` and its compiled `method.pdf`: slides with the rewards, costs, randomization and training of each finalized part (`latexmk -pdf method.tex` to rebuild) |
+| `docs/method/` | `method.tex` and its compiled `method.pdf`: the method document with the rewards, costs, randomization and training of each finalized part, equations ready to copy into slides (`latexmk -pdf method.tex` to rebuild) |
 | `env/isaaclab-requirements.lock.txt` | Exact versions of every Python package |
 | `env/torch/` | Running on the NYU Torch cluster: container launcher (`shell.sh`), conda startup script (`env.sh`), Vulkan fix (`nvidia_icd.json`), setup steps (`README.md`) |
 | `go2_box_climb/common/` | **Shared contracts** (Isaac-free): robot settings, scene geometry, state, skill interface, file formats |
@@ -58,7 +58,7 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/skills/reposition/` | `RepositionSkill`: walks the robot (walking commands only) to the start pose of the next jump: behind the box, or on the platform facing it |
 | `go2_box_climb/sequencer/` | Chooses the next skill when one ends: `FixedSequencer` (the plan in order, re-pushing a failed push), the push target `BOX_TARGET` (box 6 cm from the platform) _(value-based sequencer: to come)_ |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
-| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz`), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump_to/plan_jump.py` (plan a jump, save the reference and plots); `jump_to/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump_to/simulate_mujoco.py` (run the plan in MuJoCo); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `chain.py` (jump 1 then jump 2), `stress_report.py`, `reference_clearance.py` (TO-guided jump policy); `jump_from_scratch/train.py`, `eval.py`, `play.py` (from-scratch jump policies); `full_task/run_task.py` (the whole task from random starts, with the sequencer; `--push`, `--jump`, `--sequencer`) |
+| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz` and the video), `push_mppi/record_swarm.py` (presentation video: many pushes at once, grid or ghost overlay, with replay), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump_to/plan_jump.py` (plan a jump, save the reference and plots); `jump_to/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump_to/simulate_mujoco.py` (run the plan in MuJoCo); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `chain.py` (jump 1 then jump 2), `stress_report.py`, `reference_clearance.py` (TO-guided jump policy); `jump_from_scratch/train.py`, `eval.py`, `play.py` (from-scratch jump policies); `full_task/run_task.py` (the whole task from random starts, with the sequencer; `--push`, `--jump`, `--sequencer`) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
 | `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy; `jump_from_tracking/ground_to_box.pt` and `box_to_platform.pt` (+ `README.md`) are the TO-guided jump policies; `jump_from_scratch/double.pt` and `downbox.pt` (+ `README.md`) are the from-scratch jump policies |
 | `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies. `jump_ground_to_box.npz`, `jump_ground_to_box_edge_clearance.npz` (more room at the box edge) and `jump_box_to_platform.npz` (box 6 cm before the platform) are released |
@@ -1751,10 +1751,33 @@ git):
 
 The settings used (preset and overrides) are printed at the start, with the start and goal poses.
 
+**Presentation video** (`scripts/push_mppi/record_swarm.py`). Many pushes at once, each robot
+with its own `PushMPPISkill` (`mppi_planner`) and a random start: the box anywhere in a square in
+front of the platform (x −0.8…0.6 m, y ±1.2 m, yaw ±30°), the robot 0.9–1.3 m behind it. All
+boxes go to the full task's `BOX_TARGET`. Two layouts:
+
+- `grid` (default, 64 environments, 8 × 8, 9 m apart): every scene draws the debug markers
+  above, 3× thicker. The camera starts close on one scene and rises to a view of the whole grid.
+- `overlay`: every environment on the same spot (`env_spacing` 0). Isaac Lab does not let
+  environments collide, so each robot only touches its own box and platform. One robot keeps
+  its normal look; the others are see-through "ghosts".
+
+The robots plan one after another on the CPU, so recording is slow (64 robots: ~45 min for 30 s).
+Each run also saves every frame's poses and markers to `logs/push_mppi/swarm/*.npz`;
+`--replay` plays them back without any planning (~1 min) to change the look, the camera or the
+main robot. Result of the recorded grid run (seed 0): 43 of 64 pushes succeeded within 30 s; the
+others were still correcting the box near the goal.
+
+```bash
+python scripts/push_mppi/record_swarm.py --mode headless --video                         # 64-env grid
+python scripts/push_mppi/record_swarm.py --mode headless --video --layout overlay --num_envs 20
+python scripts/push_mppi/record_swarm.py --mode headless --video --replay logs/push_mppi/swarm/<name>.npz
+```
+
 **Code.** `go2_box_climb/skills/push_mppi/` (`model.py` planar model, `cost.py` cost,
 `distance_field.py` walking-distance field, `mppi.py` planner, `path_planner.py` Dubins
 box path, `push_skill.py` `PushConfig`, the presets and the skill; no simulator needed),
-`scripts/push_mppi/` (`run_push.py`, `scenarios.py`, `debug_viz.py`, `hesitation.py` stall
+`scripts/push_mppi/` (`run_push.py`, `scenarios.py`, `debug_viz.py`, `record_swarm.py` presentation video, `hesitation.py` stall
 diagnosis, `run_study.py` study launcher and tables, `STUDY_COMMANDS.md` the study commands),
 `tests/test_push_mppi.py`.
 

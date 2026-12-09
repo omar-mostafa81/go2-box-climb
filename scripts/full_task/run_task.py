@@ -1,23 +1,31 @@
-"""Run the full task: push the box to the jump spot, climb ground -> box -> platform, jump back down.
+"""Run the full task: push the box to the jump spot, climb ground -> box -> platform, move the top box,
+jump back down.
 
 Every episode starts with the robot and the box at random poses (the envelope of the push
 scenarios A-E, scripts/push_mppi/scenarios.py); the box target is fixed (sequencer.BOX_TARGET:
-where the jump policies expect it). The sequencer picks each next skill when one ends; this
+where the jump policies expect it). With --top_box (default) a second box stands on the platform
+(constants.TOP_BOX_START, behind the landing zone and off the robot's centre line); after the
+climb the robot walks away from the edge (reposition_top) and pushes it into the platform's storage row (constants.TOP_BOX_TARGET, the yellow
+marking) with the same push skill (skills/push, TOP_BOX_PARAMS: stay on the platform top), then
+goes down. The sequencer picks each next skill when one ends; this
 script only runs the simulator, builds the robot state and logs every skill attempt.
 
-    --push       mppi_only | mppi_planner   which push skill preset
+    --push       mppi | mppi_only | mppi_planner   the push skill (skills/push), or an older push_mppi preset
     --jump       to | rl                    TO-guided jumps (two policies) or from scratch (one double jump)
     --sequencer  fixed                      the sequencer (value-based: next step)
+    --[no-]top_box                          the top box and its push (default on)
 The way down is the from-scratch way-down policy for both --jump choices.
 
 Examples (repository root):
-    python scripts/full_task/run_task.py --push mppi_planner --jump to --episodes 8 --num_envs 4
+    python scripts/full_task/run_task.py --push mppi --jump to --episodes 8 --num_envs 4
     python scripts/full_task/run_task.py --push mppi_only --jump rl --scene warehouse --mode gui --episodes 1
+    python scripts/full_task/run_task.py --mode headless --video --episodes 4   # one MP4 per episode in videos/
 
 Output: outputs/full_task/<date_time>_<push>_<jump>_<sequencer>/
     trials.csv     one row per skill attempt (common/formats.py trial log: the sequencer's training data)
     episodes.csv   one row per episode: result, time, the skills run, how it ended
     summary.json   success rate and mean completion time
+    jump_starts.npz  the robot's state (joints, base height and tilt) each time a climb started
 """
 
 import argparse
@@ -26,23 +34,30 @@ from go2_box_climb.envs.scene import SCENES
 from go2_box_climb.utils.launch import add_launch_args, close_app, launch
 
 parser = argparse.ArgumentParser(description="Run the full box-climbing task with the sequencer.")
-parser.add_argument("--push", choices=("mppi_only", "mppi_planner"), default="mppi_planner")
+parser.add_argument("--push", choices=("mppi", "mppi_only", "mppi_planner"), default="mppi",
+                    help="mppi: the push skill (skills/push); mppi_only / mppi_planner: the older push_mppi presets.")
 parser.add_argument("--jump", choices=("to", "rl"), default="to")
 parser.add_argument("--sequencer", choices=("fixed",), default="fixed")
 parser.add_argument("--scene", choices=SCENES, default="basic")
+parser.add_argument("--top_box", action=argparse.BooleanOptionalAction, default=True,
+                    help="A second box on the platform, pushed into the storage row after the climb (default on).")
 parser.add_argument("--episodes", type=int, default=4, help="Total episodes.")
 parser.add_argument("--num_envs", type=int, default=4, help="Episodes run side by side (basic scene only).")
 parser.add_argument("--max_time", type=float, default=180.0, help="Time budget per episode [s].")
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--box_friction", type=float, default=None,
-                    help="Box friction (default: the shared BOX_FRICTION, 0.5). The TO-guided jumps trained over 0.5-2.0, "
+                    help="Box friction (default: the shared BOX_FRICTION, 1.0). The jumps train over 0.5-1.0; "
                          "tuned and evaluated at 1.0; it also sets the box-ground friction the push works against.")
-parser.add_argument("--robot_friction", type=float, default=1.0,
-                    help="Friction of every robot body (all policies trained 0.4-1.25; Isaac's default would be 0.5). "
+parser.add_argument("--jump1_policy", default=None, help="--jump to: TorchScript policy for jump 1 (default: the released one).")
+parser.add_argument("--jump2_policy", default=None, help="--jump to: TorchScript policy for jump 2 (default: the released one).")
+parser.add_argument("--double_policy", default=None, help="--jump rl: climb policy checkpoint (default: the released one).")
+parser.add_argument("--downbox_policy", default=None, help="Way-down policy checkpoint (default: the released one).")
+parser.add_argument("--robot_friction", type=float, default=None,
+                    help="Friction of every robot body (default: the shared ROBOT_FRICTION, 1.0; all policies trained 0.4-1.25). "
                          "Feet on the box get robot x box friction.")
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
-if args.scene == "warehouse":
+if args.scene == "warehouse" or args.video:  # --video: one env, one MP4 per episode
     args.num_envs = 1
 args.num_envs = min(args.num_envs, args.episodes)
 simulation_app = launch(args)
@@ -54,21 +69,28 @@ from datetime import datetime  # noqa: E402
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-import warp as wp  # noqa: E402
 import isaaclab.sim as sim_utils  # noqa: E402
 from isaaclab.scene import InteractiveScene  # noqa: E402
 
 from go2_box_climb.common import constants as C  # noqa: E402
 from go2_box_climb.common.formats import append_trial_log  # noqa: E402
+from go2_box_climb.utils.video import VideoRecorder  # noqa: E402
 from go2_box_climb.common.skill import SkillStatus  # noqa: E402
 from go2_box_climb.common.state import TaskState  # noqa: E402
-from go2_box_climb.envs.scene import get_scene_cfg_class  # noqa: E402
+from go2_box_climb.envs.scene import add_top_box, get_scene_cfg_class, set_robot_friction  # noqa: E402
 from go2_box_climb.sequencer import BOX_TARGET, FixedSequencer  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_scratch.jump_skill import JumpScratchSkill  # noqa: E402
 from go2_box_climb.skills.jump.jump_from_tracking.jump_skill import JumpTrackingSkill  # noqa: E402
 from go2_box_climb.skills.locomotion import WalkSkill  # noqa: E402
+from go2_box_climb.skills.push.config import TOP_BOX_PARAMS  # noqa: E402
+from go2_box_climb.skills.push.push_skill import PushSkill  # noqa: E402
 from go2_box_climb.skills.push_mppi.push_skill import PushMPPISkill, preset_config  # noqa: E402
-from go2_box_climb.skills.reposition import RepositionSkill, down_start_waypoints, jump_start_waypoints  # noqa: E402
+from go2_box_climb.skills.reposition import (  # noqa: E402
+    RepositionSkill,
+    down_start_waypoints,
+    jump_start_waypoints,
+    top_start_waypoints,
+)
 from go2_box_climb.skills.reposition.reposition_skill import BACK_OFF_DISTANCE  # noqa: E402
 from go2_box_climb.utils.runs import REPO_ROOT  # noqa: E402
 
@@ -117,23 +139,31 @@ def box_log_fields(state: TaskState) -> dict:
             "robot_yaw": round(yaw_of(state.base_quat), 4)}
 
 
+JUMP_STARTS: list[dict] = []  # the robot's state each time a climb starts -> jump_starts.npz
+
+
 class Episode:
     """One robot's skills, sequencer and the bookkeeping of its current episode."""
 
     def __init__(self, env_id: int):
         self.env_id = env_id
         self.skills = {
-            "push": PushMPPISkill(config=preset_config(args.push, goal=BOX_TARGET)),
+            "push": (PushSkill(BOX_TARGET, seed=args.seed + env_id) if args.push == "mppi"
+                     else PushMPPISkill(config=preset_config(args.push, goal=BOX_TARGET))),
             "reposition_jump": RepositionSkill(WalkSkill(), jump_start_waypoints, name="reposition_jump", back_off=BACK_OFF_DISTANCE),
             "reposition_down": RepositionSkill(WalkSkill(), down_start_waypoints, name="reposition_down"),
-            "jump_down": JumpScratchSkill("downbox"),
+            "jump_down": JumpScratchSkill("downbox", args.downbox_policy),
         }
         if args.jump == "to":
-            self.skills["jump_ground_box"] = JumpTrackingSkill("ground_to_box")
-            self.skills["jump_box_platform"] = JumpTrackingSkill("box_to_platform")
+            self.skills["jump_ground_box"] = JumpTrackingSkill("ground_to_box", policy_path=args.jump1_policy)
+            self.skills["jump_box_platform"] = JumpTrackingSkill("box_to_platform", policy_path=args.jump2_policy)
         else:
-            self.skills["jump_double"] = JumpScratchSkill("double")
-        self.seq = FixedSequencer(args.jump)
+            self.skills["jump_double"] = JumpScratchSkill("double", args.double_policy)
+        if args.top_box:
+            self.skills["reposition_top"] = RepositionSkill(WalkSkill(), top_start_waypoints, name="reposition_top")
+            self.skills["push_top"] = PushSkill(C.TOP_BOX_TARGET, params=TOP_BOX_PARAMS, seed=args.seed + env_id,
+                                                box="top_box", name="push_top")
+        self.seq = FixedSequencer(args.jump, top_box=args.top_box)
         self.number, self.pending, self.t = -1, None, 0.0
 
     def prefix(self) -> str:
@@ -152,6 +182,11 @@ class Episode:
             self.start_fields = box_log_fields(state)
             self.skill.reset(state)
             self.history.append(self.key)
+            if self.key in ("jump_ground_box", "jump_double"):  # where the climb really starts (jump training uses them)
+                JUMP_STARTS.append({"joint_pos": np.asarray(state.joint_pos, float), "joint_vel": np.asarray(state.joint_vel, float),
+                                    "base_z": float(state.base_pos[2]), "base_quat": np.asarray(state.base_quat, float),
+                                    "base_lin_vel": np.asarray(state.base_lin_vel, float),
+                                    "base_ang_vel": np.asarray(state.base_ang_vel, float)})
 
     def step_status(self, state: TaskState, trials_path: str) -> None:
         """Judge the running skill (not right after it started) and move on when it ends."""
@@ -188,6 +223,8 @@ def main():
     if args.box_friction is not None:
         mat = scene_cfg.box.spawn.physics_material.replace(static_friction=args.box_friction, dynamic_friction=args.box_friction)
         scene_cfg.box = scene_cfg.box.replace(spawn=scene_cfg.box.spawn.replace(physics_material=mat))
+    if args.top_box:
+        add_top_box(scene_cfg)
     if args.jump == "rl":  # the from-scratch policies trained and are evaluated with the legs colliding
         props = scene_cfg.robot.spawn.articulation_props.replace(enabled_self_collisions=True)
         scene_cfg.robot = scene_cfg.robot.replace(spawn=scene_cfg.robot.spawn.replace(articulation_props=props))
@@ -195,19 +232,20 @@ def main():
     scene = InteractiveScene(scene_cfg)
     sim.reset()
     robot, box, contacts = scene["robot"], scene["box"], scene["contact_forces"]
-    mat = wp.to_torch(robot.root_view.get_material_properties()).clone()  # (envs, shapes, [static, dynamic, restitution])
-    mat[..., :2] = args.robot_friction
-    robot.root_view.set_material_properties(wp.from_torch(mat, dtype=wp.float32),
-                                            wp.from_torch(torch.arange(args.num_envs, dtype=torch.int32), dtype=wp.int32))
+    top_box = scene["top_box"] if args.top_box else None
+    if args.robot_friction is None:
+        args.robot_friction = C.ROBOT_FRICTION
+    set_robot_friction(robot, args.robot_friction)
     assert list(robot.joint_names) == list(C.JOINT_NAMES), f"Joint order mismatch: {robot.joint_names}"
     T = lambda x: (x.torch if hasattr(x, "torch") else x).detach().cpu().numpy().astype(float)  # noqa: E731
     origins = scene.env_origins.cpu().numpy()
     feet_b = [robot.body_names.index(f) for f in FEET]
     feet_s = [contacts.body_names.index(f) for f in FEET]
     default_q = torch.tensor(C.DEFAULT_JOINT_POS, device=sim.device, dtype=torch.float32)
-    if args.mode != "headless":
+    render = args.mode != "headless" or args.video
+    if render:
         o = origins[0]
-        sim.set_camera_view(eye=(o[0] - 1.5, o[1] - 3.5, 2.2), target=(o[0] + 1.8, o[1], 0.3))
+        sim.set_camera_view(eye=(o[0] - 1.8, o[1] - 4.5, 2.8), target=(o[0] + 2.2, o[1], 0.4))
 
     def states() -> list[TaskState]:
         """Every robot's state; time = its episode clock (the TO-guided jumps follow their reference with it)."""
@@ -216,9 +254,11 @@ def main():
         jp, jv, fp = T(robot.data.joint_pos), T(robot.data.joint_vel), T(robot.data.body_pos_w)[:, feet_b]
         bp, bq, bv, bw = T(box.data.root_pos_w), T(box.data.root_quat_w), T(box.data.root_lin_vel_w), T(box.data.root_ang_vel_w)
         force = np.linalg.norm(T(contacts.data.net_forces_w_history)[:, :, feet_s], axis=-1).max(axis=1)  # as the jump envs read it
+        tp, tq = (T(top_box.data.root_pos_w) - origins, T(top_box.data.root_quat_w)) if top_box else ([None] * args.num_envs,) * 2
         return [TaskState(base_pos=rp[i] - origins[i], base_quat=rq[i], base_lin_vel=rv[i], base_ang_vel=rw[i],
                           joint_pos=jp[i], joint_vel=jv[i], box_pos=bp[i] - origins[i], box_quat=bq[i], box_lin_vel=bv[i],
-                          box_ang_vel=bw[i], foot_pos=fp[i] - origins[i], foot_contact=force[i] > 1.0, time=runs[i].t)
+                          box_ang_vel=bw[i], foot_pos=fp[i] - origins[i], foot_contact=force[i] > 1.0, time=runs[i].t,
+                          top_box_pos=tp[i], top_box_quat=tq[i])
                 for i in range(args.num_envs)]
 
     def place(i: int) -> None:
@@ -232,6 +272,10 @@ def main():
                                              env_ids=ids)
         box.write_root_pose_to_sim_index(root_pose=pose(bx, by, C.BOX_SIZE[2] / 2, byaw), env_ids=ids)
         box.write_root_velocity_to_sim_index(root_velocity=zero, env_ids=ids)
+        if top_box is not None:  # back to its start on the platform
+            tx, ty, tyaw = C.TOP_BOX_START
+            top_box.write_root_pose_to_sim_index(root_pose=pose(tx, ty, C.PLATFORM_SIZE[2] + C.BOX_SIZE[2] / 2, tyaw), env_ids=ids)
+            top_box.write_root_velocity_to_sim_index(root_velocity=zero, env_ids=ids)
         scene.reset(ids)
 
     runs = [Episode(i) for i in range(args.num_envs)]
@@ -249,6 +293,7 @@ def main():
           f"sequencer {args.sequencer}, box target {np.round(BOX_TARGET, 3).tolist()}, box friction "
           f"{args.box_friction if args.box_friction is not None else C.BOX_FRICTION}, robot friction {args.robot_friction}. Output: {out}")
     wall0 = time.time()
+    video = None
     while simulation_app.is_running() and any(active):
         sts = states()
         targets = default_q.repeat(args.num_envs, 1)
@@ -262,6 +307,9 @@ def main():
                 results.append({"episode": r.number, "env": i, "success": int(ok), "time_s": round(r.t, 1),
                                 "skills": " > ".join(r.history), "end": end})
                 print(f"{r.prefix()}EPISODE {'SUCCESS' if ok else 'FAILED'} after {r.t:.1f} s ({end}): {' > '.join(r.history)}")
+                if video is not None:
+                    video.close()
+                    video = None
                 if started < args.episodes:  # new random start; the episode begins after one physics step
                     place(i)
                     r.pending, started = started, started + 1
@@ -272,7 +320,7 @@ def main():
         robot.set_joint_position_target_index(target=targets)
         for k in range(C.DECIMATION):
             scene.write_data_to_sim()
-            sim.step(render=(args.mode != "headless" and k == C.DECIMATION - 1))
+            sim.step(render=(render and k == C.DECIMATION - 1))
             scene.update(C.SIM_DT)
         new = None
         for i, r in enumerate(runs):
@@ -282,6 +330,9 @@ def main():
                     new = new or states()
                     r.start(r.pending, new[i])
                     r.pending = None
+        if args.video and active[0]:  # real speed: one frame per policy step
+            video = video or VideoRecorder(f"full_task_{args.jump}_{args.scene}_ep{runs[0].number}", fps=1 / C.POLICY_DT)
+            video.capture()
 
     with open(out / "episodes.csv", "w") as f:
         f.write("episode,env,success,time_s,end,skills\n")
@@ -295,6 +346,8 @@ def main():
                "mean_time_success_s": round(float(np.mean([e["time_s"] for e in done])), 1) if done else None,
                "wall_time_min": round((time.time() - wall0) / 60, 1)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    if JUMP_STARTS:
+        np.savez(out / "jump_starts.npz", **{k: np.stack([j[k] for j in JUMP_STARTS]) for k in JUMP_STARTS[0]})
     print(f"[INFO] Done: {summary['successes']}/{summary['episodes']} episodes succeeded. Saved: {out}")
 
 

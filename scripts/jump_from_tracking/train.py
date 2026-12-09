@@ -34,6 +34,7 @@ a checkpoint.
 """
 
 import argparse
+import math
 
 from go2_box_climb.skills.jump.jump_from_tracking.landing import RULES
 from go2_box_climb.skills.jump.jump_from_tracking.reference import JUMPS, reference_file
@@ -72,6 +73,12 @@ parser.add_argument(
     action="store_true",
     help="Training-only early stop: the rear feet hop (both up, a front foot down) before the flight (off by default).",
 )
+parser.add_argument("--no_delay", action="store_true", help="Train without the 0-40 ms command delay (ACTION_DELAY_STEPS).")
+parser.add_argument("--success_tilt", type=float, default=None,
+                    help="Training's success tilt limit [deg] (default: TRAIN_SUCCESS_MAX_TILT, 12; evaluation always 20).")
+parser.add_argument("--walk_starts", default=None,
+                    help="Recorded climb starts (.npz, run_task.py's jump_starts.npz): some attempts start from them.")
+parser.add_argument("--walk_start_prob", type=float, default=0.5, help="Share of attempts that start from --walk_starts.")
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
@@ -105,6 +112,13 @@ def main():
         env_cfg.add_flight_pose()
     if args.tilt_stop:
         env_cfg.add_tilt_stop()
+    if args.walk_starts:
+        env_cfg.commands.jump_reference.walk_starts = args.walk_starts
+        env_cfg.commands.jump_reference.walk_start_prob = args.walk_start_prob
+    if args.no_delay:
+        env_cfg.actions.joint_pos.delay_steps = (0, 0)
+    if args.success_tilt is not None:
+        env_cfg.terminations.success.params["max_tilt"] = math.radians(args.success_tilt)
     if args.rear_hop_stop:
         env_cfg.add_rear_hop_stop()
     env_cfg = resolve_presets(env_cfg)

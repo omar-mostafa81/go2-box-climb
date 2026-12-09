@@ -48,3 +48,6 @@ class TaskState:
     # contacts (the from-scratch jumps detect their landings with them) require them.
     foot_pos: np.ndarray | None = None  # (4, 3) foot centers, env frame [m]
     foot_contact: np.ndarray | None = None  # (4,) bool: the foot touches something (> 1 N)
+    # Top box (the second parcel on the platform, constants.TOP_BOX_*). Optional: None in scenes without it.
+    top_box_pos: np.ndarray | None = None  # (3,) center, env frame [m]
+    top_box_quat: np.ndarray | None = None  # (4,) (x, y, z, w)

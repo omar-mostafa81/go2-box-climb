@@ -131,8 +131,20 @@ class TerminationsCfg:
 #   _s2r      input noise, poses read up to 2 cm and 3 degrees off, PD gains 80 to 100 %; the delay is --delay_schedule
 #   _hist     48 more inputs: the commands and joint angles of the steps before
 #   _lowN     N per meter per second on each foot's height above the base, world vertical (legs kicked up in flight)
+#   _smooth   the TO-guided policy's regularizers, same weights (SMOOTH_WEIGHTS): joint-target rate, joint
+#             acceleration, joint limits; without them the targets zig-zag step to step and the legs flail in flight
+#   _land     land on each top all at once and not nose-down (LAND_WEIGHTS, mdp.LandingTogether): without it the
+#             front feet land first and the rear feet step up ~0.2 s later
+#   _nohop    HOP_WEIGHT on each hop before the first jump (a flight landing back on the start surface)
+#   _drs      the domain randomization shared with the TO-guided jumps: box friction DRS_BOX_FRICTION per robot,
+#             body friction BODY_FRICTION on the ground's 1.0, no shoves, never in evaluation
 VARIANT_TASK = {"steps": "ground_to_box", "leap": "double", "safe": "downbox", "dr_safe": "downbox"}
-SUFFIXES = {"drfs", "upright", "selfcol", "hipdev", "fch", "gc", "s2r", "hist"}
+SUFFIXES = {"drfs", "upright", "selfcol", "hipdev", "fch", "gc", "s2r", "hist", "smooth", "drs", "land", "nohop"}
+LAND_WEIGHTS = {"feet": -5.0, "pitch": -25.0}  # per foot not yet down / per rad nose-down, each step of the landing window
+HOP_WEIGHT = -100.0  # per hop: 2 after the step time, 40 % of the success bonus (mdp.HopBeforeJump)
+LAND_WINDOW = 0.3  # [s] after the first foot on a top (the TO jump: all four down within 20-120 ms)
+SMOOTH_WEIGHTS = {"action_rate": -0.01, "joint_acc": -2.5e-7, "joint_pos_limits": -5.0}  # = jump_from_tracking's
+DRS_BOX_FRICTION = (0.5, 1.0)  # = jump_from_tracking's BOX_FRICTION_RANGE
 TRAIN_BOX_HEIGHTS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.25, 0.25, 0.25)  # [m] half of the envs at the real height
 HIP_DEV_WEIGHT, FACE_COST, FACE_COST_HEAVY = -0.25, -10.0, -25.0
 SPOIL_PENALTY = 250.0  # as the success bonus
@@ -198,6 +210,25 @@ def apply_variant(env_cfg: "JumpScratchEnvCfg", variant: str) -> None:
         rewards.feet_low = RewTerm(func=mdp.feet_above_base, weight=-float(low[0][3:]), params={"command_name": COMMAND})
     if "upright" in suffixes:
         rewards.upright = RewTerm(func=base_mdp.flat_orientation_l2, weight=UPRIGHT_WEIGHT)
+    if "land" in suffixes:
+        for part, w in LAND_WEIGHTS.items():
+            setattr(rewards, f"land_{part}", RewTerm(func=mdp.LandingTogether, weight=w,
+                                                     params={"command_name": COMMAND, "part": part, "window_s": LAND_WINDOW}))
+    if "nohop" in suffixes:
+        rewards.hop = RewTerm(func=mdp.HopBeforeJump, weight=HOP_WEIGHT, params={"command_name": COMMAND})
+    if "smooth" in suffixes:
+        rewards.action_rate = RewTerm(func=mdp.joint_action_rate_l2, weight=SMOOTH_WEIGHTS["action_rate"])
+        rewards.joint_acc = RewTerm(func=base_mdp.joint_acc_l2, weight=SMOOTH_WEIGHTS["joint_acc"])
+        rewards.joint_pos_limits = RewTerm(func=base_mdp.joint_pos_limits, weight=SMOOTH_WEIGHTS["joint_pos_limits"])
+    if "drs" in suffixes:
+        if base == "dr_safe" or "drfs" in suffixes:
+            raise ValueError("_drs replaces dr_safe's and _drfs's randomization; use one of them")
+        env_cfg.events.box_friction = EventTerm(
+            func=mdp.BoxFrictionPerRobot,
+            mode="startup",
+            params={"asset_cfg": SceneEntityCfg("box"), "static_friction_range": DRS_BOX_FRICTION,
+                    "dynamic_friction_range": DRS_BOX_FRICTION, "restitution_range": (0.0, 0.0), "num_buckets": 4096},
+        )  # fmt: skip
     if base == "dr_safe" or "drfs" in suffixes:
         cmd.push_prob, cmd.push_speed_range = DR_PUSH_PROB, DR_PUSH_SPEED
         cmd.push_time_range = (0.0, time_limit(cmd.jump))

@@ -27,6 +27,9 @@ Start poses for the jumps (the ranges the jump policies were trained on, common/
     down_start_waypoints   on the platform, NOMINAL_START_DISTANCE behind its front edge, in line
                            with the box, facing it (way down); first a point farther from the
                            edge, so the 180 deg turn happens away from the drop
+    top_start_waypoints    on the platform, TURN_AWAY_DISTANCE behind its front edge, facing +x (the top
+                           box): away from the edge before the top box's push, which walks crouched at push
+                           height (a climb that lands with a hind foot over the edge recovers at normal height)
 """
 
 from collections.abc import Callable
@@ -88,6 +91,10 @@ def down_start_waypoints(state: TaskState) -> list[Pose]:
     y = float(state.box_pos[1])
     return [(C.PLATFORM_FRONT_X + TURN_AWAY_DISTANCE, y, yaw_of(state.base_quat)),
             (C.PLATFORM_FRONT_X + NOMINAL_START_DISTANCE, y, np.pi)]
+
+
+def top_start_waypoints(state: TaskState) -> list[Pose]:
+    return [(C.PLATFORM_FRONT_X + TURN_AWAY_DISTANCE, float(state.base_pos[1]), 0.0)]
 
 
 def command_to(pose: Pose, state: TaskState) -> tuple[float, float, float, float, float]:

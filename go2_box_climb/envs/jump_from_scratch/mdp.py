@@ -8,13 +8,13 @@ import torch
 from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.envs.mdp import JointPositionActionCfg, randomize_rigid_body_material
 from isaaclab.envs.mdp.actions.joint_actions import JointPositionAction
-from isaaclab.managers import CommandTerm, CommandTermCfg, SceneEntityCfg
+from isaaclab.managers import CommandTerm, CommandTermCfg, ManagerTermBase, RewardTermCfg, SceneEntityCfg
 from isaaclab.utils.configclass import configclass
 
 from go2_box_climb.common import constants as C
 from go2_box_climb.common.robot_geometry import go2_geometry
 from go2_box_climb.skills.jump.jump_from_scratch.checks import (
-    CONTACT_FORCE, EVENTS, FEET, SETTLE_STEPS, Attempt, feet_raised, on_box, on_platform, success_now,
+    CONTACT_FORCE, EVENTS, FEET, MIN_FLIGHT_STEPS, SETTLE_STEPS, Attempt, feet_raised, on_box, on_platform, success_now,
 )  # fmt: skip
 from go2_box_climb.skills.jump.jump_from_scratch.observation import (
     JUMP1_OBS_DIM, NEXT_BOX_X, OBS_DIM, PAIR_ACTION_DIM, expand_pair_actions, scratch_observation,
@@ -395,11 +395,81 @@ def stand_after_jump(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
     return _stands(env, start_term(env, command_name)).float()
 
 
+def joint_action_rate_l2(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """Squared change of the 12 joint actions since the last step (the 6 pair actions expanded), as the
+    TO-guided policy's action_rate on its 12 actions, so both pay the same for the same motion."""
+    am = env.action_manager
+    return torch.sum((expand_pair_actions(am.action) - expand_pair_actions(am.prev_action)) ** 2, dim=1)
+
+
 def feet_above_base(env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
     """[m] summed over the feet, how far each rises above the base (world vertical): legs kicked up in flight."""
     cmd = start_term(env, command_name)
     feet_z = _t(cmd.robot.data.body_pos_w)[:, cmd.feet_cfg.body_ids, 2]
     return (feet_z - _t(cmd.robot.data.root_pos_w)[:, 2:3]).clamp(min=0.0).sum(dim=1)
+
+
+class LandingTogether(ManagerTermBase):
+    """Landing on each surface (the box top, then the platform; the way down: the box top, then the ground) all at
+    once, as the TO jump does (variant _land).
+
+    The first foot on a top opens a window of ``window_s``; in it, each step costs
+        part "feet":  the number of feet not yet down on that top (front feet first, rear feet stepping up after)
+        part "pitch": the nose-down pitch [rad] (the TO jump lands level on the platform); not on the way down
+    Bounded: a foot still not down after the window costs nothing more, so waiting longer never pays.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.first = torch.full((env.num_envs, 2), -1, dtype=torch.long, device=env.device)  # step of the first touch per top
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        if env_ids is None:
+            self.first[:] = -1
+        else:
+            self.first[torch.as_tensor(env_ids, device=self.first.device, dtype=torch.long)] = -1
+
+    def __call__(self, env: ManagerBasedRLEnv, command_name: str, part: str, window_s: float) -> torch.Tensor:
+        cmd = update_jump_phase(env, command_name)
+        down_task = cmd.task == "downbox"
+        if down_task and part == "pitch":  # going down, leaning nose-down to land is natural
+            return torch.zeros(env.num_envs, device=env.device)
+        contact = _touching(env.scene.sensors["contact_forces"], cmd.feet_sensor_ids)
+        feet = _feet(env, cmd)
+        box_top = on_box(feet, *_box(env, cmd), FOOT_RADIUS, cmd.box_size)
+        second = ~feet_raised(feet, FOOT_RADIUS) if down_task else on_platform(feet, FOOT_RADIUS)  # way down: the ground
+        tops = torch.stack((box_top, second), dim=1)
+        down = contact.unsqueeze(1) & tops  # (N, 2 tops, 4 feet)
+        step = env.episode_length_buf.unsqueeze(1)
+        self.first = torch.where((self.first < 0) & down.any(dim=-1), step, self.first)
+        open_ = (self.first >= 0) & (step - self.first < round(window_s / env.step_dt))  # (N, 2)
+        if part == "feet":
+            return (open_ * (~down).sum(dim=-1)).sum(dim=-1).float()
+        x, y, z, w = _t(cmd.robot.data.root_quat_w).unbind(-1)  # (x, y, z, w), as rotations.py
+        pitch = torch.asin((2.0 * (w * y - z * x)).clamp(-1.0, 1.0))  # > 0: nose down
+        return open_.any(dim=-1).float() * pitch.clamp(min=0.0)
+
+
+class HopBeforeJump(ManagerTermBase):
+    """1 at each hop (variant _nohop): a flight of MIN_FLIGHT_STEPS or more that ends before the first jump has
+    landed, i.e. back on the start surface. Nothing else in the rules stops a policy hopping toward the edge."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.air = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)  # steps with all four feet off
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        if env_ids is None:
+            self.air[:] = 0
+        else:
+            self.air[torch.as_tensor(env_ids, device=self.air.device, dtype=torch.long)] = 0
+
+    def __call__(self, env: ManagerBasedRLEnv, command_name: str) -> torch.Tensor:
+        cmd = update_jump_phase(env, command_name)  # the jump rule first, so a landing on the target counts as jumped
+        touching = _touching(env.scene.sensors["contact_forces"], cmd.feet_sensor_ids).any(dim=-1)
+        hop = touching & (self.air >= MIN_FLIGHT_STEPS) & ~cmd.attempt.jump1.jumped & (env.episode_length_buf > 1)
+        self.air = torch.where(touching, torch.zeros_like(self.air), self.air + 1)
+        return hop.float()
 
 
 def rule_event(env: ManagerBasedRLEnv, command_name: str, event: str) -> torch.Tensor:

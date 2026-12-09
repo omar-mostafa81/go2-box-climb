@@ -105,3 +105,13 @@ def test_scratch_skill_needs_feet():
     assert skill.observation(s).shape == (1, 108) and skill.act(s).shape == (12,)
     with pytest.raises(ValueError, match="foot_pos"):
         skill.status(s)
+
+
+@pytest.mark.parametrize("jump", ["to", "rl"])
+def test_top_box_push_comes_after_the_climb(jump):
+    seq = FixedSequencer(jump, log=lambda *_: None, top_box=True)
+    keys = _run(seq, {"push_top": [(False, "timeout")]})
+    i = keys.index("reposition_top")
+    assert keys[i - 1] in ("jump_box_platform", "jump_double")
+    assert keys[i:i + 4] == ["reposition_top", "push_top", "push_top", "reposition_down"]
+    assert seq.done() and FixedSequencer(jump).plan == PLANS[jump]  # off by default

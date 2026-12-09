@@ -216,6 +216,20 @@ def test_goal_terms_zero_at_goal_pose(gyaw, k):
     assert terminal_cost(x, p, W)[0] < 1e-12
 
 
+def test_gap_term_keeps_the_box_off_the_platform():
+    goal = (C.PLATFORM_FRONT_X - 0.06 - HALF, 0.0, 0.0)  # 6 cm gap, as in the full task
+    p = PlanarParams(dt=0.1, head_x=HEAD_X, goal=goal)
+    gap = lambda bx, yaw_deg=0.0: goal_costs(np.array([[0.0, 0.0, 0.0, bx, 0.0, np.deg2rad(yaw_deg)]]), p, W)["gap"][0]  # noqa: E731
+    assert gap(goal[0]) == 0.0 and gap(goal[0] - 0.2, 15.0) == 0.0  # at the goal; turned but far back
+    assert gap(goal[0], 5.0) == 0.0  # at the goal, a little turned: the corner stays off the platform
+    assert gap(goal[0], 15.0) > 0.5  # turned 15 deg: the corner reaches the platform
+    assert gap(goal[0] + 0.06) == pytest.approx(W.gap * W.gap_clearance**2)  # flush against the platform
+    flush = PlanarParams(dt=0.1, head_x=HEAD_X)  # flush goal: no extra limit
+    assert goal_costs(np.array([[0.0, 0.0, 0.0, *flush.goal]]), flush, W)["gap"][0] == 0.0
+    off = PlanarParams(dt=0.1, head_x=HEAD_X, goal=goal, platform=False)
+    assert goal_costs(np.array([[0.0, 0.0, 0.0, goal[0] + 0.06, 0.0, 0.0]]), off, W)["gap"][0] == 0.0
+
+
 # ---------------- cost ----------------
 def _cost(x, u=None, x_prev=None, p=P):
     u = np.zeros((len(x), 3)) if u is None else u
@@ -608,6 +622,9 @@ def test_no_body_when_size_zero():
 # ---------------------------------------------------------------- path planner (path_mode="dubins")
 from go2_box_climb.skills.push_mppi.path_planner import (  # noqa: E402
     PathTracker,
+    SideStepPath,
+    Wall,
+    crosses_wall,
     dubins_shortest,
     path_end,
     plan_box_path,
@@ -669,6 +686,78 @@ def test_tracker_carrot_and_end():
     x[3:5] = (2.7, 0.3)  # within final_zone (0.5 m) of the goal: carrot = goal, no replan
     assert tr.target(x) == (3.0, 0.0, 0.0)
     assert tr.replans == 1
+
+
+TASK_GOAL = (C.PLATFORM_FRONT_X - 0.06 - 0.3, 0.0, 0.0)  # the full task's target (6 cm gap)
+WALL = Wall(C.PLATFORM_FRONT_X, float("inf"), 0.3)
+
+
+def test_close_box_gets_a_side_step_not_a_loop():
+    box, head = (1.35, -0.213, np.deg2rad(12.4)), (0.29, 0.40)  # full-task seed 9: 36 cm from the goal
+    p = plan_box_path(box, TASK_GOAL, head, RHO, 1.0, 0.3, WALL)
+    assert p.kind == "side-step" and p.path.length == pytest.approx(0.213 + TASK_GOAL[0] - 1.35)
+    (x0, y0, x1, y1, h1), (_, _, x2, y2, h2) = p.path.legs
+    assert (x1, y1, h1) == pytest.approx((1.35, 0.0, np.pi / 2))  # leg 1: sideways onto the lane
+    assert (x2, y2, h2) == pytest.approx((TASK_GOAL[0], 0.0, 0.0))  # leg 2: straight in, toward the platform
+    assert p.push_point == pytest.approx((1.35, -0.213 - 0.3))  # first push on the side facing away from the lane
+
+
+def test_full_task_starts_never_loop_or_cross_the_platform():
+    rng = np.random.default_rng(0)
+    for _ in range(100):
+        box = (rng.uniform(1.0, 1.4), rng.uniform(-0.5, 0.5), np.deg2rad(rng.uniform(-60, 60)))
+        p = plan_box_path(box, TASK_GOAL, (rng.uniform(-0.3, 0.5), rng.uniform(-0.5, 0.5)), RHO, 1.0, 0.3, WALL)
+        assert p.path.length < np.hypot(TASK_GOAL[0] - box[0], TASK_GOAL[1] - box[1]) + 0.5
+        assert not crosses_wall(p.path, WALL, 0.3)
+
+
+def test_far_box_keeps_the_dubins_path():
+    p = plan_box_path((-0.5, 1.4, 0.2), TASK_GOAL, (-1.1, 0.0), RHO, 1.0, 0.3, WALL)  # warehouse start
+    assert p.kind == "dubins"
+
+
+def test_crosses_wall_sees_box_and_robot():
+    into = SideStepPath(((1.0, 0.0, 1.9, 0.0, 0.0),))  # box pushed 20 cm into the platform face
+    assert crosses_wall(into, WALL, 0.3) and not crosses_wall(SideStepPath(((1.0, 0.0, 1.64, 0.0, 0.0),)), WALL, 0.3)
+    back = SideStepPath(((1.6, 0.0, 1.4, 0.0, np.pi),))  # pushed away from the platform: the robot stands in it
+    assert crosses_wall(back, WALL, 0.3)
+
+
+def test_tracker_follows_side_step_legs_without_cutting_the_corner():
+    tr = PathTracker(RHO, 0.4, 0.2, 0.10, 1.0, 0.2, head_x=0.3, half_size=0.3, goal=TASK_GOAL, wall=WALL)
+    x = np.array([1.35 - 0.6, -0.213 - 0.1, np.pi / 2, 1.35, -0.213, 0.0])  # robot beside the box
+    tr.target(x)
+    assert tr.plan.kind == "side-step" and tr.leg == 0
+    x[4] = -0.1  # halfway sideways: the carrot is the leg's end on the lane, not a point toward the goal
+    assert tr.target(x)[:2] == pytest.approx((1.35, 0.0))
+    x[4] = -0.02  # within leg_tol of the corner: leg 2, the carrot moves along the lane
+    c = tr.target(x)
+    assert tr.leg == 1 and c[1] == pytest.approx(0.0) and c[0] > 1.35
+    x[3] = TASK_GOAL[0] - 0.1
+    assert tr.target(x) == TASK_GOAL  # near the end: the goal itself
+
+
+def test_slow_approach_and_steady_push_terms():
+    from dataclasses import replace
+
+    w = replace(W, box_slow=50.0, push_steady=5.0)
+    p = replace(P, goal=TASK_GOAL)
+    gx = TASK_GOAL[0]
+    zero, side = np.zeros((1, 3)), np.array([[0.3, 0.2, 0.5]])
+
+    def terms(bx, u=zero, moved=0.05):
+        x = _touching(box=(bx, 0.0, 0.0))  # head on the back side
+        prev = x.copy()
+        prev[0, 3] -= moved
+        return running_cost(x, prev, u, u, _fp(x, p), w)[1]
+
+    assert terms(gx - 0.5)["box_slow"][0] == 0.0  # outside the slow zone
+    assert terms(gx - 0.05)["box_slow"][0] > terms(gx - 0.2)["box_slow"][0] > 0.0  # stronger closer to the goal
+    assert terms(gx - 0.2, side)["push_steady"][0] == pytest.approx(5.0 * (0.2**2 + 0.5**2))
+    assert terms(gx - 0.8, side)["push_steady"][0] == 0.0  # far from the goal: free to steer
+    x = _touching(box=(gx - 0.2, 0.0, 0.0))
+    off = running_cost(x, x, side, side, _fp(x, p), W)[1]
+    assert off["box_slow"][0] == 0.0 and off["push_steady"][0] == 0.0  # default weights: off
 
 
 def test_direct_mode_has_no_tracker_and_no_target():
@@ -1167,11 +1256,13 @@ def test_presets_hold_the_chosen_values_and_mppi_planner_is_the_default():
     assert PRESETS["mppi_planner"] == dict(
         approach_mode="field", path_mode="dubins", box_path_mode="direct", push_mode="gated", near_goal_relax=True,
         heading_mode="route", approach_weight=15.0, walk_terminal_mult=50.0, walk_clearance=0.10,
-        route_heading_weight=15.0, relax_weights=True, field_margin=-0.07)
+        route_heading_weight=15.0, relax_weights=True, field_margin=-0.07, gap_clearance=0.02,
+        box_slow=50.0, push_steady=5.0)
     assert PRESETS["mppi_only"] == dict(
         approach_mode="straight", path_mode="direct", box_path_mode="direct", push_mode="gated", near_goal_relax=True,
         heading_mode="route", approach_weight=5.0, walk_terminal_mult=0.0, walk_clearance=0.08,
-        route_heading_weight=None, relax_weights=False, field_margin=-0.07)
+        route_heading_weight=None, relax_weights=False, field_margin=-0.07, gap_clearance=0.06,
+        box_slow=0.0, push_steady=0.0)
     assert all(p.keys() == PRESETS["mppi_planner"].keys() for p in PRESETS.values())  # every preset sets everything
     only = preset_config("mppi_only", walk_clearance=0.2)  # keyword arguments override the preset
     assert only.approach_mode == "straight" and only.walk_clearance == 0.2
@@ -1183,6 +1274,7 @@ def test_skill_copies_the_preset_approach_weight(walk):
     assert PushMPPISkill(walk=walk, config=PushConfig()).planner.cfg.weights.approach == 15.0
     w = PushMPPISkill(walk=walk, config=preset_config("mppi_only")).planner.cfg.weights
     assert (w.approach, w.approach_base, w.approach_mode) == (5.0, CostWeights.approach, "straight")
+    assert w.gap_clearance == 0.06
 
 
 def test_study_skills_differ_only_in_approach_mode_weights_and_the_dubins_tracker(walk):

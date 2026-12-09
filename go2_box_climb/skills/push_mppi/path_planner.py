@@ -1,4 +1,4 @@
-"""Higher-level path planner for the box: a Dubins path from the box to the goal (path_mode="dubins").
+"""Higher-level path planner for the box (path_mode="dubins"): a Dubins path or a side-step.
 
 A pushed box moves like a car: it goes forward along the push direction and can only turn
 with a limited radius rho (an off-center push turns it, see model.py). The shortest such
@@ -21,6 +21,21 @@ pairs. Each is scored as
     score = path length + beta * |robot head - first push point|
 (first push point = the middle of the side the robot must push, opposite the start heading),
 and the lowest score is kept.
+
+Side-step: a Dubins path cannot move the box sideways over a short distance (a 21 cm shift
+needs ~0.7 m of forward travel at rho 0.59, so close to the goal it loops). The box is square,
+so the robot can instead change the side it pushes: leg 1 pushes a side to slide the box
+sideways onto the lane (the line through the goal along the final push direction), leg 2
+pushes it straight in along the lane. For each final push direction (goal yaw + m 90 deg,
+box before the goal along it; with the platform: only directions into the platform)
+    score = |sideways shift| + distance along the lane
+            + beta * (|head - first push point| + 2 half_size)   (walk around a corner to the back side)
+Both kinds compete on the same score: long transport keeps the Dubins path, short corrections
+get the side-step.
+
+Platform (platform=True): a plan is dropped if, anywhere along it, the box crosses the
+platform face or the robot base behind the box (half_size + head_x behind its center) would
+stand at or past it. If every plan is dropped, all are kept (the best is still tried).
 
 PathTracker turns the path into the MPPI target ("carrot") at every replan; see its docstring.
 All functions take plain numbers (Isaac-free, unit-tested in tests/test_push_mppi.py).
@@ -53,6 +68,27 @@ class DubinsPath:
     kind: str  # e.g. "LSR"
     lengths: tuple[float, float, float]  # length of each piece [m]
     rho: float  # turning radius [m]
+
+    @property
+    def length(self) -> float:
+        return float(sum(self.lengths))
+
+
+@dataclass(frozen=True)
+class SideStepPath:
+    """Straight legs (x0, y0, x1, y1, heading) pushed one after the other, each by a different box side."""
+
+    legs: tuple[tuple[float, float, float, float, float], ...]
+    kind: str = "side-step"
+
+    @property
+    def start(self) -> tuple[float, float, float]:
+        x0, y0, _, _, h = self.legs[0]
+        return x0, y0, h
+
+    @property
+    def lengths(self) -> tuple[float, ...]:
+        return tuple(float(np.hypot(x1 - x0, y1 - y0)) for x0, y0, x1, y1, _ in self.legs)
 
     @property
     def length(self) -> float:
@@ -135,8 +171,23 @@ def dubins_shortest(start, goal, rho: float, tol: float = 1e-6) -> DubinsPath:
     return best
 
 
-def sample_path(path: DubinsPath, spacing: float = 0.2) -> np.ndarray:
+def sample_legs(path, spacing: float = 0.2) -> list[np.ndarray]:
+    """Waypoints per leg, each (N, 3) = (x, y, heading), both ends included (a Dubins path is one leg)."""
+    if isinstance(path, SideStepPath):
+        out = []
+        for (x0, y0, x1, y1, h), length in zip(path.legs, path.lengths):
+            t = np.linspace(0.0, 1.0, max(1, int(np.ceil(length / spacing - 1e-9))) + 1)
+            out.append(np.stack([x0 + t * (x1 - x0), y0 + t * (y1 - y0), np.full_like(t, h)], axis=1))
+        return out
+    return [_sample_dubins(path, spacing)]
+
+
+def sample_path(path, spacing: float = 0.2) -> np.ndarray:
     """Waypoints (N, 3) = (x, y, heading) every ``spacing`` meters along the path, both ends included."""
+    return np.concatenate(sample_legs(path, spacing))
+
+
+def _sample_dubins(path: DubinsPath, spacing: float) -> np.ndarray:
     total = path.length
     n = max(1, int(np.ceil(total / spacing - 1e-9)))
     ss = np.linspace(0.0, total, n + 1)
@@ -154,15 +205,73 @@ def sample_path(path: DubinsPath, spacing: float = 0.2) -> np.ndarray:
 
 @dataclass(frozen=True)
 class BoxPlan:
-    path: DubinsPath
+    path: DubinsPath | SideStepPath
     k: int  # start heading = box yaw + k 90 deg
     m: int  # goal heading = goal yaw + m 90 deg
-    score: float  # length + beta * head distance to the first push point [m]
+    score: float  # length + beta * walking (see the module docstring) [m]
     push_point: tuple[float, float]  # middle of the side to push first [m]
 
+    @property
+    def kind(self) -> str:
+        return "side-step" if isinstance(self.path, SideStepPath) else "dubins"
 
-def plan_candidates(box, goal, head_xy, rho: float, beta: float, half_size: float) -> list[BoxPlan]:
-    """The 16 any-side candidates (start heading box yaw + k 90, goal heading goal yaw + m 90), scored.
+
+@dataclass(frozen=True)
+class Wall:
+    """The platform face for the planner: x >= wall_x over |y| < half_y; head_x: base -> head [m]."""
+
+    wall_x: float
+    half_y: float = float("inf")
+    head_x: float = 0.3
+
+
+def _k_of(box_yaw: float, heading: float) -> int:
+    """Which box side heading (box yaw + k 90 deg) is closest to ``heading``."""
+    return min(range(4), key=lambda k: abs(np.angle(np.exp(1j * (box_yaw + k * np.pi / 2 - heading)))))
+
+
+def side_step_candidates(box, goal, head_xy, beta: float, half_size: float, wall: Wall | None = None,
+                         min_shift: float = 0.03) -> list[BoxPlan]:  # fmt: skip
+    """Side-step plans (see the module docstring), one per final push direction goal yaw + m 90 deg.
+    A sideways shift under ``min_shift`` is skipped (one straight leg into the goal)."""
+    out = []
+    e = np.asarray(box[:2], float) - np.asarray(goal[:2], float)
+    for m in range(4):
+        h2 = float(goal[2]) + m * np.pi / 2
+        a, n = np.array([np.cos(h2), np.sin(h2)]), _left(h2)
+        along, shift = -float(e @ a), float(e @ n)  # distance before the goal along a; offset left of the lane
+        if along <= 0.0 or (wall is not None and a[0] < 0.7):  # box past the goal / not pushed into the platform
+            continue
+        corner = np.asarray(goal[:2], float) - along * a
+        if abs(shift) < min_shift:
+            legs, h1, switch = ((float(box[0]), float(box[1]), float(goal[0]), float(goal[1]), h2),), h2, 0.0
+        else:
+            h1 = float(h2 - np.sign(shift) * np.pi / 2)  # toward the lane
+            legs = ((float(box[0]), float(box[1]), *map(float, corner), h1), (*map(float, corner), float(goal[0]), float(goal[1]), h2))
+            switch = 2 * half_size  # walk around the corner from the side to the back side
+        pp = np.asarray(box[:2], float) - half_size * np.array([np.cos(h1), np.sin(h1)])
+        walk = float(np.hypot(*(np.asarray(head_xy, float) - pp))) + switch
+        path = SideStepPath(legs)
+        out.append(BoxPlan(path, _k_of(float(box[2]), h1), m, path.length + beta * walk, (float(pp[0]), float(pp[1]))))
+    return out
+
+
+def crosses_wall(path, wall: Wall, half_size: float, spacing: float = 0.05) -> bool:
+    """True if along the path the box crosses the platform face, or the robot base behind it stands at or past it."""
+    w = sample_path(path, spacing)
+    c, s = np.abs(np.cos(w[:, 2])), np.abs(np.sin(w[:, 2]))
+    front, side = half_size * (c + s), half_size * (c + s)  # square box with yaw = heading (mod 90 deg)
+    box_in = (w[:, 0] + front > wall.wall_x + 1e-3) & (np.abs(w[:, 1]) - side < wall.half_y)
+    back = half_size + wall.head_x
+    rx, ry = w[:, 0] - back * np.cos(w[:, 2]), w[:, 1] - back * np.sin(w[:, 2])
+    robot_in = (rx >= wall.wall_x) & (np.abs(ry) < wall.half_y)
+    return bool(np.any(box_in | robot_in))
+
+
+def plan_candidates(box, goal, head_xy, rho: float, beta: float, half_size: float,
+                    wall: Wall | None = None) -> list[BoxPlan]:  # fmt: skip
+    """The 16 any-side Dubins candidates (start heading box yaw + k 90, goal heading goal yaw + m 90) and the
+    side-step candidates, scored. With ``wall`` (platform on), plans that cross it are dropped (all kept if none is left).
 
     box, goal: (x, y, yaw); head_xy: robot head point (x, y); half_size: half the box side [m]."""
     out = []
@@ -173,12 +282,16 @@ def plan_candidates(box, goal, head_xy, rho: float, beta: float, half_size: floa
         for m in range(4):
             path = dubins_shortest((box[0], box[1], h0), (goal[0], goal[1], float(goal[2]) + m * np.pi / 2), rho)
             out.append(BoxPlan(path, k, m, path.length + beta * walk, (float(pp[0]), float(pp[1]))))
+    out += side_step_candidates(box, goal, head_xy, beta, half_size, wall)
+    if wall is not None:
+        ok = [c for c in out if not crosses_wall(c.path, wall, half_size)]
+        out = ok or out
     return out
 
 
-def plan_box_path(box, goal, head_xy, rho: float, beta: float, half_size: float) -> BoxPlan:
-    """Lowest-score any-side candidate (see plan_candidates)."""
-    return min(plan_candidates(box, goal, head_xy, rho, beta, half_size), key=lambda c: c.score)
+def plan_box_path(box, goal, head_xy, rho: float, beta: float, half_size: float, wall: Wall | None = None) -> BoxPlan:
+    """Lowest-score candidate (see plan_candidates)."""
+    return min(plan_candidates(box, goal, head_xy, rho, beta, half_size, wall), key=lambda c: c.score)
 
 
 class PathTracker:
@@ -194,13 +307,17 @@ class PathTracker:
     - Only after first contact: before the head has first come within ``contact_dist`` of the
       box, the robot is still walking to it; bumps then do not trigger a replan.
     - Final approach: with the box within ``final_zone`` of the goal there is no replanning
-      (the carrot still comes from the current path). A Dubins path cannot shift the box sideways over a short distance,
-      so a replan this close to the goal would be a long loop around it.
+      (the carrot still comes from the current path).
+    - Legs (side-step): the carrot stays on the current leg (it does not cut the corner), so the
+      box is on the lane before it is pushed in. The next leg starts once the box is within
+      ``leg_tol`` of the leg's end, or closer to a later leg's waypoints.
     """
 
     def __init__(self, rho: float, lookahead: float, spacing: float, replan_dist: float, beta: float,
                  hysteresis: float, head_x: float, half_size: float, goal=(0.0, 0.0, 0.0),
-                 final_zone: float = 0.5, contact_dist: float = 0.05):  # fmt: skip
+                 final_zone: float = 0.5, contact_dist: float = 0.05, wall: Wall | None = None,
+                 leg_tol: float = 0.04):  # fmt: skip
+        self.wall, self.leg_tol = wall, leg_tol
         self.rho, self.lookahead, self.spacing = rho, lookahead, spacing
         self.replan_dist, self.beta, self.hysteresis = replan_dist, beta, hysteresis
         self.head_x, self.half_size = head_x, half_size
@@ -213,7 +330,9 @@ class PathTracker:
 
     def reset(self) -> None:
         self.plan: BoxPlan | None = None
-        self.waypoints: np.ndarray | None = None  # (N, 3)
+        self.waypoints: np.ndarray | None = None  # (N, 3), all legs
+        self.leg_ends: list[int] = []  # index of each leg's last waypoint
+        self.leg = 0  # current leg
         self.carrot: tuple[float, float, float] | None = None
         self.replans = 0  # replans after the first plan (for logging)
         self.touched = False  # head has come within contact_dist of the box
@@ -222,20 +341,22 @@ class PathTracker:
         return x[0] + self.head_x * np.cos(x[2]), x[1] + self.head_x * np.sin(x[2])
 
     def _replan(self, x) -> None:
-        cands = plan_candidates(x[3:6], self.goal, self._head(x), self.rho, self.beta, self.half_size)
+        cands = plan_candidates(x[3:6], self.goal, self._head(x), self.rho, self.beta, self.half_size, self.wall)
         best = min(cands, key=lambda c: c.score)
         if self.plan is not None:
-            # the current choice keeps its goal side m; its start side is the k whose heading is
+            # the current choice keeps its kind and goal side m; its start side is the k whose heading is
             # closest to the path heading where the box is now
-            i = self._closest(x)
-            h = self.waypoints[i, 2]
-            k_now = min(range(4), key=lambda k: abs(np.angle(np.exp(1j * (x[5] + k * np.pi / 2 - h)))))
-            same = next(c for c in cands if c.k == k_now and c.m == self.plan.m)
-            if best.score > (1.0 - self.hysteresis) * same.score:
+            k_now = _k_of(float(x[5]), float(self.waypoints[self._closest(x), 2]))
+            mine = [c for c in cands if c.kind == self.plan.kind and c.m == self.plan.m]
+            same = next((c for c in mine if c.k == k_now), min(mine, key=lambda c: c.score, default=None))
+            if same is not None and best.score > (1.0 - self.hysteresis) * same.score:
                 best = same
             self.replans += 1
         self.plan = best
-        self.waypoints = sample_path(best.path, self.spacing)
+        legs = sample_legs(best.path, self.spacing)
+        self.waypoints = np.concatenate(legs)
+        self.leg_ends = list(np.cumsum([len(w) for w in legs]) - 1)
+        self.leg = 0
 
     def _head_box_dist(self, x) -> float:
         """Distance from the head to the box outline (0 inside) [m]."""
@@ -246,7 +367,18 @@ class PathTracker:
         return float(np.linalg.norm(np.maximum(np.abs(h) - self.half_size, 0.0)))
 
     def _closest(self, x) -> int:
-        return int(np.argmin(np.hypot(self.waypoints[:, 0] - x[3], self.waypoints[:, 1] - x[4])))
+        """Closest waypoint on the current or a later leg (legs are never gone back to)."""
+        lo = 0 if self.leg == 0 else self.leg_ends[self.leg - 1] + 1
+        return lo + int(np.argmin(np.hypot(self.waypoints[lo:, 0] - x[3], self.waypoints[lo:, 1] - x[4])))
+
+    def _update_leg(self, x) -> int:
+        """Move on to the leg of the closest waypoint, and past legs whose end the box has reached; returns it."""
+        i = self._closest(x)
+        self.leg = next(k for k, end in enumerate(self.leg_ends) if i <= end)
+        while self.leg < len(self.leg_ends) - 1 and np.hypot(*(self.waypoints[self.leg_ends[self.leg], :2] - x[3:5])) <= self.leg_tol:
+            self.leg += 1
+            i = self._closest(x)
+        return i
 
     def target(self, x) -> tuple[float, float, float]:
         """Carrot pose (x, y, yaw) for planar state x (6,)."""
@@ -254,10 +386,13 @@ class PathTracker:
             self._replan(x)
         final = np.hypot(x[3] - self.goal[0], x[4] - self.goal[1]) <= self.final_zone  # no replans here
         self.touched = self.touched or self._head_box_dist(x) <= self.contact_dist
-        i = self._closest(x)
+        i = self._update_leg(x)
         if self.touched and not final and np.hypot(*(self.waypoints[i, :2] - x[3:5])) > self.replan_dist:
             self._replan(x)
-            i = self._closest(x)
+            i = self._update_leg(x)
         j = i + int(round(self.lookahead / self.spacing))
-        self.carrot = self.goal if j >= len(self.waypoints) - 1 else tuple(map(float, self.waypoints[j]))
+        if j >= len(self.waypoints) - 1:
+            self.carrot = self.goal
+        else:  # stay on the current leg: no corner cutting
+            self.carrot = tuple(map(float, self.waypoints[min(j, self.leg_ends[self.leg])]))
         return self.carrot

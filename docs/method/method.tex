@@ -1,0 +1,315 @@
+% Method: one page per part, each with a ~1 minute spoken script and its key equations.
+% Build: cd docs/method && latexmk -pdf method.tex
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.1cm]{geometry}
+\usepackage{amsmath,amssymb,mathtools,booktabs,array}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage[most]{tcolorbox}
+\usepackage[hidelinks]{hyperref}
+\usepackage{parskip}
+
+\definecolor{pos}{HTML}{1E7B34}   % rewards
+\definecolor{neg}{HTML}{B03A2E}   % penalties / costs
+\definecolor{blk}{HTML}{1F4E79}   % diagram blocks, script boxes
+
+% name of a term, written to the right of it
+\newcommand{\nm}[2][neg]{\quad\textcolor{#1}{\text{\small #2}}}
+% the spoken script of a part
+\newtcolorbox{say}{colback=blk!4,colframe=blk!70,boxrule=0.6pt,arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,
+  title={\small\textbf{What to say (about 1 minute)}},fonttitle=\color{white},coltitle=white}
+% a compact settings table
+\newcommand{\settings}[1]{\begin{center}\small\begin{tabular}{@{}>{\bfseries}l l@{}}\toprule #1 \bottomrule\end{tabular}\end{center}}
+
+\title{Go2 box climb: method}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-14mm}
+
+% =====================================================================
+\section{Overview: the full task}
+
+\begin{say}
+Our robot, a Unitree Go2, has to get onto a 0.5\,m platform, about twice its own height.
+It cannot jump that high in one go, so it uses a box. First it pushes a 25\,cm box against the
+platform. Then it climbs in two jumps: ground to box, box to platform. At the end it climbs back
+down the same way.
+The work is split into skills. A walking policy moves the robot. MPPI, a sampling planner, drives
+the walking policy to push the box. Then a jump policy climbs. We compare two jump methods: a
+policy that tracks a jump planned by trajectory optimization, and a policy learned with
+reinforcement learning from scratch, with no plan. A sequencer runs the skills in order and retries
+a failed push. Everything runs in Isaac Lab with the same robot model, the same control rate and the
+same joint controller.
+\end{say}
+
+\begin{center}
+\begin{tikzpicture}[
+    node distance=6mm,
+    sk/.style={draw=blk,thick,rounded corners=2pt,fill=blk!6,align=center,minimum height=10mm,font=\small},
+    arr/.style={-{Stealth[length=2mm]},thick}]
+  \node[sk] (push) {Push\\\footnotesize MPPI + walking};
+  \node[sk,right=of push] (rep) {Walk to\\jump start};
+  \node[sk,right=of rep] (j1) {Jump: ground $\to$ box\\[-1pt]\footnotesize then box $\to$ platform};
+  \node[sk,right=of j1] (rd) {Walk to\\way-down start};
+  \node[sk,right=of rd] (dn) {Jump\\down};
+  \draw[arr] (push) -- (rep); \draw[arr] (rep) -- (j1); \draw[arr] (j1) -- (rd); \draw[arr] (rd) -- (dn);
+  \draw[arr] (push.south) -- ++(0,-5mm) -| node[pos=0.25,below,font=\footnotesize] {failed: retry, up to 3 pushes} ([xshift=-6mm]push.south);
+\end{tikzpicture}
+\end{center}
+
+\settings{
+control & every policy outputs joint targets $q^{*} = q_{\text{default}} + 0.25\,a$ at 50\,Hz \\
+joint control & PD at 200\,Hz, $K_p = 25$, $K_d = 0.5$, DC-motor limit 23.5\,N\,m \\
+learning & all policies: PPO with the Adam optimizer, 4096 robots in parallel \\
+}
+
+% =====================================================================
+\newpage
+\section{Walking policy (PPO)}
+
+\begin{say}
+The walking policy is the base of everything that moves on the ground. It takes a command: forward
+and sideways speed, turn rate and body height. It outputs 12 joint targets.
+We train it with PPO in 4096 copies of the robot at once. The reward has two parts. Positive terms
+reward following the command: each one is $e^{-\text{error}^2/\sigma^2}$, which is 1 when the error
+is zero and fades smoothly. Negative terms keep the gait clean: no foot sliding, no bouncing, a level
+body, smooth actions and low torque.
+Two things make it usable for pushing. A body-height command lets it lower its head to the box
+face. And during training a random force pushes on its head for seconds at a time, like a box pushing
+back, so it learns to keep walking against a load.
+\end{say}
+
+\textbf{Reward} (a star marks a commanded value):
+\begin{align*}
+r = \;& 2.0\,e^{-\|v^{*}_{xy}-v_{xy}\|^2/0.25^2} + 1.0\,e^{-(\omega^{*}_z-\omega_z)^2/0.25^2} && \nm[pos]{follow speed and turn rate} \\
+   & + 1.5\,e^{-(h^{*}-h)^2/0.04^2} && \nm[pos]{follow the body height} \\
+   & + 1.0\,r_{\text{trot}} + 0.5\,r_{\text{air}} + 0.7\,r_{\text{clear}} && \nm[pos]{a trot with 0.3\,s steps, feet lifted 8\,cm} \\
+   & - 0.25\textstyle\sum_{\text{feet down}}\|v_{\text{foot}}\| - 2.0\,v_z^2 - 2.5\,\|g_{xy}\|^2 && \nm{no sliding, no bouncing, body level} \\
+   & - 0.02\,\|a_t-a_{t-1}\|^2 - 2{\cdot}10^{-4}\|\tau\|^2 && \nm{smooth, low effort}
+\end{align*}
+
+\textbf{PPO} (used for every policy in this project). The policy $\pi_\theta$ is improved with the
+clipped objective, where $\rho_t = \pi_\theta(a_t|s_t)/\pi_{\text{old}}(a_t|s_t)$ and $\hat A_t$ is the
+advantage (how much better the action was than expected):
+\[
+L(\theta) = \mathbb{E}_t\big[\min\big(\rho_t \hat A_t,\ \text{clip}(\rho_t, 1\pm 0.2)\,\hat A_t\big)\big]
+\]
+
+\settings{
+inputs & 49: velocities, tilt, command, joint angles and speeds, last action \\
+outputs & 12 joint targets \\
+randomization & friction 0.4--1.25, mass $\times$0.8--1.25, shoves, a $\pm$40\,N push on the head \\
+optimizer & Adam, learning rate $10^{-3}$ adapted to a KL target of 0.01 \\
+network & actor and critic MLPs 512--256--128 (ELU) \\
+PPO & $\gamma = 0.99$, $\lambda = 0.95$, clip 0.2, entropy 0.01, 5 epochs $\times$ 4 mini-batches \\
+training & 1000 iterations walking, then 1500 more with height command and head push \\
+}
+
+% =====================================================================
+\newpage
+\section{Push (MPPI)}
+
+\begin{say}
+To push, we do not train anything new. We plan with MPPI on top of the walking policy.
+First a simple planner splits the push into straight legs: turn the box square if needed, slide it
+onto the line in front of the target, then push it straight in.
+For each leg, MPPI works like this, ten times a second. It takes its current plan, the next two
+seconds of walking commands, and makes 256 random variations of it. It runs each one through a tiny
+top-down model: the robot moves with the command, and when its head presses a face of the box, the box
+slides and turns. These numbers were measured in the simulator. Each variation gets a cost: how far
+the box still is from the end of the leg, how far it is off the line or turned, and a large cost if the
+body hits the box or the platform. Cheap variations get large weights, and the new plan is their
+weighted average. The robot executes the first command and repeats. The push ends when the box is
+within 4 to 9\,cm of the platform, $\pm$5\,cm sideways and $\pm$5$^{\circ}$: exactly the range the jumps
+were trained for.
+\end{say}
+
+\textbf{MPPI, every 0.1\,s.} $U = (u_0,\dots,u_{19})$ is the plan of walking commands $u = (v_x, v_y, \omega_z)$:
+\begin{align*}
+U_k &= U + \varepsilon_k,\quad \varepsilon_k \sim \mathcal{N}(0,\Sigma),\quad k = 1,\dots,256 && \nm[blk]{try 256 variations} \\
+S_k &= \textstyle\sum_{t} c(x_t, u_t) && \nm[blk]{roll each through the model, add up its cost} \\
+w_k &= \dfrac{e^{-S_k/\lambda}}{\sum_j e^{-S_j/\lambda}},\qquad U \leftarrow \textstyle\sum_k w_k U_k && \nm[blk]{cheap plans count most}
+\end{align*}
+
+\textbf{Box model} (measured): the box slides at $v_{\text{box}} \approx v - 0.1$\,m/s once the robot
+pushes faster than about 0.25\,m/s, and an off-center push (offset $o$ from the face center) turns it by
+$\Delta\psi = 0.7\,o\,\Delta s/(c^2+o^2)$.
+
+\textbf{Cost while pushing} ($r$: distance left to the end of the leg, $e_{\text{lane}}$: offset from the
+leg's line, $e_\psi$: box yaw error, $d_i$: distance of robot point $i$ to the box or platform):
+\begin{align*}
+c = \;& 10\,\max(0,r) + 100\,\max(0,-r) && \nm{reach the end, never overshoot} \\
+ & + 10\,|e_{\text{lane}}| + 10\,|e_\psi| && \nm{stay on the line, keep the box square} \\
+ & + 10^{4}\textstyle\sum_i \max(0,\ m - d_i)^2 && \nm{body never touches the box or the platform} \\
+ & + 0.1\,\|u\|^2 + \|u_t - u_{t-1}\|^2 && \nm{low, smooth commands}
+\end{align*}
+Before the push, the same loop walks the robot to its push spot: the cost is then
+$10\times$ the walking distance around the box, plus the heading error and the same collision term.
+
+\settings{
+plan & 20 steps of 0.1\,s (2\,s ahead), 256 samples, temperature $\lambda = 1$ \\
+noise std & $v_x$ 0.2\,m/s, $v_y$ 0.12\,m/s, $\omega_z$ 0.35\,rad/s \\
+optimizer & none: sampling only (no gradients), the weighted average is the update \\
+result & full task: 32 of 32 pushes succeeded with both jump methods \\
+}
+
+% =====================================================================
+\newpage
+\section{Jump plan: trajectory optimization}
+
+\begin{say}
+For the first jump method we plan each jump once, offline, with trajectory optimization. The jump is
+left-right symmetric, so we plan it in a side view: the body is one rigid body with position and pitch,
+and the front and rear leg pairs are each one two-link leg.
+The contact order is fixed: all four feet push, then only the rear feet, then flight, then landing on
+the box. The optimizer chooses how long each phase lasts.
+It finds the body path, joint angles and foot forces that satisfy the physics: Newton's law for the
+body, feet that only push and stay inside the friction cone, motor torques inside the Go2's real motor
+curve, and no part of the robot inside the box or the platform.
+Among all motions that satisfy this, it picks the cheapest: small forces, smooth joints and a natural
+final stance. It is solved with IPOPT in about 30 seconds. The result is a reference: a full
+time series of joint angles and body poses that the policy will learn to follow.
+\end{say}
+
+\textbf{Dynamics} (body mass $m$, pitch inertia $I$, foot forces $f_i$ at lever arms $r_i$):
+\begin{align*}
+m\,\ddot p &= \textstyle\sum_i f_i + m g, \qquad
+I\,\ddot\theta = \textstyle\sum_i r_i \times f_i \;-\; \sum_{\text{legs}} \big(I_{\text{hip}}\,\ddot q_{\text{thigh}} + I_{\text{knee}}\,\ddot q_{\text{calf}}\big)
+\end{align*}
+\textbf{Constraints.} Feet in contact: $f_z \ge 0$, $|f_x| \le 0.8\,\mu f_z$, no sliding. Feet in the air: $f = 0$.
+Motors: $\tau = -J^{\top} f$ on a surface, $\tau = I\,\ddot q$ in the air, and
+$|\tau| \le 0.9 \cdot 23.5\,(1 \mp \omega/30)$\,N\,m. Every collision circle of the robot stays 1--3\,cm above the scene.
+
+\textbf{Cost:}
+\[
+J = \sum_t \Delta t\Big[\big(\tfrac{f}{mg}\big)^2 + 10^{-3}\dot q^2 + 10^{-6}\ddot q^2 + 10^{-2}\dot\theta^2\Big]
+ + 10^{-3}\sum_t \frac{1}{\Delta t}\big(\tfrac{\Delta f}{mg}\big)^2 + \|q_T - q_{\text{default}}\|^2
+\]
+
+\settings{
+variables & body $x, z, \theta$, 4 joint angles and their speeds at 73 nodes; forces; 4 phase lengths \\
+phases & push (4 feet), rear push (rear feet), flight, landing (4 feet on the target) \\
+optimizer & CasADi + IPOPT (interior point), two stages (soft, then real edges), about 30\,s \\
+check & replayed in MuJoCo with full physics before it is used \\
+}
+
+% =====================================================================
+\newpage
+\section{TO-guided jump policy (PPO tracking)}
+
+\begin{say}
+A plan alone is not a controller: the real start is never exactly the planned one. So we train a PPO
+policy, one per jump, that follows the plan from imperfect starts.
+At every step the policy sees the robot's state and the plan's next pose: next joint angles, next body
+position and orientation, and which feet should touch. The plan is moved to where the robot and the box
+really are.
+The reward is mostly tracking: body height, body position, orientation and joint angles, each with an
+exponential kernel. Then come rewards for landing with all feet on the target, a large bonus for
+standing still on it, and a penalty for falling.
+Three tricks make training fast. Half the attempts start somewhere in the middle of the plan, so the
+policy practices the landing early. An attempt stops once the body is 30\,cm off the plan. And the start
+ranges grow slowly from the nominal start to the full range. Each jump policy reaches 100\% in
+evaluation, and the full task with these jumps succeeded 32 times out of 32.
+\end{say}
+
+\textbf{Reward} ($\hat\cdot$ = plan at the next step; $\mathbb{1}$ counts once):
+\begin{align*}
+r = \;& 2\,e^{-(\hat z - z)^2/0.15^2} + 2\,e^{-\|\hat p_{xy}-p_{xy}\|^2/0.3^2} && \nm[pos]{follow the body path} \\
+ & + 1\,e^{-\angle(\hat R, R)^2/0.4^2} + 1\,e^{-\|\hat q - q\|^2/0.6^2} && \nm[pos]{follow attitude and joints} \\
+ & + 0.5\,r_{\text{contacts}} + 1\,r_{\text{feet on target}} + 1\,r_{\text{front legs hold}} && \nm[pos]{land as planned} \\
+ & + 250\,\mathbb{1}_{\text{success}} - 250\,\mathbb{1}_{\text{fall}} && \nm[blk]{success / fall} \\
+ & - 0.01\,\|\Delta a\|^2 - 2{\cdot}10^{-4}\|\tau\|^2 - 2.5{\cdot}10^{-7}\|\ddot q\|^2 && \nm{smooth, low effort} \\
+ & - 5\,r_{\text{joint limits}} && \nm{stay inside the joint limits}
+\end{align*}
+Success: all four feet on the target top, upright and still for 1\,s. The landing rewards count only after a
+real flight (all four feet off the ground first).
+
+\settings{
+inputs & 77: state, the plan's next pose and contacts, box and platform position \\
+outputs & 12 joint targets \\
+randomization & box gap 4--9\,cm, $\pm$5\,cm, $\pm$5$^\circ$; box friction 0.5--1.0 \\
+ & command delay 0--40\,ms; mass $\pm$10\% \\
+optimizer & Adam, learning rate $10^{-3}$ adaptive (KL 0.01), PPO as for walking, mirrored samples \\
+training & 1500 iterations per jump (jump 2: +500 fine-tune), about 1.6\,h each \\
+result & 100\% of 1024 attempts per jump; full task 32/32 \\
+}
+
+% =====================================================================
+\newpage
+\section{RL from scratch (no plan)}
+
+\begin{say}
+The second method gets no plan at all. One policy does both jumps, ground to box to platform, and a
+second one climbs back down.
+The reward is short. The main term pays the body's speed toward its next standing spot: first the box,
+then the platform. Then it pays for standing on the platform, and a large bonus at success. That alone
+is enough to learn a jump, but it does not look natural. So we add the same smoothness costs as the
+tracking policy, a cost on feet rising above the body, and two landing costs: every foot that is still
+not down shortly after the first one touched costs, and so does landing nose-down. On the way down we
+also charge for hopping in place before the jump.
+The policy outputs 6 numbers, one per joint and leg side, mirrored left to right, so it is always
+symmetric. It learns with PPO in stages, each loading the last one.
+In evaluation both policies succeed 100\% of the time, and in the full task the climb succeeded
+32 of 32 times.
+\end{say}
+
+\textbf{Reward} ($v$: body velocity, $\hat d$: direction to the next standing spot, $\delta$: its distance):
+\begin{align*}
+r = \;& 4\,\text{clip}(v\cdot\hat d,\ \pm1.5)\,\min(1, \delta/0.1) && \nm[pos]{move toward the next standing spot} \\
+ & + 3\,\mathbb{1}_{\text{standing on the target}} + 250\,\mathbb{1}_{\text{success}} && \nm[pos]{stand, then succeed} \\
+ & - 2{\cdot}10^{-4}\|\tau\|^2 - 25\textstyle\sum_{\text{feet}}\max(0, z_{\text{foot}} - z_{\text{body}}) && \nm{low effort, no legs kicked up} \\
+ & - 0.01\,\|\Delta a\|^2 - 2.5{\cdot}10^{-7}\|\ddot q\|^2 - 5\,(\text{joint limits}) && \nm{smooth, as the tracking policy} \\
+ & - 5\,n_{\text{feet not down}} - 25\,\max(0,\theta)\ \ (\text{for }0.3\,\text{s}) && \nm{land with 4 feet, level} \\
+ & - 100\,\mathbb{1}_{\text{hop}} \ \ \text{(way down)} && \nm{no hop before the jump}
+\end{align*}
+\textbf{Episode end:} a foot on the box side or the platform face, a body part hitting something,
+a fall, or 8\,s. Success: all four feet on the platform, upright and still for 2\,s.
+
+\settings{
+inputs & 108: state, box and platform position, jump phase, recent commands and joint angles \\
+outputs & 6, mirrored left to right to 12 joint targets \\
+randomization & friction, mass, shoves up to 1\,m/s, command delay 0--40\,ms, sensor noise \\
+optimizer & Adam, learning rate $10^{-3}$ adaptive (KL 0.01), PPO as for walking, mirrored samples \\
+training & stages of 50--2400 iterations, each loading the last; about 5000 iterations in total \\
+result & 100\% in evaluation; full task: climb 32/32, way down 27/27 \\
+}
+
+% =====================================================================
+\newpage
+\section{Sequencer and walking between skills}
+
+\begin{say}
+The last part connects the skills. The fixed sequencer runs them in a fixed order: push, walk to the
+jump start, jump, walk to the way-down start, jump down. It only reacts to failures: a push that gets
+stuck or times out is retried, up to three pushes, and any other failure ends the attempt.
+Between skills the robot walks with the same walking policy. A small controller sends it toward a few
+waypoints: back off the box, then the jump start, which is set relative to where the box really ended up.
+Before the way down, it walks away from the edge, turns around, and comes back to the start of the down
+jump. Each skill also checks its own success with the same rules used in training, so a skill only hands
+over when the robot is where the next one expects it.
+With the TO jumps the full task succeeded in all 32 of 32 episodes, in about 40 seconds each, and with the
+RL jumps in 31 of 32.
+\end{say}
+
+\textbf{Walking between skills} (to waypoint $(x^{*}, y^{*}, \psi^{*})$, error in the body frame $(e_x, e_y)$,
+distance $\delta$):
+\[
+v = \text{clip}(\delta, 0.25, 0.3)\,\frac{(e_x, e_y)}{\delta},\qquad \omega_z = 1.5\,(\psi^{*} - \psi)
+\]
+It turns in place first if its heading is more than 30$^\circ$ off.
+
+\settings{
+plan, TO & push, walk, jump 1, jump 2, walk, jump down \\
+plan, RL & push, walk, climb, walk, jump down \\
+retries & up to 3 pushes; any other failure or a fall ends the episode \\
+hand-over & each skill ends with its own success test (the training rules) \\
+full task & 32 episodes, box and foot friction 1.0: TO 32/32, RL 31/32 (previous RL policies) \\
+}
+
+\end{document}

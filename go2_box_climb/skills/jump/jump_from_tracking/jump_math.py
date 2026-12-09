@@ -98,3 +98,9 @@ def roll_pitch_of(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def wrap_angle(a: torch.Tensor) -> torch.Tensor:
     """Wrap angles to (-pi, pi]."""
     return torch.atan2(torch.sin(a), torch.cos(a))
+
+
+def box_yaw_folded(box_quat: torch.Tensor) -> torch.Tensor:
+    """The box's yaw folded to [-45, 45) deg [rad]: the box is square, so a box turned by 90 deg is the same
+    box (the push squares it to the nearest 90 deg). Training only sees small box yaws, where this changes nothing."""
+    return torch.remainder(yaw_of(box_quat) + torch.pi / 4, torch.pi / 2) - torch.pi / 4

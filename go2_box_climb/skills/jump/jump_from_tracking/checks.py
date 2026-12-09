@@ -72,10 +72,15 @@ def feet_on_start(
 
 
 def success_now(
-    base_quat: torch.Tensor, base_lin_vel: torch.Tensor, on_target: torch.Tensor, min_feet: int = FEET_ON_TARGET_DEFAULT
+    base_quat: torch.Tensor,
+    base_lin_vel: torch.Tensor,
+    on_target: torch.Tensor,
+    min_feet: int = FEET_ON_TARGET_DEFAULT,
+    max_tilt: float = C.JUMP_SUCCESS_MAX_TILT,
 ) -> torch.Tensor:
-    """(N,) bool: all success conditions hold at this instant (the 1 s hold is counted by the caller)."""
-    upright = tilt_of(base_quat) < C.JUMP_SUCCESS_MAX_TILT
+    """(N,) bool: all success conditions hold at this instant (the 1 s hold is counted by the caller).
+    ``max_tilt`` [rad]: training asks for less than the shared limit (jump_env_cfg.TRAIN_SUCCESS_MAX_TILT)."""
+    upright = tilt_of(base_quat) < max_tilt
     settled = torch.linalg.norm(base_lin_vel, dim=-1) < C.JUMP_SUCCESS_MAX_SPEED
     return upright & settled & (on_target.sum(dim=-1) >= min_feet)
 

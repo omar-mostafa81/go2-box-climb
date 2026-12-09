@@ -15,6 +15,9 @@ Goal frame and blend (no on/off switches):
 Far away (s ~ 0) the box should point along the push direction (aim); close (s ~ 1) it
 should have the goal yaw (yaw) and sit on one of the goal's two axes (line, e_lat = 0),
 so the last part of the push is a straight push along that axis (the "lane").
+gap (platform on): the box's front-most x must stay gap_clearance off the platform (or at the
+final goal box's front face if that is closer), so the box is squared up before it can touch
+the platform (a push cannot pull it back).
 
 Push direction d (never undefined):
     u = unit(goal - box)                    toward the goal (u = a when the box is at the goal)
@@ -50,7 +53,7 @@ Route experiment (switches; the defaults keep the cost above unchanged):
                 rollout gets no reward for moving the box closer than at the rollout start:
                 running  += (1 - g_t) max(0, C_box(0) - C_box(t))      (term "gate")
                 terminal += terminal_scale (1 - g_T) max(0, C_box(0) - C_box(T))
-                with C_box = box_pos + aim + yaw + line, and C_box(0) at the start state x0.
+                with C_box = box_pos + aim + yaw + line + gap, and C_box(0) at the start state x0.
     heading_mode "route": the heading target is normalize((1 - g) r + g d), r = the walking
                 direction of the field at the head (distance_field route()); full weight.
     walk_terminal_mult  terminal += mult x (approach term at the last state); 0 = off.
@@ -70,7 +73,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .model import PlanarParams, body_at_wall, body_overlap, facing_wall, head_point, wrap_angle, wrap_yaw90
+from .model import PlanarParams, body_at_wall, body_overlap, box_front_extent, face_gap, facing_wall, head_point, wrap_angle, wrap_yaw90
 
 
 @dataclass
@@ -80,6 +83,11 @@ class CostWeights:
     yaw: float = 40.0  # s * wrap90(box yaw - goal yaw)^2                 [1/rad^2]
     aim: float = 20.0  # (1 - s) * wrap90(box yaw - angle(d))^2           [1/rad^2]
     line: float = 50.0  # s * e_lat^2: get onto one of the goal's axes before arriving [1/m^2]
+    # Keep the gap: the box's front-most point (a corner when turned) must stay gap_clearance off the
+    # platform (or at the goal's front face if the goal is closer). A push cannot pull the box back, and a
+    # turned box reaches the platform with its corner first, then pivots flush against it. Platform on only.
+    gap: float = 2000.0  # max(0, box front x - limit)^2 [1/m^2]
+    gap_clearance: float = 0.02  # limit = max(goal front x, wall_x - this) [m]
     blend_length: float = 1.0  # L in s = exp(-e_long / L) [m]; 1.0 (was 0.5): the box is squared up and on the lane earlier, in open space
     approach: float = 5.0  # distance from the head to the push point    [1/m]
     heading: float = 5.0  # wrap(robot yaw - angle(d))^2                [1/rad^2]
@@ -103,13 +111,23 @@ class CostWeights:
     approach_base: float = approach  # the plain-cost approach weight they fade to (the default above) [1/m]
     box_speed: float = 5.0  # box speed^2, only near the goal           [s^2/m^2]
     box_speed_near: float = 0.03  # "near the goal": box center within this of the goal [m]
+    # Slow approach (0 = off): box_slow x box speed^2 x ramp, ramp = 1 - dist / slow_zone (0 beyond
+    # slow_zone, 1 at the goal), so the box creeps into place instead of being shoved past it.
+    box_slow: float = 0.0  # [s^2/m^2]
+    slow_zone: float = 0.3  # [m]
+    # Steady push (0 = off): while the head touches the box (gap < steady_contact) and the box is within
+    # steady_zone of the goal: push_steady x (vy^2 + wz^2), so the robot pushes straight and the box keeps
+    # to the lane instead of drifting sideways.
+    push_steady: float = 0.0  # [s^2/m^2, s^2/rad^2]
+    steady_zone: float = 0.5  # [m]
+    steady_contact: float = 0.03  # [m]
     effort_vx: float = 0.5  # vx^2 (same price as sideways)                [s^2/m^2]
     effort_vy: float = 0.5  # vy^2                                       [s^2/m^2]
     effort_wz: float = 0.3  # wz^2                                       [s^2/rad^2]
     smooth: float = 2.0  # ||u_t - u_{t-1}||^2                           [mixed]
     platform: float = 1000.0  # head or body rectangle at or past the platform face (indicator) [-]
     body: float = 1000.0  # (overlap depth of the robot body rectangle with the box)^2 [1/m^2]
-    terminal_scale: float = 50.0  # terminal cost = this x (box_pos + aim + yaw + line) at the last state
+    terminal_scale: float = 50.0  # terminal cost = this x (box_pos + aim + yaw + line + gap) at the last state
     box_path_mode: str = "direct"  # direct | field (copied from PushConfig by the skill)
 
 
@@ -268,7 +286,7 @@ def heading_direction(head: np.ndarray, d: np.ndarray, walk_dist: np.ndarray, fi
 
 
 def box_cost(x: np.ndarray, p: PlanarParams, w: CostWeights) -> np.ndarray:
-    """C_box (K,) = box_pos + aim + yaw + line (unscaled), as in the running cost."""
+    """C_box (K,) = box_pos + aim + yaw + line + gap (unscaled), as in the running cost."""
     return sum(goal_costs(x, p, w).values())
 
 
@@ -280,15 +298,17 @@ def walk_distance(x: np.ndarray, p: PlanarParams, w: CostWeights) -> np.ndarray:
 
 def goal_costs(x: np.ndarray, p: PlanarParams, w: CostWeights, gf: dict | None = None,
                d: np.ndarray | None = None) -> dict[str, np.ndarray]:  # fmt: skip
-    """The goal terms (K,) each: box_pos, aim, yaw, line."""
+    """The goal terms (K,) each: box_pos, aim, yaw, line, gap."""
     gf = gf or goal_frame(x, p, w)
     d = push_direction(x, p, w, gf) if d is None else d
     s = gf["s"]
+    limit = max(p.goal[0] + box_front_extent(p.goal[2], p), p.wall_x - w.gap_clearance)  # final goal, not the carrot
     return {
         "box_pos": box_pos_cost(x, p, w, gf),
         "aim": w.aim * (1 - s) * wrap_yaw90(x[:, 5] - np.arctan2(d[:, 1], d[:, 0])) ** 2,
         "yaw": w.yaw * s * wrap_yaw90(x[:, 5] - target_pose(p)[2]) ** 2,
         "line": w.line * s * gf["e_lat"] ** 2,
+        "gap": w.gap * np.maximum(0.0, x[:, 3] + box_front_extent(x[:, 5], p) - limit) ** 2 * p.platform,
     }
 
 
@@ -304,7 +324,8 @@ def running_cost(
     d = push_direction(x, p, w, gf)
     pp, _ = push_point(x, p, w, d)
     box_speed = np.linalg.norm(x[:, 3:5] - x_prev[:, 3:5], axis=1) / p.dt
-    near_goal = goal_dist(x, p) < w.box_speed_near  # full xy distance
+    dist = goal_dist(x, p)  # full xy distance to the final goal
+    near_goal = dist < w.box_speed_near
 
     head = head_point(x, p.head_x)
     walk = approach_distance(head, pp, p.field, w.approach_mode)  # head -> push point [m]
@@ -322,6 +343,9 @@ def running_cost(
         "approach": approach_weight(m, w) * walk,
         "heading": heading,
         "box_speed": w.box_speed * box_speed**2 * near_goal,
+        "box_slow": w.box_slow * box_speed**2 * np.clip(1.0 - dist / w.slow_zone, 0.0, 1.0) if w.box_slow else 0.0 * dist,
+        "push_steady": (w.push_steady * (u[:, 1] ** 2 + u[:, 2] ** 2) * (face_gap(x, p)[0] < w.steady_contact)
+                        * (dist < w.steady_zone)) if w.push_steady else 0.0 * dist,
         "effort": w.effort_vx * u[:, 0] ** 2 + w.effort_vy * u[:, 1] ** 2 + w.effort_wz * u[:, 2] ** 2,
         "smooth": w.smooth * np.sum((u - u_prev) ** 2, axis=1),
         # head or body at the platform face (the body too: else rollouts swing the robot through the platform)
@@ -346,7 +370,7 @@ def _gated(w: CostWeights, c0) -> bool:
 
 
 def terminal_cost(x: np.ndarray, p: PlanarParams, w: CostWeights, c0: float | None = None) -> np.ndarray:
-    """Cost of the final state (K,): terminal_scale x (box_pos + aim + yaw + line), plus
+    """Cost of the final state (K,): terminal_scale x (box_pos + aim + yaw + line + gap), plus
     (push_mode="gated") terminal_scale (1 - g_T) max(0, c0 - C_box(T)) and
     walk_terminal_mult x the approach term at the last state."""
     c_box = box_cost(x, p, w)

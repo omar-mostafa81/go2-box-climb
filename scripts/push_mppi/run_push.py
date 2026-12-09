@@ -24,7 +24,7 @@ episode 0; episode k uses S + k, so every episode is different and a rerun repea
 --out_dir DIR (output folder, used by run_study.py),
 --preset mppi_planner|mppi_only, and overrides: --path_mode direct|dubins,
 --heading_mode always|near|route, --push_mode blended|gated, --approach_weight W,
---walk_terminal_mult M, --walk_clearance C, --route_heading_weight W, --[no-]near_goal_relax,
+--walk_terminal_mult M, --walk_clearance C, --gap_clearance G, --box_slow B, --push_steady S, --route_heading_weight W, --[no-]near_goal_relax,
 --[no-]relax_weights, --field_margin M, --box_path_mode direct|field, --approach_mode field|straight; metric thresholds --poke_min, --touch_dist, --correction_dist; and
 --debug_viz: visual-only markers (scripts/push_mppi/debug_viz.py): goal outline, push point with
 the push direction, head contact point colored by readiness g (yellow walking -> green ready),
@@ -104,6 +104,10 @@ parser.add_argument("--push_mode", choices=("blended", "gated"), default=None,
 parser.add_argument("--approach_weight", type=float, default=None, help="Approach weight [1/m].")
 parser.add_argument("--walk_terminal_mult", type=float, default=None,
                     help="Terminal += this x approach term at the last state (0 = off).")
+parser.add_argument("--box_slow", type=float, default=None, help="PushConfig.box_slow: slow approach weight [s^2/m^2].")
+parser.add_argument("--push_steady", type=float, default=None, help="PushConfig.push_steady: straight push weight.")
+parser.add_argument("--gap_clearance", type=float, default=None,
+                    help="PushConfig.gap_clearance: the box's corner stays this far off the platform [m].")
 parser.add_argument("--walk_clearance", type=float, default=None,
                     help="Body cost uses the box grown by this x (1 - g) [m] (0 = off).")
 parser.add_argument("--route_heading_weight", type=float, default=None,
@@ -237,7 +241,7 @@ def main():
     goal_rel = np.array(DEFAULT_GOAL) if SC.goal is None else np.array([SC.goal[0], SC.goal[1], np.deg2rad(SC.goal[2])])
     goal = goal_rel + offset
     overrides = {k: getattr(args, k) for k in ("path_mode", "heading_mode", "push_mode", "approach_weight",
-                                               "walk_terminal_mult", "walk_clearance", "route_heading_weight",
+                                               "walk_terminal_mult", "walk_clearance", "gap_clearance", "box_slow", "push_steady", "route_heading_weight",
                                                "near_goal_relax", "relax_weights", "field_margin", "box_path_mode",
                                                "approach_mode") if getattr(args, k) is not None}  # fmt: skip
     cfg = preset_config(args.preset, mppi=mppi, platform=SC.platform, timeout=SC.timeout, **overrides)

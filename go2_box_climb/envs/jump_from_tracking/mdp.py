@@ -22,6 +22,7 @@ from dataclasses import MISSING
 
 import torch
 from isaaclab.envs import ManagerBasedRLEnv
+from isaaclab.envs.mdp.actions import JointPositionAction, JointPositionActionCfg
 from isaaclab.managers import CommandTerm, CommandTermCfg, ManagerTermBase, SceneEntityCfg, TerminationTermCfg
 from isaaclab.utils.configclass import configclass
 
@@ -34,7 +35,7 @@ from go2_box_climb.skills.jump.jump_from_tracking.checks import (
     settle_steps,
     success_now,
 )
-from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle, tilt_between
+from go2_box_climb.skills.jump.jump_from_tracking.jump_math import quat_angle, quat_from_yaw, quat_mul, tilt_between, yaw_of
 from go2_box_climb.skills.jump.jump_from_tracking.landing import (
     JumpState,
     check_rules,
@@ -50,6 +51,8 @@ from go2_box_climb.skills.jump.jump_from_tracking.motion_check import flight_pos
 from go2_box_climb.skills.jump.jump_from_tracking.observation import jump_observation
 from go2_box_climb.skills.jump.jump_from_tracking.reference import Anchor, ReferenceSample, load_reference
 from go2_box_climb.skills.jump.jump_from_tracking.start import reference_state, sample_start
+
+from go2_box_climb.skills.jump.jump_from_scratch.s2r import ActionDelay
 
 from .stress import add_obs_noise
 
@@ -84,6 +87,16 @@ class JumpReferenceCommand(CommandTerm):
         self.robot = env.scene[cfg.asset_name]
         self.box = env.scene[cfg.box_name]
         self.track = load_reference(cfg.jump, cfg.reference_path, device=self.device)
+        self.walk_bank = None  # recorded climb starts (cfg.walk_starts): joints, height, tilt as after walking
+        if cfg.walk_starts:
+            import numpy as np
+
+            b = np.load(cfg.walk_starts)
+            q = torch.as_tensor(b["base_quat"], dtype=torch.float32, device=self.device)
+            tilt = quat_mul(quat_from_yaw(-yaw_of(q)), q)  # heading removed: only roll and pitch are kept
+            self.walk_bank = {"joint_pos": torch.as_tensor(b["joint_pos"], dtype=torch.float32, device=self.device),
+                              "joint_vel": torch.as_tensor(b["joint_vel"], dtype=torch.float32, device=self.device),
+                              "base_z": torch.as_tensor(b["base_z"], dtype=torch.float32, device=self.device), "tilt": tilt}
         n = self.num_envs
         # where the reference is placed in each env's current attempt (reference.py, "Anchoring")
         self.start_xy = torch.zeros(n, 2, device=self.device)
@@ -238,6 +251,15 @@ class JumpReferenceCommand(CommandTerm):
         st = reference_state(self.track, s.anchor, t0)
         pos = st.base_pos.clone()
         pos[:, 2] += (t0 > 0).float() * self.cfg.rsi_lift
+        # some attempts start from a recorded stance after walking (cfg.walk_starts), not the plan's first pose
+        if self.walk_bank is not None and self.cfg.walk_start_prob > 0:
+            use = (t0 == 0) & (torch.rand(n, device=self.device) < self.cfg.walk_start_prob)
+            k = torch.randint(len(self.walk_bank["base_z"]), (n,), device=self.device)
+            u = use.unsqueeze(-1)
+            st.joint_pos = torch.where(u, self.walk_bank["joint_pos"][k], st.joint_pos)
+            st.joint_vel = torch.where(u, self.walk_bank["joint_vel"][k], st.joint_vel)
+            pos[:, 2] = torch.where(use, self.walk_bank["base_z"][k], pos[:, 2])
+            st.base_quat = torch.where(u, quat_mul(quat_from_yaw(s.robot_yaw), self.walk_bank["tilt"][k]), st.base_quat)
         # stress test (stress.py): imperfect starts, as after a real push
         if self.cfg.start_joint_noise > 0:
             a = self.cfg.start_joint_noise
@@ -327,6 +349,8 @@ class JumpReferenceCommandCfg(CommandTermCfg):
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)  # only at resets (each reset = new attempt)
     rsi_prob: float = 0.0  # share of attempts that start part-way through the jump (training only)
     rsi_lift: float = 0.02  # those are placed this much higher [m], so they never start inside the box
+    walk_starts: str | None = None  # .npz of recorded climb starts (run_task.py jump_starts.npz); training only
+    walk_start_prob: float = 0.0  # share of attempts (from t0 = 0) that start from one of them
     randomization_ramp_steps: tuple[int, int] | None = None  # curriculum (env steps); None = full ranges always
     # stress test only (stress.py; set by JumpTrackEnvCfg.stress_mode), the defaults change nothing
     range_scale: float = 1.0  # start/box ranges x this (> 1 = wider than the shared ranges)
@@ -602,12 +626,13 @@ class JumpSuccess(ManagerTermBase):
         min_feet: int = FEET_ON_TARGET_DEFAULT,
         asset_name: str = "robot",
         box_name: str = "box",
+        max_tilt: float = float(C.JUMP_SUCCESS_MAX_TILT),
     ) -> torch.Tensor:
         origins = env.scene.env_origins
         feet = _t(self.robot.data.body_pos_w)[:, self.feet_ids, :] - origins.unsqueeze(1)
         box_pos = _t(self.box.data.root_pos_w) - origins
         on = feet_on_target(jump, feet, box_pos, _t(self.box.data.root_quat_w), self.foot_radius)
-        ok = success_now(_t(self.robot.data.root_quat_w), _t(self.robot.data.root_lin_vel_w), on, min_feet)
+        ok = success_now(_t(self.robot.data.root_quat_w), _t(self.robot.data.root_lin_vel_w), on, min_feet, max_tilt)
         # count in place (+1 if ok, back to 0 if not): a new tensor made under torch.inference_mode
         # (play.py / eval.py) could not be reset later outside it
         self.ok_steps.add_(1).mul_(ok.long())
@@ -628,3 +653,36 @@ def open_loop_actions(env: ManagerBasedRLEnv, command_name: str = "jump_referenc
     ref = reference_term(env, command_name).targets(lookahead=env.step_dt)
     q0 = torch.as_tensor(C.DEFAULT_JOINT_POS, dtype=ref.joint_pos.dtype, device=ref.joint_pos.device)
     return (ref.joint_pos - q0) / C.ACTION_SCALE
+
+
+# =============================================================================
+# Delayed joint targets (training: commands reach the motors 0-40 ms late, as for the RL jump)
+# =============================================================================
+
+
+class DelayedJointPositionAction(JointPositionAction):
+    """Joint position targets that reach the motors ``delay_steps`` policy steps late (one delay per attempt,
+    the default pose until then; the RL jump's ActionDelay)."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.delay = None
+        if tuple(cfg.delay_steps) != (0, 0):
+            gen = torch.Generator(device=self.device).manual_seed(int(env.cfg.seed or 0) + 4)
+            self.delay = ActionDelay(self._offset.expand(self.num_envs, -1).clone(), tuple(cfg.delay_steps), gen)
+
+    def process_actions(self, actions: torch.Tensor):
+        super().process_actions(actions)
+        if self.delay is not None:
+            self._processed_actions = self.delay(self._processed_actions)
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        super().reset(env_ids)
+        if self.delay is not None:
+            self.delay.reset(env_ids)
+
+
+@configclass
+class DelayedJointPositionActionCfg(JointPositionActionCfg):
+    class_type: type = DelayedJointPositionAction
+    delay_steps: tuple[int, int] = (0, 0)  # policy steps late, uniform per attempt

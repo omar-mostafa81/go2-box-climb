@@ -279,11 +279,7 @@ def test_start_conditions(jump):
     # the box never overlaps the platform: its nearest corner is exactly `gap` in front of the face
     front = s.box_pos[:, 0] + box_half_extent_x(s.box_yaw)
     assert torch.allclose(C.PLATFORM_FRONT_X - front, s.box_gap, atol=1e-5)
-    if jump == "ground_to_box":
-        assert (s.box_gap >= C.BOX_GAP_RANGE[0]).all() and (s.box_gap <= C.BOX_GAP_RANGE[1]).all()
-    else:  # jump 2: the agreed, fixed gap, box square to the platform
-        assert torch.allclose(s.box_gap, torch.full((512,), C.JUMP2_BOX_GAP))
-        assert (s.box_yaw == 0).all() and s.box_offset_y.abs().max() > 0.05  # sideways offset still drawn
+    assert (s.box_gap >= C.BOX_GAP_RANGE[0] - 1e-6).all() and (s.box_gap <= C.BOX_GAP_RANGE[1] + 1e-6).all()  # both jumps
     assert (s.box_yaw.abs() <= C.BOX_YAW_RANGE[1] + 1e-6).all()
     heading = s.robot_yaw if jump == "ground_to_box" else s.robot_yaw - s.box_yaw  # jump 2: relative to the box
     assert (heading.abs() <= C.JUMP_START_YAW[1] + 1e-6).all()
@@ -297,27 +293,30 @@ def test_start_conditions(jump):
         face_x = s.box_pos[:, 0] - C.BOX_SIZE[0] / 2 * torch.cos(s.box_yaw)
         assert torch.allclose(face_x - s.robot_pos[:, 0], s.start_distance, atol=1e-5)
         assert (s.start_distance >= C.JUMP1_START_DISTANCE[0]).all()
+        side = s.robot_pos[:, 1] - (s.box_pos[:, 1] - C.BOX_SIZE[0] / 2 * torch.sin(s.box_yaw))
+        assert side.abs().max() <= C.JUMP1_START_LATERAL[1] + 1e-6 and side.abs().max() > 0.04  # drawn sideways
     else:  # the robot starts standing on the (displaced) box
         feet = foot_positions(s.robot_pos, s.robot_quat, s.joint_pos)
         on_box = feet_on_target("ground_to_box", feet, s.box_pos, s.box_quat, go2_geometry().foot_radius)
         assert on_box.all()
-        lo, hi = C.JUMP2_START_SHIFT  # where the plan starts, moved by up to the shift; sideways with the box
-        own = reference_start_distance(track, jump)
-        assert (s.start_distance >= own + lo - 1e-6).all() and (s.start_distance <= own + hi + 1e-6).all()
-        assert s.start_distance.min() < own - 0.005 and s.start_distance.max() > own + 0.005  # the shift is drawn
+        lo, hi = C.JUMP2_START_SHIFT  # where the plan starts relative to the box, moved by the shift
+        planned = planned_box_pos(jump)
+        shift = (track.base_pos[0, 0] - planned[0]) - (s.robot_pos[:, 0] - s.box_pos[:, 0])
+        assert (shift >= lo - 1e-6).all() and (shift <= hi + 1e-6).all() and shift.min() < lo / 2 < shift.max()
         assert torch.allclose(C.PLATFORM_FRONT_X - s.robot_pos[:, 0], s.start_distance, atol=1e-5)
         assert torch.allclose(s.robot_pos[:, 1] - s.box_pos[:, 1], track.base_pos[0, 1].expand(512), atol=1e-5)
 
 
 def test_start_conditions_curriculum():
     track = ReferenceTrack(placeholder_reference("ground_to_box"), jump="ground_to_box")
-    s = sample_start("ground_to_box", track, 64, scale=0.0)  # nominal: box flush, centered, square
-    assert torch.allclose(s.box_gap, torch.zeros(64)) and torch.allclose(s.box_offset_y, torch.zeros(64))
+    s = sample_start("ground_to_box", track, 64, scale=0.0)  # nominal: box at the push target, centered, square
+    assert torch.allclose(s.box_gap, torch.full((64,), C.JUMP2_BOX_GAP)) and torch.allclose(s.box_offset_y, torch.zeros(64))
     assert torch.allclose(s.box_yaw, torch.zeros(64)) and torch.allclose(s.robot_yaw, torch.zeros(64))
     assert torch.allclose(s.start_distance, torch.full((64,), reference_start_distance(track)))
-    assert torch.allclose(s.robot_pos[:, :2], track.base_pos[0, :2].expand(64, 2), atol=1e-5)  # the planned start
+    assert torch.allclose(s.robot_pos[:, 1], torch.zeros(64), atol=1e-6)  # straight in front of the box
     half = sample_start("ground_to_box", track, 512, scale=0.5)
-    assert (half.box_gap <= C.BOX_GAP_RANGE[1] / 2 + 1e-6).all()
+    mid = C.JUMP2_BOX_GAP
+    assert (half.box_gap <= mid + (C.BOX_GAP_RANGE[1] - mid) / 2 + 1e-6).all()
 
 
 def test_jump1_start_with_jump2_box():
@@ -328,7 +327,7 @@ def test_jump1_start_with_jump2_box():
     assert torch.allclose(s.box_gap, torch.full((512,), C.JUMP2_BOX_GAP)) and (s.box_yaw == 0).all()
     assert torch.allclose(s.box_pos[:, 0], torch.full((512,), planned_box_pos("box_to_platform")[0]), atol=1e-6)
     lo, hi = C.BOX_LATERAL_RANGE  # the sideways offset is still drawn
-    assert (s.box_offset_y >= lo).all() and (s.box_offset_y <= hi).all() and s.box_offset_y.abs().max() > 0.05
+    assert (s.box_offset_y >= lo).all() and (s.box_offset_y <= hi).all() and s.box_offset_y.abs().max() > 0.04
     # the robot still starts on the ground in front of the box face, as in jump 1
     face_x = s.box_pos[:, 0] - C.BOX_SIZE[0] / 2
     assert torch.allclose(face_x - s.robot_pos[:, 0], s.start_distance, atol=1e-5)
@@ -349,17 +348,19 @@ def test_jump2_start_at_planned_box():
     s = sample_start("box_to_platform", track, 64, scale=0.0)
     assert torch.allclose(s.box_pos, torch.tensor([planned_box_pos("box_to_platform")]).expand(64, 3), atol=1e-6)
     assert torch.allclose(s.robot_pos[:, :2], track.base_pos[0, :2].expand(64, 2), atol=1e-5)
-    # gap and rotation stay fixed also in wider (stress) ranges
+    # wider (stress) ranges widen the box, never the start shift
     wide = sample_start("box_to_platform", track, 256, scale=2.0)
-    assert torch.allclose(wide.box_gap, torch.full((256,), C.JUMP2_BOX_GAP)) and (wide.box_yaw == 0).all()
-    lo, hi = C.JUMP2_START_SHIFT  # ... and so does the start shift
+    assert (wide.box_gap >= 0).all() and wide.box_gap.max() > C.BOX_GAP_RANGE[1]
+    lo, hi = C.JUMP2_START_SHIFT
+    shift = (track.base_pos[0, 0] - x) - (wide.robot_pos[:, 0] - wide.box_pos[:, 0])
+    assert (shift >= lo - 1e-6).all() and (shift <= hi + 1e-6).all()
     own = reference_start_distance(track, "box_to_platform")
-    assert (wide.start_distance >= own + lo - 1e-6).all() and (wide.start_distance <= own + hi + 1e-6).all()
     # the plan's own start distance, not clipped to any range: jump 2 starts where its plan starts
     assert own == pytest.approx(C.PLATFORM_FRONT_X - float(track.base_pos[0, 0]), abs=1e-6)
     # the stress test moves the start farther (jump2_shift, jump 2 only)
     torch.manual_seed(0)
-    moved = sample_start("box_to_platform", track, 1024, jump2_shift=0.05).start_distance - own
+    m = sample_start("box_to_platform", track, 1024, jump2_shift=0.05)
+    moved = (m.robot_pos[:, 0] - m.box_pos[:, 0]) - (track.base_pos[0, 0] - x)  # + = closer to the platform
     assert moved.abs().max() <= 0.05 + 1e-6 and moved.min() < -0.04 and moved.max() > 0.04
     with pytest.raises(ValueError):
         sample_start("ground_to_box", ReferenceTrack(placeholder_reference("ground_to_box")), 4, jump2_shift=0.05)
@@ -519,16 +520,16 @@ def test_stress_summary(tmp_path):
     rows = collect(tmp_path)
     assert [(r["factor"], r["level"], r["success"]) for r in rows] == [("baseline", 0.0, 1.0), ("push", 0.5, 0.8)]
     assert plot_stress(rows, tmp_path / "stress.png").exists()
-    # the same sweep on top of box friction 1.0: only those runs count, compared to their own baseline;
-    # "box_friction-1" and "box_friction-1_range_scale-1" are the same setting (the newer one counts)
-    write("m_ground_to_box_box_friction-1_range_scale-1_2026-01-02_00-00-00", {"box_friction": 1.0, "range_scale": 1.0}, 0.9)
-    write("m_ground_to_box_box_friction-1_2026-01-02_00-00-01", {"box_friction": 1.0}, 0.95)
-    write("m_ground_to_box_box_friction-1_push-0.5_2026-01-02_00-00-02", {"box_friction": 1.0, "push": 0.5}, 0.7)
-    rows = collect(tmp_path, {"box_friction": 1.0})
+    # the same sweep on top of box friction 2.0: only those runs count, compared to their own baseline;
+    # "box_friction-2" and "box_friction-2_range_scale-1" are the same setting (the newer one counts)
+    write("m_ground_to_box_box_friction-2_range_scale-1_2026-01-02_00-00-00", {"box_friction": 2.0, "range_scale": 1.0}, 0.9)
+    write("m_ground_to_box_box_friction-2_2026-01-02_00-00-01", {"box_friction": 2.0}, 0.95)
+    write("m_ground_to_box_box_friction-2_push-0.5_2026-01-02_00-00-02", {"box_friction": 2.0, "push": 0.5}, 0.7)
+    rows = collect(tmp_path, {"box_friction": 2.0})
     assert [(r["factor"], r["level"], r["success"]) for r in rows] == [("baseline", 0.0, 0.95), ("push", 0.5, 0.7)]
-    assert plot_stress(rows, tmp_path / "stress_box_friction-1.png", note="box_friction 1").exists()
-    rows = collect(tmp_path)  # without the base: friction 1.0 alone is a box_friction row, the combinations drop out
-    assert [(r["factor"], r["level"]) for r in rows] == [("baseline", 0.0), ("push", 0.5), ("box_friction", 1.0)]
+    assert plot_stress(rows, tmp_path / "stress_box_friction-2.png", note="box_friction 2").exists()
+    rows = collect(tmp_path)  # without the base: friction 2.0 alone is a box_friction row, the combinations drop out
+    assert [(r["factor"], r["level"]) for r in rows] == [("baseline", 0.0), ("push", 0.5), ("box_friction", 2.0)]
 
 
 def test_stress_breakdown(tmp_path):
@@ -1357,3 +1358,13 @@ def test_skill(tmp_path):
     # not landed when the time limit is reached: FAILURE
     skill.reset(state(start, 0.0))
     assert skill.status(state(start, C.JUMP_TIME_LIMIT_S)) == SkillStatus.FAILURE
+
+
+def test_box_yaw_folded_square_box():
+    """A square box turned by 90 deg is the same box: the jump sees and targets the folded yaw."""
+    from go2_box_climb.skills.jump.jump_from_tracking.jump_math import box_yaw_folded, quat_from_yaw
+
+    yaws = torch.tensor([0.05, 0.05 + torch.pi / 2, 0.05 - torch.pi, -0.05 - torch.pi / 2])
+    assert torch.allclose(box_yaw_folded(quat_from_yaw(yaws)), torch.tensor([0.05, 0.05, 0.05, -0.05]), atol=1e-5)
+    xy, yaw = target_anchor("ground_to_box", torch.zeros(1, 3), quat_from_yaw(torch.tensor([torch.pi / 2 + 0.1])))
+    assert yaw.item() == pytest.approx(0.1, abs=1e-5)

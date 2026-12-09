@@ -137,12 +137,16 @@ REAR_HOP_S = 0.08
 RSI_PROB = 0.5  # share of attempts that start part-way through the jump
 RANDOMIZATION_RAMP_ITERATIONS = (200, 1000)  # start/box ranges: nominal before, full after
 BASE_MASS_RANGE = (1 / 1.1, 1.1)  # base mass scale (TO's MuJoCo check: the plan is sensitive to mass)
-# Box material friction in training (the shared BOX_FRICTION is 0.5). The box multiplies friction,
+# Box material friction in training (the shared BOX_FRICTION is 1.0). The box multiplies friction,
 # so feet on the box get robot friction (0.4-1.25) x this: 0.2-2.5 instead of 0.2-0.63. The plan
 # uses up to 0.4 on the box (TO: mu 0.5, 80% of it), which 0.2-0.63 gives only to about half the
 # robots; the wider range teaches a landing that also works on a grippy box. Evaluation keeps the
 # shared value (eval_mode removes this); eval.py --stress box_friction=<level> checks other values.
-BOX_FRICTION_RANGE = (0.5, 2.0)
+BOX_FRICTION_RANGE = (0.5, 1.0)  # shared with the RL jump (fair comparison)
+ACTION_DELAY_STEPS = (0, 2)  # joint targets 0-40 ms late in training, as the RL jump (evaluation: none)
+# Training's success needs the body within this tilt (evaluation: the shared 20 deg). With 20 deg the
+# policy learned to settle at 18-21 deg on the box, so half its full-task landings missed the rule.
+TRAIN_SUCCESS_MAX_TILT = math.radians(12.0)
 
 
 @configclass
@@ -152,12 +156,13 @@ class CommandsCfg:
 
 @configclass
 class ActionsCfg:
-    joint_pos = base_mdp.JointPositionActionCfg(
+    joint_pos = mdp.DelayedJointPositionActionCfg(
         asset_name="robot",
         joint_names=list(C.JOINT_NAMES),
         scale=C.ACTION_SCALE,
         use_default_offset=True,  # targets = default pose + scale * action (default pose = DEFAULT_JOINT_POS)
         preserve_order=True,
+        delay_steps=ACTION_DELAY_STEPS,
     )
 
 
@@ -289,7 +294,7 @@ class TerminationsCfg:
         },
     )
     fall_tilt = DoneTerm(func=base_mdp.bad_orientation, params={"limit_angle": float(C.JUMP_MAX_TILT)})
-    success = DoneTerm(func=mdp.JumpSuccess, params={"jump": "ground_to_box"})
+    success = DoneTerm(func=mdp.JumpSuccess, params={"jump": "ground_to_box", "max_tilt": TRAIN_SUCCESS_MAX_TILT})
     # training only (removed by eval_mode)
     far_from_reference = DoneTerm(
         func=mdp.far_from_reference, params={"command_name": COMMAND, "max_distance": FAR_FROM_REFERENCE_M}
@@ -402,6 +407,8 @@ class JumpTrackEnvCfg(ManagerBasedRLEnvCfg):
         self.commands.jump_reference.rsi_prob = 0.0
         self.commands.jump_reference.randomization_ramp_steps = None
         self.events.box_material = None  # the shared box friction (stress box_friction checks others)
+        self.actions.joint_pos.delay_steps = (0, 0)
+        self.terminations.success.params["max_tilt"] = float(C.JUMP_SUCCESS_MAX_TILT)  # the shared rule
         return self
 
     def stress_mode(self, stress: dict[str, float]) -> "JumpTrackEnvCfg":

@@ -46,7 +46,7 @@ from go2_box_climb.common import constants as C
 from go2_box_climb.common.formats import REFERENCE_FILES, JumpReference
 from go2_box_climb.utils.runs import REPO_ROOT
 
-from .jump_math import quat_from_yaw, quat_mul, yaw_of
+from .jump_math import box_yaw_folded, quat_from_yaw, quat_mul, yaw_of
 from .landing import flight_start_time, front_liftoff_time
 
 #: The two jumps, named like the keys of REFERENCE_FILES.
@@ -128,7 +128,7 @@ def planned_box_pos(jump: str) -> tuple[float, float, float]:
 def target_anchor(jump: str, box_pos: torch.Tensor, box_quat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Actual position (N, 2) and rotation (N,) of the landing target, from the box pose at the start."""
     if check_jump(jump) == "ground_to_box":
-        return box_pos[:, :2].clone(), yaw_of(box_quat)
+        return box_pos[:, :2].clone(), box_yaw_folded(box_quat)  # square box: yaw mod 90 deg
     n = box_pos.shape[0]
     xy = torch.tensor(nominal_target(jump), dtype=box_pos.dtype, device=box_pos.device).expand(n, 2).clone()
     return xy, torch.zeros(n, dtype=box_pos.dtype, device=box_pos.device)

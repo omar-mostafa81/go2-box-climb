@@ -71,9 +71,21 @@ def test_jump_contract():
     # ranges are (low, high); the nominal push target (no error) lies inside the placement ranges
     for lo, hi in (C.JUMP1_START_DISTANCE, C.JUMP_START_YAW, C.BOX_GAP_RANGE, C.BOX_LATERAL_RANGE, C.BOX_YAW_RANGE):
         assert lo < hi
-    assert C.BOX_GAP_RANGE[0] <= 0.0 and C.BOX_LATERAL_RANGE[0] < 0.0 < C.BOX_LATERAL_RANGE[1]
+    assert C.BOX_GAP_RANGE[0] <= C.JUMP2_BOX_GAP <= C.BOX_GAP_RANGE[1] and C.BOX_LATERAL_RANGE[0] < 0.0 < C.BOX_LATERAL_RANGE[1]
     # success is stricter than failure; the time limit leaves room to settle
     assert C.JUMP_SUCCESS_MAX_TILT < C.JUMP_MAX_TILT
     assert C.JUMP_SUCCESS_SETTLE_S < C.JUMP_TIME_LIMIT_S
     # the largest gap stays well below the box depth (otherwise the box is no longer a step)
     assert C.BOX_GAP_RANGE[1] < C.BOX_SIZE[0]
+
+
+def test_top_box_geometry():
+    """The top box never blocks the climb or the way down, and its target is in front of the storage row."""
+    half, front, top_start = C.BOX_SIZE[0] / 2, C.PLATFORM_FRONT_X, C.TOP_BOX_START
+    row = front + C.PLATFORM_SIZE[0] - C.PLATFORM_STORAGE_DEPTH  # where the storage row starts
+    assert top_start[0] - half > front + C.PLATFORM_CLEAR_DEPTH  # behind the landing zone
+    assert abs(top_start[1]) - half > 0.5  # off the robot's centre line (|y| < ~0.4 m on the way up and down)
+    assert front + C.PLATFORM_CLEAR_DEPTH < C.TOP_BOX_TARGET[0] - half and C.TOP_BOX_TARGET[0] + half < row
+    for x, y, _ in (top_start, C.TOP_BOX_TARGET):  # on the platform top
+        assert abs(y) + half < C.PLATFORM_SIZE[1] / 2 and x + half < front + C.PLATFORM_SIZE[0]
+    assert C.TOP_BOX_TARGET[0] > top_start[0]  # pushed back, away from the edge

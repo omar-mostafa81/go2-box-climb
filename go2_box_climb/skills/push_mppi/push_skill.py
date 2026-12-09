@@ -42,7 +42,7 @@ from .model import DEFAULT_GOAL, SIDE_NAMES, face_gap, nearest_side, side_direct
 from .cost import CostWeights
 from .mppi import MPPIConfig, MPPIPlanner
 from .distance_field import BoxFieldBuilder, FieldBuilder, StraightGuideBuilder
-from .path_planner import PathTracker
+from .path_planner import PathTracker, Wall
 
 
 @dataclass
@@ -115,6 +115,14 @@ class PushConfig:
     # Body clearance while walking (0 = off): the body cost uses the box grown by
     # walk_clearance x (1 - g), so the body keeps this much extra room until the robot is ready.
     walk_clearance: float = 0.10  # [m]
+    # Gap term (cost.py, platform on): the box's corner must stay this far off the platform, at most at
+    # the goal's front face. Without a box path (mppi_only) the box arrives turned more, so it needs the
+    # full 6 cm; with the Dubins path 2 cm leaves room to fix the last few degrees.
+    gap_clearance: float = 0.02  # [m]
+    # Final approach (cost.py, 0 = off): box_slow slows the box within the last slow_zone; push_steady keeps
+    # the push straight (no sideways speed or turning while touching the box near the goal).
+    box_slow: float = 50.0  # [s^2/m^2]
+    push_steady: float = 5.0  # [s^2/m^2, s^2/rad^2]
     # Heading weight in heading_mode "route" (None = CostWeights.heading, the same as the other modes).
     route_heading_weight: float | None = 15.0
     # Near-goal relax (False = off): n = clip((relax_far - e_box) / (relax_far - relax_near), 0, 1),
@@ -161,11 +169,13 @@ PRESETS: dict[str, dict] = {
     # walking-distance field + Dubins box path, strong pull along the route (the default)
     "mppi_planner": dict(approach_mode="field", path_mode="dubins", box_path_mode="direct", push_mode="gated",
                          near_goal_relax=True, heading_mode="route", approach_weight=15.0, walk_terminal_mult=50.0,
-                         walk_clearance=0.10, route_heading_weight=15.0, relax_weights=True, field_margin=-0.07),
+                         walk_clearance=0.10, route_heading_weight=15.0, relax_weights=True, field_margin=-0.07,
+                         gap_clearance=0.02, box_slow=50.0, push_steady=5.0),
     # no planner: straight distance to the push point, box pushed straight at the goal, weak pull
     "mppi_only": dict(approach_mode="straight", path_mode="direct", box_path_mode="direct", push_mode="gated",
                       near_goal_relax=True, heading_mode="route", approach_weight=5.0, walk_terminal_mult=0.0,
-                      walk_clearance=0.08, route_heading_weight=None, relax_weights=False, field_margin=-0.07),
+                      walk_clearance=0.08, route_heading_weight=None, relax_weights=False, field_margin=-0.07,
+                      gap_clearance=0.06, box_slow=0.0, push_steady=0.0),
 }
 
 
@@ -219,8 +229,9 @@ def make_tracker(cfg: PushConfig, head_x: float):
         return None
     if cfg.path_mode != "dubins":
         raise ValueError(f"unknown path_mode {cfg.path_mode!r} (direct | dubins)")
+    wall = Wall(C.PLATFORM_FRONT_X, cfg.wall_half_y, head_x) if cfg.platform else None
     return PathTracker(cfg.rho, cfg.lookahead, cfg.waypoint_spacing, cfg.replan_dist, cfg.beta, cfg.hysteresis,
-                       head_x, C.BOX_SIZE[0] / 2, cfg.goal, final_zone=cfg.final_zone)  # fmt: skip
+                       head_x, C.BOX_SIZE[0] / 2, cfg.goal, final_zone=cfg.final_zone, wall=wall)  # fmt: skip
 
 
 def make_field_builder(cfg: PushConfig) -> FieldBuilder | StraightGuideBuilder:
@@ -281,8 +292,7 @@ class PushMonitor:
     def update(self, x: np.ndarray, box_speed: float, robot_speed: float, yaw_rate: float, dt: float) -> bool:
         """Advance by dt; returns True when hold mode was just LEFT (the planner should restart)."""
         cfg = self.cfg
-        pos, _, _, yaw = box_errors_planar(x, self.params.goal)
-        within = pos <= cfg.tol_pos and abs(yaw) <= cfg.tol_yaw
+        within = self.within_tol(x)
         left = self.hold and not within
         self.hold = within  # hold mode exactly while the box is within the tolerance
         self.contact |= bool(face_gap(x[None], self.params)[0][0] <= cfg.contact_gap)
@@ -319,7 +329,8 @@ class PushMPPISkill(Skill):
         c = self.cfg
         self.cfg.mppi.weights = replace(c.mppi.weights, approach=c.approach_weight, heading_mode=c.heading_mode, heading_length=c.heading_length,
                                         push_mode=c.push_mode, gate_near=c.gate_near, gate_far=c.gate_far,
-                                        walk_terminal_mult=c.walk_terminal_mult, walk_clearance=c.walk_clearance,
+                                        walk_terminal_mult=c.walk_terminal_mult, walk_clearance=c.walk_clearance, gap_clearance=c.gap_clearance,
+                                        box_slow=c.box_slow, push_steady=c.push_steady,
                                         route_heading=c.route_heading_weight, near_goal_relax=c.near_goal_relax,
                                         relax_near=c.relax_near, relax_far=c.relax_far,
                                         relax_weights=c.relax_weights, approach_base=c.relax_approach_base,

@@ -31,7 +31,7 @@ import torch
 
 from go2_box_climb.common import constants as C
 
-from .jump_math import quat_conj, quat_mul, quat_rotate_inverse, wrap_angle, yaw_of
+from .jump_math import box_yaw_folded, quat_conj, quat_mul, quat_rotate_inverse, wrap_angle, yaw_of
 from .reference import Anchor, ReferenceTrack
 
 OBS_DIM = 77
@@ -92,7 +92,7 @@ def jump_observation(
 
     ref_quat_rel = quat_mul(quat_conj(base_quat), ref.base_quat)
     ref_quat_rel = torch.where(ref_quat_rel[:, 3:4] < 0, -ref_quat_rel, ref_quat_rel)
-    box_heading = wrap_angle(yaw_of(box_quat) - yaw_of(base_quat))
+    box_heading = wrap_angle(box_yaw_folded(box_quat) - yaw_of(base_quat))  # square box: yaw mod 90 deg
     edge = torch.tensor(PLATFORM_EDGE, dtype=dt, device=dev).expand_as(base_pos)
     phase = (time / track.duration).clamp(0.0, 1.0).unsqueeze(-1)
 

@@ -67,28 +67,42 @@ ROBOT_START_POS = (0.0, 0.0, 0.4)  # base position at reset, in env frame [m]
 
 # --- Ground ---
 GROUND_FRICTION = 1.0  # static and dynamic, same as Isaac Lab's locomotion tasks
+# --- Robot ---
+# Friction of every robot body outside training (training draws 0.4-1.25 per robot). Isaac's default would be 0.5;
+# scenes built without the training events set this with envs.scene.set_robot_friction.
+ROBOT_FRICTION = 1.0
 
 # --- Movable box (the step): a cardboard delivery box ---
 # Its root position is always the box CENTER (all scenes keep this).
 BOX_SIZE = (0.6, 0.6, 0.25)  # (x length, y width, z height) [m]
 BOX_MASS = 5.0  # [kg] (a typical parcel)
-BOX_FRICTION = 0.5  # cardboard on concrete; static and dynamic; effective box-ground friction = 0.5 * 1.0
+BOX_FRICTION = 1.0  # static and dynamic; the full task's default (feet on the box get robot x box = 1.0, box on the ground 1.0 x 1.0)
 BOX_START_POS = (1.0, 0.0, BOX_SIZE[2] / 2)  # box center at reset [m]
 
 # --- Fixed platform (the goal): a warehouse staging platform ---
 # Two equal steps: ground -> box top (0.25 m) -> platform top (0.5 m).
-PLATFORM_SIZE = (2.0, 3.0, 0.5)  # (x depth, y width, z height) [m]
+PLATFORM_SIZE = (3.5, 3.0, 0.5)  # (x depth, y width, z height) [m]; deep enough for the top box's push
 PLATFORM_FRONT_X = 2.0  # x of the platform face the box is pushed against [m]
 PLATFORM_POS = (PLATFORM_FRONT_X + PLATFORM_SIZE[0] / 2, 0.0, PLATFORM_SIZE[2] / 2)  # center [m]
 # The first PLATFORM_CLEAR_DEPTH meters behind the front edge (full width) are
 # kept free of obstacles in every scene: this is the landing zone of the last jump.
 PLATFORM_CLEAR_DEPTH = 1.0  # [m]
+# The last PLATFORM_STORAGE_DEPTH meters (full width) are the platform's storage row: the warehouse
+# scene's pallets and box stacks stand there. In between is free floor for the top box's push.
+PLATFORM_STORAGE_DEPTH = 1.0  # [m]
+
+# --- Top box: a second parcel on the platform, moved by the robot after the climb ---
+# Same box as the step (size, mass, friction). It starts behind the landing zone and off the
+# robot's centre line, so it never blocks the climb or the way down, and is pushed straight back
+# into the storage row, in front of the left box stack: (x, y, yaw) of its center [m, m, rad].
+TOP_BOX_START = (PLATFORM_FRONT_X + PLATFORM_CLEAR_DEPTH + BOX_SIZE[0] / 2 + 0.15, 1.0, 0.0)
+TOP_BOX_TARGET = (PLATFORM_FRONT_X + PLATFORM_SIZE[0] - PLATFORM_STORAGE_DEPTH - BOX_SIZE[0] / 2 - 0.05, 1.0, 0.0)
 
 # Box position when it is pushed flush against the platform (the push target).
 BOX_TARGET_POS = (PLATFORM_FRONT_X - BOX_SIZE[0] / 2, 0.0, BOX_SIZE[2] / 2)
 
 # Space between environments when many are simulated in parallel [m]
-ENV_SPACING = 6.0
+ENV_SPACING = 8.0  # a scene reaches from the robot start (x ~ -2.4 m) to the platform back (5.5 m)
 
 # =============================================================================
 # Jumps (shared by jump_from_tracking and jump_from_scratch, so both policies
@@ -108,23 +122,22 @@ JUMP_SUCCESS_MAX_SPEED = 0.2  # settled: base speed below this [m/s]
 JUMP_FOOT_ON_SURFACE_TOL = 0.03  # a foot counts as on the target surface within this height [m]
 
 # --- Starting conditions (training randomization AND the box-placement study) ---
-# Jump 1 (ground -> box): robot base this far behind the box's front face. After the push
-# the head touches the box, which puts the base about 0.35 m behind the face.
-JUMP1_START_DISTANCE = (0.35, 0.60)  # [m]
+# Jump 1 (ground -> box): robot base this far behind the box's front face, and this far sideways of
+# its middle. Measured after the MPPI push + reposition: 0.46-0.52 m, +-5 cm (ranges add a margin).
+JUMP1_START_DISTANCE = (0.38, 0.55)  # [m]
+JUMP1_START_LATERAL = (-0.06, 0.06)  # [m]
 JUMP_START_YAW = (-np.deg2rad(10.0), np.deg2rad(10.0))  # robot heading relative to the jump direction [rad]
-# Box placement errors around the push target (BOX_TARGET_POS: flush, centered, square).
-# These ranges must cover the box-placement study, so the policies are trained on every
-# case the study tests.
-BOX_GAP_RANGE = (0.0, 0.15)  # gap between the box and the platform face [m]
-BOX_LATERAL_RANGE = (-0.15, 0.15)  # sideways offset of the box [m]
-BOX_YAW_RANGE = (-np.deg2rad(15.0), np.deg2rad(15.0))  # box rotation [rad]
-# Jump 2 (box -> platform) starts with the box this far from the platform face, square to it (no rotation); fixed.
-# 6 cm: from the TO box-position study (report 4.3), the only gap where every checked case lands without a
-# bounce. Jump 1 is not affected (it trains over BOX_GAP_RANGE, which contains 6 cm).
+# Box placement around the push target (JUMP2_BOX_GAP from the platform, centered, square), for both
+# jumps. What the MPPI push delivers (gap 4.2-9.1 cm, +-4.3 cm, +-1.3 deg) plus a margin; the push only
+# reports success inside these ranges.
+BOX_GAP_RANGE = (0.04, 0.09)  # gap between the box and the platform face [m]
+BOX_LATERAL_RANGE = (-0.05, 0.05)  # sideways offset of the box [m]
+BOX_YAW_RANGE = (-np.deg2rad(5.0), np.deg2rad(5.0))  # box rotation [rad]
+# The push target's gap and jump 2's plan. 6 cm: from the TO box-position study (report 4.3), the only gap
+# where every checked case lands without a bounce; the policies train over BOX_GAP_RANGE around it.
 JUMP2_BOX_GAP = 0.06  # [m]
 # Jump 2 starts where jump 1 ends: in jump 1's final pose, at jump 1's planned landing spot on the box (the
-# jump-2 reference starts there). Training and evaluation move that start along x by up to this much
-# (+ = farther from the platform); sideways it moves with the box, its heading is within JUMP_START_YAW.
-# Small on purpose (report 4.3): closer, the head meets the platform face while crouching; farther, the jump
-# is longer than the motors can push for.
-JUMP2_START_SHIFT = (-0.01, 0.01)  # [m]
+# jump-2 reference starts there, relative to the box). Training and evaluation move that start along x by
+# this much (+ = farther from the platform); sideways it moves with the box, its heading is within
+# JUMP_START_YAW. Jump 1 lands 2.5-3.5 cm closer to the platform than planned (full-task check).
+JUMP2_START_SHIFT = (-0.04, 0.0)  # [m]

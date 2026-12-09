@@ -74,7 +74,7 @@ from isaaclab.scene import InteractiveScene  # noqa: E402
 
 from go2_box_climb.common import constants as C  # noqa: E402
 from go2_box_climb.common.state import TaskState  # noqa: E402
-from go2_box_climb.envs.scene import get_scene_cfg_class  # noqa: E402
+from go2_box_climb.envs.scene import get_scene_cfg_class, set_robot_friction  # noqa: E402
 from go2_box_climb.skills.locomotion import COMMAND_LIMITS, DEFAULT_BODY_HEIGHT, WalkSkill, has_fallen  # noqa: E402
 from go2_box_climb.utils.video import VideoRecorder  # noqa: E402
 
@@ -252,6 +252,7 @@ def main():
     scene = InteractiveScene(get_scene_cfg_class(args.scene)(num_envs=1))
     sim.reset()
     robot, box = scene["robot"], scene["box"]
+    set_robot_friction(robot)  # the shared ROBOT_FRICTION (Isaac would use 0.5)
     assert list(robot.joint_names) == list(C.JOINT_NAMES), f"Joint order mismatch: {robot.joint_names}"
     origin = scene.env_origins[0].cpu().numpy()
 

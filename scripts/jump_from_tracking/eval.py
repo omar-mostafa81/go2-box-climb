@@ -81,6 +81,9 @@ parser.add_argument(
     action="store_true",
     help="Check: act with the training's exploration noise (action + Gaussian noise of the learned std).",
 )
+parser.add_argument("--walk_starts", default=None,
+                    help="Recorded climb starts (.npz, run_task.py's jump_starts.npz): some attempts start from them.")
+parser.add_argument("--walk_start_prob", type=float, default=0.5, help="Share of attempts that start from --walk_starts.")
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 reference = reference_file(args.jump, args.reference)  # fail fast, before Isaac Sim starts
@@ -203,6 +206,9 @@ def main():
         env_cfg.stress_mode(stress)
     if args.train_box_friction:  # the check: box friction randomized as in training (eval_mode removes it)
         env_cfg.events.box_material = EventsCfg().box_material
+    if args.walk_starts:
+        env_cfg.commands.jump_reference.walk_starts = args.walk_starts
+        env_cfg.commands.jump_reference.walk_start_prob = args.walk_start_prob
     env_cfg = resolve_presets(env_cfg)
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.sim.device = args.device

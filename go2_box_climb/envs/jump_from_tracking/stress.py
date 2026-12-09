@@ -18,7 +18,7 @@ which condition breaks the jump first and how much margin there is.
     obs_noise          0.0      sensor noise: level x OBS_NOISE (uniform, on each step's observation)
     mass               1.1      base mass scaled by 1/level .. level (training: 1.1)
     friction_min       0.4      lowest friction of the robot's bodies (training: 0.4-1.25)
-    box_friction       0.5      friction of the box material (shared BOX_FRICTION). The box combines
+    box_friction       1.0      friction of the box material (shared BOX_FRICTION). The box combines
                                 friction by multiplying, so feet on the box get robot friction x
                                 level (normal: 0.2-0.63) and the box on the floor gets level x 1.0.
                                 Not in the sweep: a check of more realistic, GRIPPIER feet on the
