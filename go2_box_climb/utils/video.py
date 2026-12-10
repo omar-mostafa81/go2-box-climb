@@ -38,6 +38,16 @@ def _kit_viewport_frame() -> np.ndarray:
     raise RuntimeError("No Kit viewport to record from: start the script with --video (see utils/launch.py).")
 
 
+def set_frame_size(width: int, height: int) -> None:
+    """Record at this size instead of the viewport's 1280 x 720. Call before the first ``capture()``:
+    the Kit visualizer creates its render product at the first frame."""
+    from isaaclab.sim import SimulationContext
+
+    for viz in SimulationContext.instance().visualizers:
+        if getattr(viz.cfg, "visualizer_type", None) == "kit":
+            viz.cfg.window_width, viz.cfg.window_height = int(width), int(height)
+
+
 class VideoRecorder:
     """Writes one MP4 file, one frame per ``capture()`` call."""
 

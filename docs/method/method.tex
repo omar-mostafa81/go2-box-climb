@@ -182,15 +182,23 @@ time series of joint angles and body poses that the policy will learn to follow.
 m\,\ddot p &= \textstyle\sum_i f_i + m g, \qquad
 I\,\ddot\theta = \textstyle\sum_i r_i \times f_i \;-\; \sum_{\text{legs}} \big(I_{\text{hip}}\,\ddot q_{\text{thigh}} + I_{\text{knee}}\,\ddot q_{\text{calf}}\big)
 \end{align*}
-\textbf{Constraints.} Feet in contact: $f_z \ge 0$, $|f_x| \le 0.8\,\mu f_z$, no sliding. Feet in the air: $f = 0$.
-Motors: $\tau = -J^{\top} f$ on a surface, $\tau = I\,\ddot q$ in the air, and
-$|\tau| \le 0.9 \cdot 23.5\,(1 \mp \omega/30)$\,N\,m. Every collision circle of the robot stays 1--3\,cm above the scene.
+\textbf{Constraints} (must hold at every time step):
+\begin{align*}
+& f_z \ge 0,\quad |f_x| \le 0.8\,\mu f_z,\quad v_{\text{foot}} = 0 && \nm[blk]{a foot on a surface only pushes and does not slip} \\
+& f = 0 && \nm[blk]{a foot in the air carries no force} \\
+& \tau = -J^{\top} f \ \text{(on a surface)},\quad \tau = I\,\ddot q \ \text{(in the air)} && \nm[blk]{the torque each motor needs} \\
+& |\tau| \le 0.9 \cdot 23.5\,(1 \mp \omega/30)\ \text{N\,m} && \nm[blk]{inside the Go2's motor curve} \\
+& d(\text{robot circle}, \text{scene}) \ge 1\text{--}3\,\text{cm} && \nm[blk]{no part touches the box or platform}
+\end{align*}
 
-\textbf{Cost:}
-\[
-J = \sum_t \Delta t\Big[\big(\tfrac{f}{mg}\big)^2 + 10^{-3}\dot q^2 + 10^{-6}\ddot q^2 + 10^{-2}\dot\theta^2\Big]
- + 10^{-3}\sum_t \frac{1}{\Delta t}\big(\tfrac{\Delta f}{mg}\big)^2 + \|q_T - q_{\text{default}}\|^2
-\]
+\textbf{Cost} (summed over the time steps $\Delta t$; forces divided by the robot's weight $mg$):
+\begin{align*}
+J = \;& \textstyle\sum_t \Delta t\,\big(\tfrac{f}{mg}\big)^2 && \nm{small foot forces: low effort} \\
+ & + 10^{-3}\textstyle\sum_t \frac{1}{\Delta t}\big(\tfrac{\Delta f}{mg}\big)^2 && \nm{forces change smoothly} \\
+ & + \textstyle\sum_t \Delta t\,\big(10^{-3}\,\dot q^2 + 10^{-6}\,\ddot q^2\big) && \nm{smooth joints: slow, gentle leg motion} \\
+ & + 10^{-2}\textstyle\sum_t \Delta t\,\dot\theta^2 && \nm{the body does not spin} \\
+ & + \|q_T - q_{\text{default}}\|^2 && \nm{end in a natural standing pose}
+\end{align*}
 
 \settings{
 variables & body $x, z, \theta$, 4 joint angles and their speeds at 73 nodes; forces; 4 phase lengths \\

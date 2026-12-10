@@ -31,7 +31,7 @@ Examples (from the repository root):
     # No keyboard: replay fixed commands "vx,vy,wz,seconds[,height];..." (for tests)
     python scripts/locomotion/play_keyboard.py --policy <...>/policy.pt --mode headless --auto "0.3,0,0,8,0.27;0,0,0,2"
 
-    # Same run, recorded (camera follows the robot) to videos/play_keyboard_basic_<date_time>.mp4
+    # Same run, recorded (camera follows the robot; --camera side films it from its right) to videos/play_keyboard_basic_<date_time>.mp4
     python scripts/locomotion/play_keyboard.py --mode headless --video --auto "0.3,0,0,8,0.27;0,0,0,2"
 
 --policy accepts an exported TorchScript policy.pt, or a training checkpoint
@@ -53,6 +53,7 @@ parser.add_argument(
     "--speed", type=float, default=0.5, help="Starting speed level, 0.1-1.0 (fraction of the max speed on every axis)."
 )
 parser.add_argument("--auto", type=str, default=None, help='Fixed commands instead of keys: "vx,vy,wz,seconds[,h];..."')
+parser.add_argument("--camera", choices=("behind", "side"), default="behind", help="Follow camera: behind the robot or at its right side.")
 add_launch_args(parser, default_mode="gui")
 args = parser.parse_args()
 simulation_app = launch(args)
@@ -321,9 +322,13 @@ def main():
         # --- camera: behind the robot, looking where it walks (also when recording headless) ---
         if keys.follow_camera and (args.mode != "headless" or args.video):
             yaw = 2 * np.arctan2(state.base_quat[2], state.base_quat[3])
-            back = np.array([-1.8 * np.cos(yaw) + 0.9 * np.sin(yaw), -1.8 * np.sin(yaw) - 0.9 * np.cos(yaw)])
+            fwd, right = np.array([np.cos(yaw), np.sin(yaw)]), np.array([np.sin(yaw), -np.cos(yaw)])
             p = state.base_pos + origin
-            sim.set_camera_view(eye=(p[0] + back[0], p[1] + back[1], 1.1), target=(p[0], p[1], 0.25))
+            if args.camera == "side":  # low, from the right, aimed a bit ahead: the box in front stays in view
+                eye, look, z = p[:2] + 0.35 * fwd + 2.0 * right, p[:2] + 0.35 * fwd, (0.45, 0.25)
+            else:
+                eye, look, z = p[:2] - 1.8 * fwd + 0.9 * right, p[:2], (1.1, 0.25)
+            sim.set_camera_view(eye=(eye[0], eye[1], z[0]), target=(look[0], look[1], z[1]))
         video.capture()
 
         # --- status line every 0.5 s ---

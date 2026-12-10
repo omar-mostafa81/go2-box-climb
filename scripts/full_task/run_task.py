@@ -55,6 +55,8 @@ parser.add_argument("--downbox_policy", default=None, help="Way-down policy chec
 parser.add_argument("--robot_friction", type=float, default=None,
                     help="Friction of every robot body (default: the shared ROBOT_FRICTION, 1.0; all policies trained 0.4-1.25). "
                          "Feet on the box get robot x box friction.")
+parser.add_argument("--video_size", type=int, nargs=2, default=None, metavar=("W", "H"),
+                    help="--video: render size in pixels (default: the viewport's, 1280 720).")
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 if args.scene == "warehouse" or args.video:  # --video: one env, one MP4 per episode
@@ -74,7 +76,7 @@ from isaaclab.scene import InteractiveScene  # noqa: E402
 
 from go2_box_climb.common import constants as C  # noqa: E402
 from go2_box_climb.common.formats import append_trial_log  # noqa: E402
-from go2_box_climb.utils.video import VideoRecorder  # noqa: E402
+from go2_box_climb.utils.video import VideoRecorder, set_frame_size  # noqa: E402
 from go2_box_climb.common.skill import SkillStatus  # noqa: E402
 from go2_box_climb.common.state import TaskState  # noqa: E402
 from go2_box_climb.envs.scene import add_top_box, get_scene_cfg_class, set_robot_friction  # noqa: E402
@@ -243,6 +245,8 @@ def main():
     feet_s = [contacts.body_names.index(f) for f in FEET]
     default_q = torch.tensor(C.DEFAULT_JOINT_POS, device=sim.device, dtype=torch.float32)
     render = args.mode != "headless" or args.video
+    if args.video and args.video_size:
+        set_frame_size(*args.video_size)
     if render:
         o = origins[0]
         sim.set_camera_view(eye=(o[0] - 1.8, o[1] - 4.5, 2.8), target=(o[0] + 2.2, o[1], 0.4))
