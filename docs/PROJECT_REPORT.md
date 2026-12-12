@@ -57,7 +57,8 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/skills/jump/` | Jump skills: `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, left-right mirroring for training, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` (Isaac-free: start conditions, success checks, the policy observation, rotations, command delay and observation history) |
 | `go2_box_climb/skills/reposition/` | `RepositionSkill`: walks the robot (walking commands only) to the start pose of the next jump: behind the box, or on the platform facing it |
 | `go2_box_climb/sequencer/` | Chooses the next skill when one ends: `FixedSequencer` (the plan in order, re-pushing a failed push), the push target `BOX_TARGET` (box 6 cm from the platform) _(value-based sequencer: to come)_ |
-| `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
+| `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies |
+| `go2_box_climb/eval/compute_time/` | CPU timing of each skill and the full control loop, with MPPI in the loop or running separately |
 | `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz` and the video), `push_mppi/record_swarm.py` (presentation video: many pushes at once, grid or ghost overlay, with replay), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump_to/plan_jump.py` (plan a jump, save the reference and plots); `jump_to/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump_to/simulate_mujoco.py` (run the plan in MuJoCo); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `chain.py` (jump 1 then jump 2), `stress_report.py`, `reference_clearance.py` (TO-guided jump policy); `jump_from_scratch/train.py`, `eval.py`, `play.py` (from-scratch jump policies); `full_task/run_task.py` (the whole task from random starts, with the sequencer; `--push`, `--jump`, `--sequencer`) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
 | `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy; `jump_from_tracking/ground_to_box.pt` and `box_to_platform.pt` (+ `README.md`) are the TO-guided jump policies; `jump_from_scratch/double.pt` and `downbox.pt` (+ `README.md`) are the from-scratch jump policies |
@@ -1788,7 +1789,71 @@ _Not started._
 _Not started._
 
 ### 4.8 Evaluation tools
-_Not started._
+
+#### Can the controller keep up with the robot?
+
+At 50 Hz the robot needs a new action every 20 ms. The push controller in
+`run_task.py --push mppi` plans once every five steps. MPPI tests 256 command
+sequences over the next 2 s. It has 100 ms between plans, but if it runs inside
+`PushSkill.act`, the walking policy has to wait for it on that step.
+
+We timed the released policies on an Intel Xeon Platinum 8592+ with one policy
+thread. Times are in ms. The **p99** is the time that 99% of calls finish within.
+The table shows one run per setup. Both ways to climb use the same full task,
+including the top box and the way down.
+
+| Call | Budget | Mean | p99 |
+| --- | ---: | ---: | ---: |
+| Walking | 20 | 0.13 | 0.15 |
+| Tracking: ground to box | 20 | 0.72 | 0.78 |
+| Tracking: box to platform | 20 | 0.74 | 0.81 |
+| From scratch: climb | 20 | 0.45 | 0.49 |
+| From scratch: way down | 20 | 0.46 | 0.50 |
+| Choose the next skill | 20 | <0.01 | <0.01 |
+| MPPI: box | 100 | 21.79 | 27.67 |
+| MPPI: top box | 100 | 25.09 | 29.80 |
+| Push step that runs MPPI | 20 | 22.17 | **28.09** |
+| Loop with tracking, MPPI inline | 20 | 3.00 | **27.18** |
+| Loop from scratch, MPPI inline | 20 | 2.92 | **26.58** |
+| Push step with a separate process, both boxes | 20 | 0.38 | 0.50 |
+| Loop with tracking, separate process | 20 | 0.61 | 1.80 |
+| Loop from scratch, separate process | 20 | 0.58 | 1.35 |
+
+**Why separate the planner?** Across three runs, 79% to 93% of the steps that
+replanned for the lower box took more than 20 ms. In the timing test we gave
+MPPI its own process on another CPU. The policy sends the robot and box poses
+and uses the newest finished velocity command, or zero before the first reply.
+None of 49,308 push steps exceeded 20 ms, compared with 19% inline on the same
+starts. A separate thread was less reliable: in one run six steps started more
+than 20 ms late. The task script itself still runs MPPI inline.
+
+**What the test covers.** The fixed sequencer runs the real skills. We time
+status checks, skill changes and actions, not the world update. We integrate
+walking commands between pushes and replay synthetic jumps, advancing the
+sequence if the replay does not trigger a landing. This measures computation,
+not jump success. We did not time Isaac Sim or the Go2's onboard computer.
+
+Plans were about 75 ms old on average and 120 ms old at p99. The planar push
+model takes one command per 100 ms, so it misses changes within that window.
+All 12 lower-box and 6 top-box pushes succeeded both inline and with the process.
+Mean position errors were 2.2 cm and 1.9 cm. Feeding the model the previous
+window's command instead also gave 18 successes, with errors of 2.0 cm and 1.3 cm.
+
+**Run it** from the repository root in the project environment on Linux with
+at least two available CPUs:
+
+```bash
+python -m go2_box_climb.eval.compute_time
+```
+
+`go2_box_climb/eval/compute_time/` contains the measurements (`__main__.py`),
+planner comparison (`worker.py`) and synthetic inputs (`world.py`). The first
+episode is a warm-up. We time 40 lower-box and 20 top-box pushes inline, then
+compare the three setups on the same 12 and 6 starts. Each climb method runs
+12 full episodes inline and 5 per worker setup at 50 Hz. `paired` is the inline
+comparison and `delayed` is the extra 100 ms check. The summary and raw samples
+go to `outputs/compute_time/full/`. Add `--smoke` for one measured episode per
+condition in `outputs/compute_time/smoke/`.
 
 ## 5. Studies and results
 
