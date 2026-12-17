@@ -52,6 +52,7 @@ class PushParams:
     push_speed: float = 0.30  # the push starts from this forward command (above the sticking speed) [m/s]
 
     # ---- plan ----
+    planner: bool = True  # False (ablation "MPPI only"): one straight push at the target, straight-line walking distance
     lane_tol: float = 0.03  # sideways offset from the lane below which no sideways leg is planned [m]
     turn_tol: float = 12.0  # box yaw error (mod 90) above which a turn leg comes first [deg]
     turn_done: float = 3.0  # a turn leg is done below this yaw error [deg]

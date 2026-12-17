@@ -113,6 +113,10 @@ def turn_leg(box, target, a: float, prm: PushParams) -> Leg:
 def plan_legs(box, target, prm: PushParams) -> list[Leg]:
     """Legs from the box pose (x, y, yaw) to the target pose (x, y, yaw)."""
     a = final_direction(box, target, prm)
+    if not prm.planner:  # MPPI only: push straight at the target
+        rel = np.asarray(target[:2], float) - np.asarray(box[:2], float)
+        heading = float(np.arctan2(rel[1], rel[0])) if np.linalg.norm(rel) > 1e-3 else float(a)
+        return [Leg((float(target[0]), float(target[1])), heading, float(target[2]), True)]
     if np.rad2deg(abs(_wrap90(box[2] - target[2]))) > prm.turn_tol:
         return [turn_leg(box, target, a, prm), Leg((float(target[0]), float(target[1])), float(a), float(target[2]), True)]
     un = _unit(a + np.pi / 2)
@@ -177,6 +181,8 @@ def walk_map(goal_xy, box, prm: PushParams, center_xy, size: float = 6.0, cell: 
     xs = origin[0] + cell * np.arange(n)
     ys = origin[1] + cell * np.arange(n)
     X, Y = np.meshgrid(xs, ys)  # [row = y, col = x]
+    if not prm.planner:  # MPPI only: straight-line distance, blind to the box and the platform
+        return WalkMap(np.hypot(X - goal_xy[0], Y - goal_xy[1]), origin, cell)
     c, s = np.cos(box[2]), np.sin(box[2])
     lx, ly = c * (X - box[0]) + s * (Y - box[1]), -s * (X - box[0]) + c * (Y - box[1])
     r = prm.nav_inflate

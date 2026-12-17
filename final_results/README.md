@@ -1,8 +1,10 @@
 # Final results
 
-The team's final deliverables: videos and summaries, one section per part. Only
-final files go here; run output (logs, checkpoints, drafts, test videos) goes to
-ignored folders (`logs/`, `outputs/`, `videos/`).
+The team's final deliverables: result summaries, one section per part. Run output (logs,
+checkpoints, drafts) goes to ignored folders (`logs/`, `outputs/`, `videos/`).
+
+Videos are not stored in git (`*.mp4` is ignored). The final videos named below are kept in this
+folder locally and shared separately; each section says how to record them again.
 
 ## Jump planning (ground → box → platform)
 
@@ -12,8 +14,8 @@ Full details: `docs/PROJECT_REPORT.md`, section 4.3.
 
 Both videos show the same single MuJoCo run. The robot jumps from the ground onto the box, stands for 0.2 s, then jumps onto the platform. The box stands 6 cm in front of the platform.
 
-- [jumps_ground_to_platform_normal_speed.mp4](jumps_ground_to_platform_normal_speed.mp4): normal speed, 3.5 s.
-- [jumps_ground_to_platform_6x_slower_measured.mp4](jumps_ground_to_platform_6x_slower_measured.mp4): 6x slower, 17.6 s. It shows:
+- `jumps_ground_to_platform_normal_speed.mp4`: normal speed, 3.5 s.
+- `jumps_ground_to_platform_6x_slower_measured.mp4`: 6x slower, 17.6 s. It shows:
   - each foot's state (in the air, planted or slipping), the friction it uses and how far it has slipped;
   - any touch other than a foot standing on a top;
   - the closest distance to the box edge (jump 1) or the platform edge (jump 2).
@@ -117,6 +119,35 @@ MuJoCo, box 6 cm in front of the platform. The plan has the feet touch down at 0
 
 ## Jump from scratch
 
-- [jump_from_scratch.mp4](jump_from_scratch.mp4): training from iteration 0, then
+- `jump_from_scratch.mp4`: training from iteration 0, then
   `double.pt` (ground → box → platform) and `downbox.pt` (back down) in the warehouse.
   Details: `docs/PROJECT_REPORT.md`, section 4.4.
+
+## Sim-to-sim transfer (Isaac Lab → MuJoCo)
+
+The unchanged system (same skills, policies, push controller and sequencer) run in MuJoCo. Details:
+`docs/PROJECT_REPORT.md`, section 4.9.
+
+- `sim2sim/mujoco_full_task_to_jumps.mp4`: episode 0 with the TO-tracking
+  jumps, real speed, side view (46.8 s). Push, walk, jump onto the box and onto the platform all succeed;
+  the from-scratch way-down jump tips over.
+- `sim2sim/mujoco_full_task_rl_jumps.mp4`: the same episode with the
+  from-scratch climb (35.4 s): push and walk succeed, the climb tips over at the first take-off.
+  Record again: `python scripts/sim2sim/run_task_mujoco.py --jump to --episodes 1 --workers 1 --video 1`
+  (and `--jump rl`); one video per skill: `python scripts/sim2sim/eval_skills.py --episodes 3 --video 3`.
+- Results, 32 full-task episodes per run (completed / reached):
+
+| | MuJoCo, TO jumps | MuJoCo, RL jumps | Isaac Lab, TO jumps | Isaac Lab, RL jumps |
+| --- | --- | --- | --- | --- |
+| Push | 30/32 | 30/32 | 31/32 | 31/32 |
+| Climb | 10/30 | 0/30 | 31/31 | 28/31 |
+| Way down | 0/10 | – | 31/31 | 28/28 |
+| Full task | 0/32 | 0/32 | 31/32 | 28/32 |
+
+- Walking and pushing transfer almost unchanged, the TO-tracking jumps partly transfer, and the jumps learned
+  from scratch do not transfer.
+- Why: MuJoCo's default contacts are soft. In a jump push-off the feet sink 2–3 cm into the floor and keep
+  pushing ~30 ms longer than in Isaac (PhysX, rigid contacts), which adds nose-down spin. With rigid contacts in
+  MuJoCo, the TO climb succeeds 63/64; the from-scratch jumps only 15/64 (climb) and 11/64 (way down), because
+  they also depend on smaller PhysX details (contact timing, friction). Section 4.9 shows the same jump step by
+  step in both simulators.

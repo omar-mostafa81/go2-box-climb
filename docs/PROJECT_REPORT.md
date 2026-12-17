@@ -53,17 +53,20 @@ Each step starts where the previous one ended, so a small mistake early on
 | `go2_box_climb/envs/jump_from_scratch/` | Training env of the from-scratch jump policies (basic scene): env config (`scratch_env_cfg.py`) for jump 1, the double jump and the way down, rewards and terminations (`mdp.py`), PPO settings (`agents.py`) |
 | `go2_box_climb/skills/locomotion/` | Runs the walking policy without the simulator: `WalkingPolicy` (command + state → joint actions), `WalkSkill` |
 | `go2_box_climb/skills/push_mppi/` | MPPI push skill (no simulator needed): planar robot-box model, cost, walking-distance field, MPPI planner, Dubins box path, `PushMPPISkill` and its two presets (`mppi_planner`, `mppi_only`) |
+| `go2_box_climb/skills/push/` | The final push skill used in the full task (`--push mppi`): `PushSkill` (MPPI with the push planner: square the box, slide it onto the target line, push it in), its planar model, costs and settings (`config.py`, including `TOP_BOX_PARAMS` for the box on the platform) |
 | `go2_box_climb/skills/jump/to/` | Jump trajectory optimization (side-view model, CasADi + IPOPT), an independent physics check, a MuJoCo check (Go2 built from the same USD), conversion to `JumpReference`, plots and animation, and the box-position study for jump 2 (`box_gap.py`); runs on a laptop, no Isaac Sim needed |
 | `go2_box_climb/skills/jump/` | Jump skills: `jump_from_tracking/` (Isaac-free: reference lookup and placeholder, foot kinematics, start conditions, success checks, the policy observation, calm front-leg landing, left-right mirroring for training, motion measures for the evaluation, and `JumpTrackingSkill`); `jump_from_scratch/` (Isaac-free: start conditions, success checks, the policy observation, rotations, command delay and observation history) |
 | `go2_box_climb/skills/reposition/` | `RepositionSkill`: walks the robot (walking commands only) to the start pose of the next jump: behind the box, or on the platform facing it |
-| `go2_box_climb/sequencer/` | Chooses the next skill when one ends: `FixedSequencer` (the plan in order, re-pushing a failed push), the push target `BOX_TARGET` (box 6 cm from the platform) _(value-based sequencer: to come)_ |
+| `go2_box_climb/sequencer/` | Chooses the next skill when one ends: `FixedSequencer` (the plan in order, re-pushing a failed push), the push target `BOX_TARGET` (box 6 cm from the platform), `ValueSequencer` (`value.py`) and its success models (`value_model.py`); `episode.py` holds the simulator-independent episode logic (starts, skills, trial log) shared by the Isaac and MuJoCo full-task runners |
+| `go2_box_climb/sim2sim/` | Sim-to-sim transfer: `MujocoTaskEnv` (`mujoco_env.py`), the full-task scene in MuJoCo with the same skill interface as Isaac Lab (default or rigid contacts), and `video.py` (MP4 recorder) (section 4.9) |
 | `go2_box_climb/eval/` | Trial runner and logging for the studies, including the one jump evaluation that compares both jump policies _(empty for now)_ |
-| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz` and the video), `push_mppi/record_swarm.py` (presentation video: many pushes at once, grid or ghost overlay, with replay), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `jump_to/plan_jump.py` (plan a jump, save the reference and plots); `jump_to/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump_to/simulate_mujoco.py` (run the plan in MuJoCo); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `chain.py` (jump 1 then jump 2), `stress_report.py`, `reference_clearance.py` (TO-guided jump policy); `jump_from_scratch/train.py`, `eval.py`, `play.py` (from-scratch jump policies); `full_task/run_task.py` (the whole task from random starts, with the sequencer; `--push`, `--jump`, `--sequencer`) |
+| `scripts/` | Runnable programs: `view_scene.py`; `plot_training.py` (plot or compare runs); `locomotion/train.py`, `play.py`, `eval.py`, `play_keyboard.py` (walking policy); `push_mppi/run_push.py` (run and evaluate the push skill in Isaac Sim), `push_mppi/scenarios.py` (the test scenarios: box start, goal, area, platform, timeout), `push_mppi/debug_viz.py` (debug markers for `run_push.py --debug_viz` and the video), `push_mppi/record_swarm.py` (presentation video: many pushes at once, grid or ghost overlay, with replay), `push_mppi/hesitation.py` (stall diagnosis for `run_push.py`), `push_mppi/run_study.py` (parallel study: `mppi_planner` vs `mppi_only`) and `push_mppi/STUDY_COMMANDS.md` (its commands); `push/eval_push.py` (the final push skill on many random starts in parallel, with or without its planner); `jump_to/plan_jump.py` (plan a jump, save the reference and plots); `jump_to/replay_mujoco.py` (draw the plan with the real Go2, no physics); `jump_to/simulate_mujoco.py` (run the plan in MuJoCo); `jump_from_tracking/make_placeholder_reference.py`, `train.py`, `play.py`, `eval.py`, `chain.py` (jump 1 then jump 2), `stress_report.py`, `reference_clearance.py` (TO-guided jump policy); `jump_from_scratch/train.py`, `eval.py`, `play.py` (from-scratch jump policies); `full_task/run_task.py` (the whole task from random starts, with the sequencer; `--push`, `--jump`, `--sequencer`); `sequencer/collect_jump_data.py`, `fit_value_model.py` (value-based sequencer data and models); `sim2sim/eval_skills.py`, `run_task_mujoco.py`, `compare.py` (each skill and the full task in MuJoCo, and the comparison with Isaac Lab), `sim2sim/record_isaac_jump.py`, `compare_jump.py`, `contact_sweep.py` (why the jumps differ: one jump step by step in both simulators, success vs contact softness) |
 | `tests/` | Fast tests that do not need the simulator (`pytest`) |
-| `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy; `jump_from_tracking/ground_to_box.pt` and `box_to_platform.pt` (+ `README.md`) are the TO-guided jump policies; `jump_from_scratch/double.pt` and `downbox.pt` (+ `README.md`) are the from-scratch jump policies |
+| `policies/` | Released policies — the only model files kept in git. `walking/policy.pt` (+ `README.md` training note) is the walking policy; `jump_from_tracking/ground_to_box.pt` and `box_to_platform.pt` (+ `README.md`) are the TO-guided jump policies; `jump_from_scratch/double.pt` and `downbox.pt` (+ `README.md`) are the from-scratch jump policies; `sequencer/value_model.pkl` (+ `README.md`) holds the value-based sequencer's success models |
 | `references/` | Jump reference trajectories from trajectory optimization (`jump_ground_to_box.npz`, `jump_box_to_platform.npz`), computed once offline; committed like the policies. `jump_ground_to_box.npz`, `jump_ground_to_box_edge_clearance.npz` (more room at the box edge) and `jump_box_to_platform.npz` (box 6 cm before the platform) are released |
-| `final_results/` | The team's final deliverables, one section per part in `README.md`: jump planning summary and full-climb MuJoCo videos (TO), the from-scratch jump video |
-| `logs/`, `outputs/`, `videos/` | Training/run output and recorded videos — ignored by git, never pushed |
+| `final_results/` | The team's final deliverables, one section per part in `README.md`: jump planning, jump from scratch and sim-to-sim summaries. The videos it names are kept locally and shared separately (videos are not in git) |
+| `logs/`, `outputs/`, `videos/` | Training/run output and recorded videos — ignored by git, never pushed (all `*.mp4` files are ignored too) |
+| `Report/` | The course report (LaTeX and PDF) — kept outside git |
 
 ## 4. Milestones
 
@@ -1326,7 +1329,7 @@ RL only, no reference motion, legs colliding from iteration 0. `policies/jump_fr
 ground → box → platform in one attempt; `downbox.pt` climbs back down by way of the box. Both read 108 inputs and
 trained with commands delayed 0 to 40 ms, random ground and box friction and shoves of up to 1 m/s; the climb's last
 stage adds a cost on each foot's height above its body, which lowered its feet's mean peak height from 0.17 m
-above the body to 0.01 m below it. [Video](../final_results/jump_from_scratch.mp4): training from
+above the body to 0.01 m below it. Video (`final_results/jump_from_scratch.mp4`, not in git): training from
 iteration 0, then both policies in the warehouse, up and back down.
 
 ![Success by condition](figures/jump_from_scratch_success.png)
@@ -1785,10 +1788,186 @@ diagnosis, `run_study.py` study launcher and tables, `STUDY_COMMANDS.md` the stu
 _Not started._
 
 ### 4.7 Sequencer
-_Not started._
+
+**What it does.** The sequencer picks the next skill each time one ends. The order is always push → walk
+to the jump start → climb → walk to the way-down start → way down.
+
+**Fixed sequencer** (`FixedSequencer`, `fixed.py`). Runs the plan in order. A failed push is retried up to
+three times; any other failure ends the episode. The push target is `BOX_TARGET` (box 6 cm from the platform).
+
+**Value-based sequencer** (`ValueSequencer`, `value.py`). Same order, but two choices compare values
+
+    V = P(the climb succeeds) − 0.002 × (extra time in s)      (10 s cost as much as 2 % success)
+
+1. *After a failed push* (not a fall): accept the box where it is, or push again?
+   accept = P(climb | box as it is); push again = P(push) × P(climb | box at the target) − 0.002 × mean push time.
+   Only accepted inside the box placements the models were fitted on (gap 0–18 cm, ±15 cm, ±15°).
+2. *When the walk to the jump start ends*: jump now, or walk there again?
+   Walks again only if this raises V by at least 0.05 (smaller gains are within the models' error),
+   at most twice per episode.
+
+**Success models** (`value_model.py`). One per jump skill: P(success | start). Inputs (6): the box gap to
+the platform, its sideways offset and yaw, and the robot's distance behind the box, sideways offset and
+heading, all in the box's frame. Model: logistic regression on these inputs and their squares and products
+(so it can learn "too close" and "too far"). For the TO climb, P = P(jump 1) × P(jump 2 from where jump 1
+lands). Data: `collect_jump_data.py` runs the normal jump evaluation with start ranges wider than training
+(box gap 0–18 cm, ±15 cm, ±15°; robot 0.36–0.70 m behind, ±15 cm, ±20°), 4096 attempts per jump, so it
+contains failures. Held-out (20 %) results:
+
+| Jump | Success in the data | AUC (ranking) | Brier score (model / constant) |
+| --- | --- | --- | --- |
+| TO jump 1 (ground → box) | 95 % | 0.95 | 0.024 / 0.045 |
+| TO jump 2 (box → platform) | 92 % | 0.91 | 0.048 / 0.058 |
+| RL climb (ground → platform) | 67 % | 0.94 | 0.093 / 0.222 |
+
+![Value model: calibration and what it learned](figures/value_model_fit.png)
+
+What the models learned: inside the covered range the box placement hardly matters. The RL climb fails when
+the robot starts more than about 20 cm to the side or turned more than about 15–20°; TO jump 1 fails when
+the robot starts closer than about 0.38 m behind the box.
+
+**How to run.**
+```bash
+python scripts/sequencer/collect_jump_data.py --method to --jump ground_to_box --checkpoint <run>/model_1499.pt --num_envs 1024 --rounds 4
+python scripts/sequencer/collect_jump_data.py --method rl --jump double --checkpoint <run>/model_5000.pt --num_envs 1024 --rounds 4
+python scripts/sequencer/fit_value_model.py        # -> outputs/sequencer/value_model.pkl, fit.json, fit.png; copy the .pkl to policies/sequencer/
+python scripts/full_task/run_task.py --push mppi --jump to --sequencer value [--hard] --mode headless
+python -m pytest tests/test_sequencer.py
+```
+
+**Where the code is.** `go2_box_climb/sequencer/` (`fixed.py`, `value.py`, `value_model.py`, `episode.py`),
+`scripts/sequencer/`, `scripts/full_task/run_task.py`, `tests/test_sequencer.py`; the released model is
+`policies/sequencer/value_model.pkl`.
+
 
 ### 4.8 Evaluation tools
 _Not started._
+
+### 4.9 Sim-to-sim transfer (MuJoCo)
+
+**What it does.** We run the finished system, unchanged, in a second physics engine (MuJoCo). The skills,
+policies, push controller and both sequencers are the same files and the same weights. Only the simulator
+changes. This tests how much each part depends on the details of Isaac Lab's physics (PhysX), which is a
+cheap first look at how it might do on the real robot. Nothing was retrained or tuned for MuJoCo.
+
+**Design.**
+- *Same interface.* Every skill already takes a `TaskState` and returns 12 joint actions, so only the
+  simulator side is new. `MujocoTaskEnv` (`go2_box_climb/sim2sim/mujoco_env.py`) has `reset(robot pose, box
+  pose)`, `step(12 actions)` and `state() → TaskState`.
+- *Same robot.* The scene is the TO part's MuJoCo model: the Go2 is read from the same USD file Isaac Sim
+  loads (masses, inertias, joints, collision shapes); box and platform come from `common/constants.py`.
+  Friction is combined as PhysX does (multiplied), with an elliptic friction cone so feet do not creep.
+- *Same motors.* One step = one policy step (20 ms): joint target = default pose + 0.25 × action, held for
+  four 5 ms physics steps; at each one the Isaac Lab DC-motor torque is applied (PD 25 / 0.5, at most
+  23.5 N·m, falling to 0 at 30 rad/s). Isaac's Go2 has no joint armature or joint friction, so neither has MuJoCo.
+- *Same sensors.* Velocities in the world frame, quaternions (x, y, z, w), foot centers, and foot contact =
+  more than 1 N on the foot (largest value over the policy step, as Isaac's contact sensor is read).
+  The legs collide with each other for the RL jumps, as in Isaac.
+- *Same episodes.* The episode logic (starts, skills, trial log) lives in `sequencer/episode.py` and is
+  used by both runners, so episode *n* starts from the same robot and box pose in both simulators and the
+  logs have the same format.
+- Checks (`tests/test_sim2sim.py`): standing height 0.28 m as in Isaac, feet do not slide, the foot forces
+  carry the robot's weight, joint order, velocity frames, box sliding distance with friction 1, no box creep
+  below its sliding force, and (rigid contacts) feet that do not sink.
+
+**Two contact settings.** MuJoCo's default contacts are *soft*: a foot pushing hard sinks into the floor
+(2.4–3 cm during a jump push-off) and springs back. PhysX contacts are *rigid*: the foot stays on the
+surface. `MujocoTaskEnv(rigid_contact=True)` (`--rigid_contact`) makes MuJoCo's contacts rigid too. A
+MuJoCo contact cannot be stiffer than its time step allows, so this mode runs MuJoCo at 1 ms steps with a
+2 ms contact time constant (the default is 20 ms). The motor torque is still computed once per 5 ms, as in
+Isaac. Friction is unchanged; a "per-direction" friction model was rejected because it lets a pushed box
+creep below its sliding force (a test checks this).
+
+**Results, each skill alone** (`eval_skills.py`, 64 starts each; jumps from starts in the trained range):
+
+| Skill | MuJoCo, default contacts | MuJoCo, rigid contacts | Isaac Lab |
+| --- | --- | --- | --- |
+| Walking: forward 0.3 / 0.6 / 1.0 m/s | 0.31 / 0.61 / 1.00 m/s | 0.30 / 0.61 / 1.01 m/s | 0.30 / 0.61 / 1.00 m/s |
+| Walking: sideways 0.4 m/s, turning 0.8 rad/s | 0.42 m/s, 0.78 rad/s | 0.41 m/s, 0.79 rad/s | 0.40 m/s, 0.79 rad/s |
+| Push | 61/64 | 60/64 | 63/64 |
+| TO climb (jump 1 → jump 2) | 43/64 | 63/64 | 100 % |
+| RL climb | 0/64 | 15/64 | 100 % |
+| RL way down | 0/64 | 11/64 | 100 % |
+
+**Results, full task** (32 episodes from the same seed-0 starts as the Isaac runs, fixed sequencer,
+`run_task_mujoco.py`). Each cell is "completed / reached". With the value sequencer the MuJoCo results with
+default contacts are the same (0/32), except that it accepts the two overshot boxes.
+
+| Component | Isaac TO | Isaac RL | MuJoCo default, TO | MuJoCo default, RL | MuJoCo rigid, TO | MuJoCo rigid, RL |
+| --- | --- | --- | --- | --- | --- | --- |
+| Push | 31/32 | 31/32 | 30/32 | 30/32 | 29/32 | 29/32 |
+| Walk to the jump start | 31/31 | 31/31 | 30/30 | 30/30 | 29/29 | 29/29 |
+| Climb (both jumps) | 31/31 | 28/31 | 10/30 | 0/30 | 29/29 | 6/29 |
+| Walk to the way-down start | 31/31 | 28/28 | 10/10 | – | 29/29 | 6/6 |
+| Way down (RL in both) | 31/31 | 28/28 | 0/10 | – | 5/29 | 2/6 |
+| **Full task** | 31/32 | 28/32 | 0/32 | 0/32 | 5/32 | 2/32 |
+
+![Isaac Lab vs MuJoCo per component](figures/sim2sim_components.png)
+
+**Why the jumps fail: the same jump in both simulators.** `record_isaac_jump.py` records one jump in Isaac
+at every 5 ms physics step. `compare_jump.py` puts MuJoCo in Isaac's exact state at the start of the jump
+and sends it Isaac's motor commands in the same order, so every difference comes from the physics. It
+compares the robot's whole-body momentum, which only contact forces and gravity can change. Findings for
+the RL climb (figure below):
+- The motor torques are identical for the same state (difference 0.0 N·m). The motors are not the cause.
+- With default contacts, the rear feet sink into the floor (2.4 cm in the first hop, 1.3 cm in the main
+  push-off). When the legs
+  start to lift, the sunken feet spring back and keep pushing for about 30 ms longer than in Isaac (Isaac
+  unloads them at 0.27 s, MuJoCo at 0.31 s). This push acts behind the centre of mass. At take-off the
+  robot has 31 % more upward momentum (24.2 vs 18.5 N·s) and 3.7 times more nose-down angular momentum
+  (1.74 vs 0.47 N·m·s) than in Isaac, so it rotates nose-down and falls.
+- With rigid contacts the feet stay on the surface, and most of the gap closes (upward 21.0 N·s, nose-down
+  0.84 N·m·s). A gap of about 4 N·s in forward momentum remains. It builds up through friction while the
+  feet leave the ground. Isaac's contact sensor reports only the forces normal to the surface, so this
+  last difference cannot be split further from Isaac's side.
+- The way-down jump shows the same: with default contacts the feet sink 3 cm when hopping off the
+  platform; with rigid contacts the first hop matches Isaac, but a 10 % larger push makes the robot land
+  on the box 40 ms later, and from there the motion is different.
+
+![Same start and motor commands: RL climb in Isaac and MuJoCo](figures/sim2sim_jump_double.png)
+
+**How sensitive each jump policy is to the contact.** `contact_sweep.py` repeats the jump tests (128
+starts) from rigid (2 ms) to soft (20 ms) contacts. The TO climb stays at 88–99 % over the whole range.
+The RL climb drops to 0 % as soon as the floor is a little soft (10 ms), and the RL way down changes
+erratically (16 %, 29 %, 2 %) between nearby settings.
+
+![Jump success vs contact softness](figures/sim2sim_contact_sweep.png)
+
+**What the results mean.**
+- *Walking and pushing transfer almost unchanged.* Their contacts are gentle and slow, so the floor's
+  softness hardly matters. The walking policy was also trained with random friction, mass and shoves, and
+  the push controller replans every 0.1 s with its own model, correcting whatever the physics does differently.
+- *The jumps fail mainly because the contacts differ.* A jump depends on a short, very hard push (up to
+  ~350 N per foot pair for 0.1 s). That is where soft and rigid contacts differ most. With contacts like
+  PhysX's, the TO climb works again (63/64).
+- *The TO-tracking policy is robust, the RL policies are not.* The TO policy follows a reference plan that
+  respects the motor and friction limits, and it learned to correct deviations from that plan. When the
+  physics pushes it off course, it steers back to the plan. The RL policies found their own jump in Isaac
+  by trial and error, and nothing in training made it robust to the contact itself (only friction, mass
+  and shoves were randomized). Their motion relies on the exact timing of PhysX's contact forces: even the
+  small differences left with rigid contacts (a few ms of extra push, some extra friction) make 75–85 % of
+  the RL jumps fail. The more freedom a policy had to exploit one simulator, the less it transfers.
+- The whole task in MuJoCo is limited by the RL way-down jump, which both methods use.
+
+**How to run** (no Isaac Sim needed, except for `record_isaac_jump.py`; `MUJOCO_GL=egl` is set automatically for videos):
+```bash
+python -m pytest tests/test_sim2sim.py
+python scripts/sim2sim/eval_skills.py --episodes 64 --workers 16 [--rigid_contact]       # each skill alone
+python scripts/sim2sim/eval_skills.py --episodes 3 --video 3 --speed 1.5                # one video per skill, 3 attempts each, 1.5x speed
+python scripts/sim2sim/run_task_mujoco.py --jump to --sequencer fixed --episodes 32 [--rigid_contact]  # full task (also --jump rl, --sequencer value, --hard)
+python scripts/sim2sim/run_task_mujoco.py --jump to --episodes 1 --mode gui             # watch in the MuJoCo viewer
+python scripts/sim2sim/run_task_mujoco.py --jump to --episodes 1 --workers 1 --video 1  # record to videos/sim2sim/
+python scripts/sim2sim/compare.py --isaac <Isaac run dirs> --mujoco <MuJoCo run dirs>    # component table + figure
+python scripts/sim2sim/record_isaac_jump.py --skill double --mode headless              # one jump in Isaac (also downbox, ground_to_box)
+python scripts/sim2sim/compare_jump.py outputs/sim2sim/jump_compare/isaac_double_0.npz   # same jump in MuJoCo, momentum figure
+python scripts/sim2sim/contact_sweep.py --episodes 128 --workers 16                     # success vs contact softness
+```
+Output: `outputs/sim2sim/` (logs, jump recordings), `videos/sim2sim/` (full-task videos, real speed, side view) and `videos/sim2sim/skills/` (one video per skill).
+
+**Where the code is.** `go2_box_climb/sim2sim/mujoco_env.py` (environment), `go2_box_climb/sim2sim/video.py`
+(video recorder), `go2_box_climb/sequencer/episode.py`, `scripts/sim2sim/` (`eval_skills.py`,
+`run_task_mujoco.py`, `compare.py`, `record_isaac_jump.py`, `compare_jump.py`, `contact_sweep.py`),
+`tests/test_sim2sim.py`.
 
 ## 5. Studies and results
 
@@ -1796,7 +1975,29 @@ _Not started._
 _Not started._
 
 ### 5.2 Sequencer vs. fixed order
-_Not started._
+
+Full task in Isaac Lab, 32 episodes per run, same starts. *Hard*: the walk to the jump start ends with a
+random error (up to 15 cm short or 10 cm too far, ±20 cm sideways, ±20°), as an imprecise walk would
+(`run_task.py --hard`).
+
+| | TO, fixed | TO, value | RL, fixed | RL, value |
+| --- | --- | --- | --- | --- |
+| Full task, normal starts | 31/32 | 32/32 | 28/32 | 29/32 |
+| Boxes accepted after a failed push | 0 | 1 | 0 | 3 |
+| Full task, hard starts | 31/32 | 30/32 | 20/32 | 21/32 |
+| Climb, hard starts | 31/31 | 31/31 | 20/30 | 23/31 |
+| Extra walks, hard starts | 0 | 7 | 0 | 8 |
+| Mean time, hard starts | 42.1 s | 43.0 s | 41.1 s | 43.2 s |
+
+- Normal starts: one more success per jump method. It comes from choice 1: an overshot box was often still
+  in a place the jump handles, so the sequencer accepted it instead of pushing again.
+- Hard starts: it walked again before 7 and 8 risky jumps. The RL climb rises from 20/30 to 23/31; two of
+  those episodes then fail on the way down (timeouts), so the task rises from 20 to 21. The TO climb
+  succeeds every time with both sequencers; its two failures with the value sequencer are a push and a
+  way-down timeout, not a sequencer choice.
+- The extra walks cost 1–2 s per episode. With 32 episodes, one episode is within chance: the value
+  sequencer helps mainly by turning failed pushes into usable boxes and by avoiding risky jump starts.
+
 
 ### 5.3 TO-guided RL vs. RL from scratch
 _Not started._

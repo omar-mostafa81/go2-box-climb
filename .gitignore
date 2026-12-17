@@ -7,6 +7,18 @@ videos/
 *.tfevents.*
 events.out.*
 NvStreamer-*.etli
+*.etli
+
+# --- Videos: never in git (record them again with the scripts' --video options) ---
+*.mp4
+*.webm
+*.mov
+*.avi
+*.mkv
+*.gif
+
+# --- Course report (kept outside git) ---
+Report/
 
 # Model files are ignored everywhere except the released policies folder
 *.pt
@@ -17,6 +29,7 @@ NvStreamer-*.etli
 
 # --- Python ---
 __pycache__/
+.ipynb_checkpoints/
 *.py[cod]
 *.egg-info/
 build/
@@ -28,14 +41,14 @@ dist/
 .idea/
 .DS_Store
 
-# --- LaTeX build files (docs/method: keep only the .tex and the .pdf) ---
-docs/**/*.aux
-docs/**/*.log
-docs/**/*.nav
-docs/**/*.out
-docs/**/*.snm
-docs/**/*.toc
-docs/**/*.vrb
-docs/**/*.fls
-docs/**/*.fdb_latexmk
-docs/**/*.synctex.gz
+# --- LaTeX build files (keep only the .tex and the .pdf) ---
+*.aux
+*.log
+*.nav
+*.out
+*.snm
+*.toc
+*.vrb
+*.fls
+*.fdb_latexmk
+*.synctex.gz

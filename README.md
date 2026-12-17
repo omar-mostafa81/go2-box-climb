@@ -1,107 +1,63 @@
 # go2-box-climb
 
-A Unitree Go2 in a warehouse climbs onto a 0.5 m staging platform by pushing a
-0.25 m cardboard delivery box against it and jumping ground → box → platform. Simulated in Isaac Lab. Course project for
-ROB-GY 6323.
+A Unitree Go2 climbs a 0.5 m warehouse platform, about twice its height, in Isaac Lab. It pushes a
+0.25 m box against the platform, jumps ground → box → platform, and later jumps back down.
+Course project for ROB-GY 6323 (NYU, Fall 2026).
+
+| Part | Method |
+| --- | --- |
+| Walking | PPO policy following velocity and body-height commands |
+| Pushing the box | MPPI on top of the walking policy, guided by a push planner |
+| Jumping | two methods: a PPO policy tracking a trajectory-optimization plan, and PPO from scratch |
+| Sequencer | fixed order, or value-based choices from learned success models |
+| Sim-to-sim | the unchanged system run in MuJoCo |
+
+Results (Isaac Lab, 32 random starts): the full task succeeds 31/32 with the tracking jumps and 28/32
+with the jumps learned from scratch. Details in [docs/PROJECT_REPORT.md](docs/PROJECT_REPORT.md).
+
+## Start here
 
 - **Install:** [docs/installation.md](docs/installation.md)
-- **How everything works:** [docs/PROJECT_REPORT.md](docs/PROJECT_REPORT.md)
-- **Rules for everyone (and every AI agent):** [CLAUDE.md](CLAUDE.md)
+- **How every part works, results, commands:** [docs/PROJECT_REPORT.md](docs/PROJECT_REPORT.md)
+  (its "Repository layout" section maps every folder)
+- **Team rules (people and AI agents):** [CLAUDE.md](CLAUDE.md)
+- **Released policies:** [policies/](policies) · **Jump plans:** [references/](references) ·
+  **Final result summaries:** [final_results/README.md](final_results/README.md)
 
-## Viewing the simulation
+## Run it
 
-Every script that starts Isaac Sim has the same `--mode` option:
-
-| Mode | What happens | Use it for |
-| --- | --- | --- |
-| `--mode gui` (default) | Opens the Isaac Sim window on this computer | Working at the computer that runs the sim |
-| `--mode headless` | No window at all; fastest | Training, batch evaluation |
-| `--mode stream` | No local window; the view is streamed over WebRTC | Watching from another computer (laptop) |
-
-Example (from the repository root, `conda activate isaaclab`, and
-`export OMNI_KIT_ACCEPT_EULA=yes` once per terminal):
+From the repository root, after `conda activate isaaclab` and `export OMNI_KIT_ACCEPT_EULA=yes`:
 
 ```bash
-python scripts/view_scene.py --mode gui
-python scripts/view_scene.py --mode stream
-python scripts/view_scene.py --mode headless --duration 5
-```
-
-### Choosing the world (`--scene`)
-
-| Scene | What it is |
-| --- | --- |
-| `--scene basic` (default) | Box and platform on a plain floor. Loads fast. |
-| `--scene warehouse` | Same task inside a full warehouse: cardboard delivery box, staging platform with pallets, racks, forklift. The final test world. |
-
-```bash
+# Look at the scene (--scene basic | warehouse)
 python scripts/view_scene.py --scene warehouse --mode gui
+
+# The full task (--jump to | rl, --sequencer fixed | value, --hard for imprecise jump starts)
+python scripts/full_task/run_task.py --jump to --sequencer fixed --episodes 32 --num_envs 8 --mode headless
+python scripts/full_task/run_task.py --jump rl --scene warehouse --episodes 1 --mode gui
+
+# The push skill alone, on many random starts
+python scripts/push/eval_push.py --set task --num_envs 64 --mode headless
+
+# The same system in MuJoCo (no Isaac Sim needed); --rigid_contact for PhysX-like contacts
+python scripts/sim2sim/eval_skills.py --episodes 64 --workers 16
+python scripts/sim2sim/run_task_mujoco.py --jump to --episodes 32
+
+# Fast tests (no simulator)
+python -m pytest tests/
 ```
 
-The first warehouse start downloads about 1,800 3D-model files from NVIDIA
-(several minutes). They are cached in `/tmp`, so later starts are fast.
+Results go to `outputs/` and training runs to `logs/`; both are ignored by git.
 
-### Streaming to another computer
+## Viewing modes
 
-1. On the viewing computer, install the **Isaac Sim WebRTC Streaming Client**
-   (download it from NVIDIA's Isaac Sim documentation, "Livestream Clients" page).
-2. On the simulation computer, run a script with `--mode stream`. It prints:
-   `[STREAM] ... connect to: <IP address>`. This is the IP of the computer
-   running the simulation, detected automatically, so nobody needs to configure
-   it. Each teammate simply uses the IP their own script prints.
-3. Wait until the script prints `Scene running`, then open the client, enter
-   that IP and connect.
+Every script that starts Isaac Sim takes `--mode`:
 
-Both computers must be on the same network (or VPN). If the client cannot
-connect, check that the firewall on the simulation computer allows ports
-**49100 (TCP)** and **47998 (UDP)**. Only one client can be connected at a time.
+| Mode | What happens |
+| --- | --- |
+| `gui` | Isaac Sim window on this computer |
+| `headless` | no window; fastest (training, evaluation) |
+| `stream` | WebRTC livestream: run with `--mode stream`, then connect the Isaac Sim WebRTC Streaming Client to the IP the script prints (ports 49100/TCP and 47998/UDP must be open) |
 
-### Recording a video (`--video`)
-
-When you cannot watch live (for example on a cluster), add `--video` to a
-playback script. It saves what the camera sees as an MP4 in `videos/` (ignored
-by git). It also works with `--mode headless`: no window is opened.
-
-```bash
-python scripts/locomotion/play_keyboard.py --mode headless --video --auto "0.3,0,0,8,0.27;0,0,0,2"
-python scripts/locomotion/play.py --stage a --mode headless --video --duration 10 --checkpoint logs/rsl_rl/go2_walk/<run>/model_999.pt
-```
-
-The script prints `[VIDEO] Saved ... to: .../videos/<name>_<date_time>.mp4`.
-Copy that file to your computer to watch it, for example with
-`scp <user>@<cluster>:<path to repo>/videos/*.mp4 .`. Recording works in
-`scripts/locomotion/play.py` and `play_keyboard.py` so far. Other scripts accept
-the flag but do not record yet.
-
-## Push skill (MPPI)
-
-Each test scenario (`scripts/push_mppi/scenarios.py`: A–E at the platform, L1–L8 on open
-floor) sets the box start, goal, area, platform and timeout, so only its name is needed:
-
-```bash
-python scripts/push_mppi/run_push.py --scenario A                          # headless, 1 episode
-python scripts/push_mppi/run_push.py --scenario L7 --mode gui --debug_viz  # watch, with markers
-python scripts/push_mppi/run_push.py --scenario B --mode stream --episodes 5
-```
-
-Optional: `--episodes N`, `--seed S`, `--heading_mode always|near`,
-`--path_mode direct|dubins` (dubins is experimental). Details: section 4.5 of the
-[project report](docs/PROJECT_REPORT.md).
-
-## Jump learned from scratch
-
-`policies/jump_from_scratch/double.pt` jumps ground → box → platform in one attempt;
-`downbox.pt` climbs back down. Training stages, results and settings: section 4.4 of the
-[project report](docs/PROJECT_REPORT.md). [Video](final_results/jump_from_scratch.mp4).
-
-```bash
-JUMP_SELF_COLLISION=1 python scripts/jump_from_scratch/eval.py --jump double --seed 2026 --condition nominal \
-    --checkpoint policies/jump_from_scratch/double.pt
-JUMP_SELF_COLLISION=1 python scripts/jump_from_scratch/play.py --jump double --checkpoint policies/jump_from_scratch/double.pt
-```
-
-Conditions: `nominal`, `delay_1`, `delay_2`, `fric_low`, `push_0.5`, `push_1.0`, `start_side`.
-
-## Repository layout
-
-See "Repository layout" in [docs/PROJECT_REPORT.md](docs/PROJECT_REPORT.md).
+Add `--video` to record an MP4 to `videos/` (also headless). Videos are never committed.
+The first `--scene warehouse` start downloads about 1,800 asset files (cached in `/tmp`).

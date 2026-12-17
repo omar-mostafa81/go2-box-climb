@@ -12,7 +12,7 @@ script only runs the simulator, builds the robot state and logs every skill atte
 
     --push       mppi | mppi_only | mppi_planner   the push skill (skills/push), or an older push_mppi preset
     --jump       to | rl                    TO-guided jumps (two policies) or from scratch (one double jump)
-    --sequencer  fixed                      the sequencer (value-based: next step)
+    --sequencer  fixed | value              the fixed order, or value-based choices (sequencer/value.py)
     --[no-]top_box                          the top box and its push (default on)
 The way down is the from-scratch way-down policy for both --jump choices.
 
@@ -37,7 +37,12 @@ parser = argparse.ArgumentParser(description="Run the full box-climbing task wit
 parser.add_argument("--push", choices=("mppi", "mppi_only", "mppi_planner"), default="mppi",
                     help="mppi: the push skill (skills/push); mppi_only / mppi_planner: the older push_mppi presets.")
 parser.add_argument("--jump", choices=("to", "rl"), default="to")
-parser.add_argument("--sequencer", choices=("fixed",), default="fixed")
+parser.add_argument("--sequencer", choices=("fixed", "value"), default="fixed")
+parser.add_argument("--hard", action="store_true",
+                    help="Harder starts for the sequencer study: every walk to the jump start ends off its target "
+                         "(sideways +-20 cm, heading +-20 deg, 15 cm closer to 10 cm farther), drawn anew each walk.")
+parser.add_argument("--value_model", default="policies/sequencer/value_model.pkl",
+                    help="--sequencer value: the fitted success models (scripts/sequencer/fit_value_model.py).")
 parser.add_argument("--scene", choices=SCENES, default="basic")
 parser.add_argument("--top_box", action=argparse.BooleanOptionalAction, default=True,
                     help="A second box on the platform, pushed into the storage row after the climb (default on).")
@@ -75,148 +80,19 @@ import isaaclab.sim as sim_utils  # noqa: E402
 from isaaclab.scene import InteractiveScene  # noqa: E402
 
 from go2_box_climb.common import constants as C  # noqa: E402
-from go2_box_climb.common.formats import append_trial_log  # noqa: E402
 from go2_box_climb.utils.video import VideoRecorder, set_frame_size  # noqa: E402
-from go2_box_climb.common.skill import SkillStatus  # noqa: E402
 from go2_box_climb.common.state import TaskState  # noqa: E402
 from go2_box_climb.envs.scene import add_top_box, get_scene_cfg_class, set_robot_friction  # noqa: E402
-from go2_box_climb.sequencer import BOX_TARGET, FixedSequencer  # noqa: E402
-from go2_box_climb.skills.jump.jump_from_scratch.jump_skill import JumpScratchSkill  # noqa: E402
-from go2_box_climb.skills.jump.jump_from_tracking.jump_skill import JumpTrackingSkill  # noqa: E402
-from go2_box_climb.skills.locomotion import WalkSkill  # noqa: E402
-from go2_box_climb.skills.push.config import TOP_BOX_PARAMS  # noqa: E402
-from go2_box_climb.skills.push.push_skill import PushSkill  # noqa: E402
-from go2_box_climb.skills.push_mppi.push_skill import PushMPPISkill, preset_config  # noqa: E402
-from go2_box_climb.skills.reposition import (  # noqa: E402
-    RepositionSkill,
-    down_start_waypoints,
-    jump_start_waypoints,
-    top_start_waypoints,
-)
-from go2_box_climb.skills.reposition.reposition_skill import BACK_OFF_DISTANCE  # noqa: E402
+from go2_box_climb.sequencer import BOX_TARGET, ValueModel  # noqa: E402
+from go2_box_climb.sequencer.episode import JUMP_STARTS, Episode, sample_start, yaw_quat  # noqa: E402
 from go2_box_climb.utils.runs import REPO_ROOT  # noqa: E402
 
-# Start poses: the envelope of the platform push scenarios A-E (box), and around the default start (robot)
-BOX_START = {"x": (1.0, 1.4), "y": (-0.5, 0.5), "yaw_deg": (-60.0, 60.0)}
-ROBOT_START = {"x": (-0.5, 0.2), "y": (-0.5, 0.5), "yaw_deg": (-45.0, 45.0)}
-MIN_CLEARANCE = 0.45  # robot base to the nearest point of the box outline at the start [m]
 FEET = ("FL_foot", "FR_foot", "RL_foot", "RR_foot")
-
-
-def yaw_quat(yaw: float) -> list[float]:
-    return [0.0, 0.0, float(np.sin(yaw / 2)), float(np.cos(yaw / 2))]
-
-
-def yaw_of(q) -> float:
-    x, y, z, w = q
-    return float(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
-
-
-def box_outline_distance(p: np.ndarray, box_xy: np.ndarray, box_yaw: float) -> float:
-    """Distance from point p (2,) to the box outline (0 inside) [m]."""
-    c, s = np.cos(box_yaw), np.sin(box_yaw)
-    d = p - box_xy
-    local = np.abs([c * d[0] + s * d[1], -s * d[0] + c * d[1]]) - np.array(C.BOX_SIZE[:2]) / 2
-    return float(np.hypot(*np.maximum(local, 0.0)))
-
-
-def sample_start(rng: np.random.Generator):
-    """(robot x, y, yaw), (box x, y, yaw) with the robot clear of the box."""
-    u = lambda r: rng.uniform(*r)  # noqa: E731
-    while True:
-        box = (u(BOX_START["x"]), u(BOX_START["y"]), np.deg2rad(u(BOX_START["yaw_deg"])))
-        robot = (u(ROBOT_START["x"]), u(ROBOT_START["y"]), np.deg2rad(u(ROBOT_START["yaw_deg"])))
-        if box_outline_distance(np.array(robot[:2]), np.array(box[:2]), box[2]) >= MIN_CLEARANCE:
-            return robot, box
-
-
-def box_log_fields(state: TaskState) -> dict:
-    """The box placement vs the platform and the target, for the trial log."""
-    byaw = yaw_of(state.box_quat)
-    folded = (byaw + np.pi / 4) % (np.pi / 2) - np.pi / 4  # square box: the same every 90 deg
-    half_x = C.BOX_SIZE[0] / 2 * abs(np.cos(folded)) + C.BOX_SIZE[1] / 2 * abs(np.sin(folded))
-    return {"box_gap": round(C.PLATFORM_FRONT_X - (state.box_pos[0] + half_x), 4),
-            "box_offset_y": round(state.box_pos[1] - BOX_TARGET[1], 4), "box_yaw": round(float(folded), 4),
-            "robot_x": round(state.base_pos[0], 4), "robot_y": round(state.base_pos[1], 4),
-            "robot_yaw": round(yaw_of(state.base_quat), 4)}
-
-
-JUMP_STARTS: list[dict] = []  # the robot's state each time a climb starts -> jump_starts.npz
-
-
-class Episode:
-    """One robot's skills, sequencer and the bookkeeping of its current episode."""
-
-    def __init__(self, env_id: int):
-        self.env_id = env_id
-        self.skills = {
-            "push": (PushSkill(BOX_TARGET, seed=args.seed + env_id) if args.push == "mppi"
-                     else PushMPPISkill(config=preset_config(args.push, goal=BOX_TARGET))),
-            "reposition_jump": RepositionSkill(WalkSkill(), jump_start_waypoints, name="reposition_jump", back_off=BACK_OFF_DISTANCE),
-            "reposition_down": RepositionSkill(WalkSkill(), down_start_waypoints, name="reposition_down"),
-            "jump_down": JumpScratchSkill("downbox", args.downbox_policy),
-        }
-        if args.jump == "to":
-            self.skills["jump_ground_box"] = JumpTrackingSkill("ground_to_box", policy_path=args.jump1_policy)
-            self.skills["jump_box_platform"] = JumpTrackingSkill("box_to_platform", policy_path=args.jump2_policy)
-        else:
-            self.skills["jump_double"] = JumpScratchSkill("double", args.double_policy)
-        if args.top_box:
-            self.skills["reposition_top"] = RepositionSkill(WalkSkill(), top_start_waypoints, name="reposition_top")
-            self.skills["push_top"] = PushSkill(C.TOP_BOX_TARGET, params=TOP_BOX_PARAMS, seed=args.seed + env_id,
-                                                box="top_box", name="push_top")
-        self.seq = FixedSequencer(args.jump, top_box=args.top_box)
-        self.number, self.pending, self.t = -1, None, 0.0
-
-    def prefix(self) -> str:
-        return f"[env {self.env_id} ep {self.number}] "
-
-    def start(self, number: int, state: TaskState) -> None:
-        self.number, self.t, self.history, self.attempt = number, 0.0, [], 0
-        self.key = None
-        state.time = 0.0  # the episode clock restarts (the state may carry the previous episode's)
-        self._next(state, last=None, success=False, reason="")
-
-    def _next(self, state, last, success, reason) -> None:
-        self.key = self.seq.next_skill(last, success, reason, prefix=self.prefix())
-        if self.key is not None:
-            self.skill, self.skill_t0, self.just_started = self.skills[self.key], self.t, True
-            self.start_fields = box_log_fields(state)
-            self.skill.reset(state)
-            self.history.append(self.key)
-            if self.key in ("jump_ground_box", "jump_double"):  # where the climb really starts (jump training uses them)
-                JUMP_STARTS.append({"joint_pos": np.asarray(state.joint_pos, float), "joint_vel": np.asarray(state.joint_vel, float),
-                                    "base_z": float(state.base_pos[2]), "base_quat": np.asarray(state.base_quat, float),
-                                    "base_lin_vel": np.asarray(state.base_lin_vel, float),
-                                    "base_ang_vel": np.asarray(state.base_ang_vel, float)})
-
-    def step_status(self, state: TaskState, trials_path: str) -> None:
-        """Judge the running skill (not right after it started) and move on when it ends."""
-        if self.just_started:
-            self.just_started = False
-            return
-        status = self.skill.status(state)
-        if status == SkillStatus.RUNNING:
-            return
-        ok = status == SkillStatus.SUCCESS
-        reason = getattr(self.skill, "end_reason", "") or ("success" if ok else "failure")
-        dur = self.t - self.skill_t0
-        moved = f", box moved {self.skill.box_moved[0]:.1f} cm / {self.skill.box_moved[1]:.1f} deg" if hasattr(self.skill, "box_moved") else ""
-        print(f"{self.prefix()}{self.key}: {status.value.upper()} ({reason}) after {dur:.1f} s{moved}")
-        append_trial_log(trials_path, {"skill": self.key, "variant": f"{args.push}+{args.jump}+{args.sequencer}",
-                                       "trial_id": f"{self.number}-{self.attempt}", "success": int(ok),
-                                       "duration_s": round(dur, 2), "failure_reason": "" if ok else reason,
-                                       **self.start_fields})
-        self.attempt += 1
-        self.end = f"{self.key}:{reason}"
-        self._next(state, last=self.key, success=ok, reason=reason)
-
-    def over(self) -> bool:
-        return self.key is None or self.t >= args.max_time
+VALUE_MODEL = ValueModel.load(REPO_ROOT / args.value_model) if args.sequencer == "value" else None
 
 
 def main():
-    out = REPO_ROOT / "outputs" / "full_task" / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{args.push}_{args.jump}_{args.sequencer}"
+    out = REPO_ROOT / "outputs" / "full_task" / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{args.push}_{args.jump}_{args.sequencer}{'_hard' if args.hard else ''}"
     out.mkdir(parents=True, exist_ok=True)
     trials_path = str(out / "trials.csv")
     rng = np.random.default_rng(args.seed)
@@ -282,7 +158,7 @@ def main():
             top_box.write_root_velocity_to_sim_index(root_velocity=zero, env_ids=ids)
         scene.reset(ids)
 
-    runs = [Episode(i) for i in range(args.num_envs)]
+    runs = [Episode(i, args, VALUE_MODEL) for i in range(args.num_envs)]
     for i in range(args.num_envs):
         place(i)
     scene.write_data_to_sim()
@@ -343,7 +219,7 @@ def main():
         for e in sorted(results, key=lambda e: e["episode"]):
             f.write(f"{e['episode']},{e['env']},{e['success']},{e['time_s']},{e['end']},{e['skills']}\n")
     done = [e for e in results if e["success"]]
-    summary = {"push": args.push, "jump": args.jump, "sequencer": args.sequencer,
+    summary = {"push": args.push, "jump": args.jump, "sequencer": args.sequencer, "hard": args.hard,
                "box_friction": args.box_friction if args.box_friction is not None else C.BOX_FRICTION,
                "robot_friction": args.robot_friction, "episodes": len(results),
                "successes": len(done), "success_rate": round(len(done) / max(len(results), 1), 3),

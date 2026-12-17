@@ -115,3 +115,97 @@ def test_top_box_push_comes_after_the_climb(jump):
     assert keys[i - 1] in ("jump_box_platform", "jump_double")
     assert keys[i:i + 4] == ["reposition_top", "push_top", "push_top", "reposition_down"]
     assert seq.done() and FixedSequencer(jump).plan == PLANS[jump]  # off by default
+
+
+def test_value_features_in_box_frame():
+    from go2_box_climb.sequencer.value_model import start_features
+
+    gap, back = 0.06, 0.45
+    box_x = C.PLATFORM_FRONT_X - gap - C.BOX_SIZE[0] / 2
+    f = start_features(gap, 0.0, 0.0, box_x - C.BOX_SIZE[0] / 2 - back, 0.0, 0.0)
+    assert f == pytest.approx([gap, 0.0, 0.0, back, 0.0, 0.0])
+    # the same start turned with the box: the box-frame inputs do not change (only box_yaw does)
+    yaw, off = 0.2, 0.05
+    half = C.BOX_SIZE[0] / 2 * np.cos(yaw) + C.BOX_SIZE[1] / 2 * np.sin(yaw)
+    cx, cy = C.PLATFORM_FRONT_X - gap - half, off
+    d = C.BOX_SIZE[0] / 2 + back
+    g = start_features(gap, off, yaw, cx - d * np.cos(yaw), cy - d * np.sin(yaw), yaw + 0.1)
+    assert g == pytest.approx([gap, off, yaw, back, 0.0, 0.1])
+
+
+def test_value_model_learns_and_round_trips(tmp_path):
+    from go2_box_climb.sequencer.value_model import ValueModel, fit
+
+    rng = np.random.default_rng(0)
+    X = rng.uniform(-1, 1, (400, 6))
+    y = (np.abs(X[:, 4]) < 0.5).astype(int)  # success only near the center line: needs the squared term
+    vm = ValueModel({"jump": fit(X, y)}, {"jump": 2.0})
+    vm.save(tmp_path / "vm.pkl")
+    vm = ValueModel.load(tmp_path / "vm.pkl")
+    centre, side = np.zeros(6), np.r_[0, 0, 0, 0, 0.9, 0]
+    assert vm.p_success("jump", centre)[0] > 0.9 > 0.1 > vm.p_success("jump", side)[0]
+    assert vm.durations["jump"] == 2.0
+
+
+class _SideModel:
+    """A fake success model: the jump works only with the robot within 10 cm of the box's center line."""
+
+    off = 0.30
+
+    def predict_proba(self, X):
+        p = np.where(np.abs(np.atleast_2d(X)[:, 4]) < 0.10, 0.99, self.off)
+        return np.stack([1 - p, p], axis=1)
+
+
+def _value_seq(jump="rl", off=0.30):
+    from go2_box_climb.sequencer import ValueModel, ValueSequencer
+
+    m = _SideModel()
+    m.off = off
+    vm = ValueModel({"jump_double": m, "jump_ground_box": m, "jump_box_platform": m},
+                    {"push": 22.0, "reposition_jump": 2.5}, {"push": 0.9})
+    return ValueSequencer(jump, vm, log=lambda *_: None)
+
+
+def _state(box_xy, box_yaw=0.0, robot=(0.0, 0.0, 0.0)):
+    q = lambda yaw: np.array([0, 0, np.sin(yaw / 2), np.cos(yaw / 2)])  # noqa: E731
+    return TaskState(box_pos=np.array([*box_xy, 0.125]), box_quat=q(box_yaw),
+                     base_pos=np.array([robot[0], robot[1], 0.3]), base_quat=q(robot[2]))
+
+
+def test_value_accepts_a_good_box_after_a_failed_push():
+    seq = _value_seq()
+    assert seq.next_skill(None, False, "") == "push"
+    near = _state((BOX_TARGET[0] - 0.05, 0.03), robot=(0.5, 0.0, 0.0))  # overshot target, but a fine jump box
+    assert seq.next_skill("push", False, "overshoot", state=near) == "reposition_jump"
+    seq = _value_seq()
+    seq.next_skill(None, False, "")
+    far = _state((BOX_TARGET[0] - 0.6, 0.4), robot=(0.5, 0.0, 0.0))  # outside the data: pushed again
+    assert seq.next_skill("push", False, "timeout", state=far) == "push"
+
+
+def test_value_walks_again_from_a_bad_start_at_most_twice():
+    seq = _value_seq()
+    seq.next_skill(None, False, "")
+    box = (BOX_TARGET[0], 0.0)
+    good = _state(box, robot=(BOX_TARGET[0] - 0.3 - 0.49, 0.0, 0.0))
+    bad = _state(box, robot=(BOX_TARGET[0] - 0.3 - 0.49, 0.2, 0.0))
+    assert seq.next_skill("push", True, "success", state=bad) == "reposition_jump"
+    assert seq.next_skill("reposition_jump", True, "success", state=bad) == "reposition_jump"  # walk again 1
+    assert seq.next_skill("reposition_jump", True, "success", state=bad) == "reposition_jump"  # walk again 2
+    assert seq.next_skill("reposition_jump", True, "success", state=bad) == "jump_double"  # no more walks
+    seq.reset()
+    seq.stage = 1
+    assert seq.next_skill("reposition_jump", True, "success", state=good) == "jump_double"
+
+
+def test_value_jumps_when_walking_again_gains_little():
+    seq = _value_seq(off=0.97)  # off the line is only 2 % worse: below MIN_GAIN
+    seq.next_skill(None, False, "")
+    bad = _state((BOX_TARGET[0], 0.0), robot=(BOX_TARGET[0] - 0.3 - 0.49, 0.2, 0.0))
+    seq.next_skill("push", True, "success", state=bad)
+    assert seq.next_skill("reposition_jump", True, "success", state=bad) == "jump_double"
+
+
+def test_value_sequencer_without_state_is_the_fixed_plan():
+    assert _run(_value_seq("to"), {}) == list(PLANS["to"])

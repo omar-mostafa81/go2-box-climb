@@ -28,6 +28,7 @@ parser.add_argument("--set", choices=("task", "warehouse", "both"), default="bot
 parser.add_argument("--num_envs", type=int, default=64, help="Episodes, all run at once (one per environment).")
 parser.add_argument("--seed", type=int, default=0, help="Random seed of the starts.")
 parser.add_argument("--timeout", type=float, default=60.0, help="Episode timeout [s].")
+parser.add_argument("--no_planner", action="store_true", help="Ablation: MPPI only (one straight push, straight-line walking).")
 add_launch_args(parser, default_mode="headless")
 args = parser.parse_args()
 simulation_app = launch(args)
@@ -90,7 +91,7 @@ def main():
     kinds = ["task" if (args.set == "task" or (args.set == "both" and i % 2 == 0)) else "warehouse" for i in range(n)]
     rng = np.random.default_rng(args.seed)
     starts = [sample(k, rng) for k in kinds]
-    out = REPO_ROOT / "outputs" / "push_eval" / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{args.set}"
+    out = REPO_ROOT / "outputs" / "push_eval" / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{args.set}{'_no_planner' if args.no_planner else ''}"
     out.mkdir(parents=True, exist_ok=True)
 
     sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(dt=C.SIM_DT, device=args.device))
@@ -118,7 +119,7 @@ def main():
         o = origins[0]
         sim.set_camera_view(eye=(o[0] - 1.5, o[1] - 3.5, 3.0), target=(o[0] + 1.0, o[1], 0.3))
 
-    prm = replace(PushParams(), timeout=args.timeout)
+    prm = replace(PushParams(), timeout=args.timeout, planner=not args.no_planner)
     ctl = PushController(n, BOX_TARGET, prm, device=args.device, seed=args.seed)
     walkers = [WalkSkill() for _ in range(n)]
     for w in walkers:

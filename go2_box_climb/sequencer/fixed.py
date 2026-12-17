@@ -49,10 +49,10 @@ class FixedSequencer:
     def reset(self) -> None:
         self.stage, self.push_attempts = 0, {k: 0 for k in PUSHES}
 
-    def next_skill(self, last: str | None, success: bool, reason: str, prefix: str = "") -> str | None:
+    def next_skill(self, last: str | None, success: bool, reason: str, prefix: str = "", state=None) -> str | None:
         """The next skill key after ``last`` ended (None at the episode start), or None: the episode is over.
 
-        ``reason``: why ``last`` ended (the skill's end_reason)."""
+        ``reason``: why ``last`` ended (the skill's end_reason). ``state`` (TaskState) is not used here (value.py uses it)."""
         if last is None:
             self.reset()
         elif success:
